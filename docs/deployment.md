@@ -5,17 +5,23 @@
 Prerequisites and version requirements are in `README.md`. Prepare secrets and validate the resolved topology before launch:
 
 ```bash
-cp .env.example .env
+test -f .env || cp .env.example .env
 chmod 600 .env
 # edit .env; replace every change-me value
 make setup
 docker compose --env-file .env config --quiet
 make build
+# Follow authentication.md: initialize core/auth schemas and bootstrap the first
+# named administrator before starting the application. Then:
 make up
 docker compose --env-file .env ps
 curl -fsS http://localhost:8000/api/v1/health
 curl -fsS http://localhost:8000/api/v1/ready
 ```
+
+First installation requires the explicit bootstrap sequence in `authentication.md`, including
+the exact UI origin and separate auth schema; neither `make setup` nor `make up` creates an
+administrator. Do not bypass readiness by enabling development login or disabling API auth.
 
 Compose starts PostgreSQL, Redis, ClickHouse, MinIO, Controller, Analysis Worker, dedicated PCAP Export Worker, and Web. The export worker shares the Controller's PostgreSQL URL, S3 endpoint/access/secret/bucket, and Stage 8 lifecycle limits. It has no Redis analysis-queue dependency and remains active even when `C2HUNTER_PCAP_EXPORT_EXECUTION_MODE=sync_only` so accepted async jobs can drain. Sensors run on external Linux systems and connect outbound to the Controller. Service dependencies use health checks. `make down` preserves named volumes. To intentionally erase local data, first back it up, then run `docker compose --env-file .env down -v` manually.
 
@@ -34,13 +40,15 @@ Compose starts PostgreSQL, Redis, ClickHouse, MinIO, Controller, Analysis Worker
 
 ### Controller environment variables (security)
 
-The Controller reads these from `.env` via pydantic settings (`config.py:5-47`).
+The Controller reads these from `.env` via pydantic settings (`config.py`).
 Values marked "SHA-256" must be 64-character lowercase hex digests — never plaintext tokens.
 
 | Variable                              | Default             | Description                                       |
 |---------------------------------------|---------------------|---------------------------------------------------|
 | `C2HUNTER_ENVIRONMENT`                | `development`       | `test` disables auth defaults; otherwise auth is on |
-| `C2HUNTER_DEV_LOGIN_ENABLED`          | `false` (config) / `true` (compose) | Enable dev-login endpoint                 |
+| `C2HUNTER_ACCOUNT_AUTH_ENABLED`       | `true` (Compose/non-test) | Named accounts and server-side sessions; explicit opt-out for legacy clients |
+| `C2HUNTER_AUTH_PUBLIC_ORIGIN`         | *(unset)* | Exact UI origin; required account setup, see `authentication.md` |
+| `C2HUNTER_DEV_LOGIN_ENABLED`          | `false` (config/Compose) | Local legacy mode only; rejected with account auth |
 | `C2HUNTER_API_AUTH_REQUIRED`          | `true` (non-test)   | Fail-closed authentication toggle                   |
 | `C2HUNTER_VIEWER_TOKEN_SHA256`        | *(empty)*           | Static VIEWER bearer digest                         |
 | `C2HUNTER_ANALYST_TOKEN_SHA256`       | *(empty)*           | Static ANALYST bearer digest                        |
@@ -114,22 +122,23 @@ VirusTotal 악성/의심 수, AbuseIPDB confidence, provider coverage를 detecto
 호출할 수 있다. `C2HUNTER_MISP_VERIFY_TLS=false`는 신뢰 가능한 격리
 개발망 외에는 사용하지 않는다.
 
-## Certificates
+## HTTPS certificates and sensor credentials
 
-Development certificates must be generated locally and ignored by Git. A minimal internal-CA workflow is:
+Provision a server certificate for the HTTPS endpoint and ensure its issuing CA is trusted by
+the Sensor host. Protect the proxy-to-Controller hop as described in ADR-0003; TLS termination
+alone does not protect a plaintext downstream network. Use the organization's certificate
+and secret-management process, keep private keys out of Git/images, and rotate the HTTPS
+server certificate before expiry. `make setup` does not issue certificates.
 
-```bash
-umask 077
-mkdir -p .runtime/pki
-openssl genpkey -algorithm ED25519 -out .runtime/pki/ca.key
-openssl req -x509 -new -key .runtime/pki/ca.key -out .runtime/pki/ca.crt -days 365 -subj '/CN=C2Hunter Development CA'
-openssl genpkey -algorithm ED25519 -out .runtime/pki/sensor-a.key
-openssl req -new -key .runtime/pki/sensor-a.key -out .runtime/pki/sensor-a.csr -subj '/CN=sensor-a/O=C2Hunter Sensors'
-openssl x509 -req -in .runtime/pki/sensor-a.csr -CA .runtime/pki/ca.crt -CAkey .runtime/pki/ca.key -CAcreateserial -out .runtime/pki/sensor-a.crt -days 30
-openssl verify -CAfile .runtime/pki/ca.crt .runtime/pki/sensor-a.crt
-```
-
-Repeat with a unique key and identity per sensor. In production, use the organization's CA or secret manager, SANs and Extended Key Usage, mount keys read-only, and keep the CA key offline. Rotate before expiry by issuing a new certificate, deploying it, confirming reconnect, and revoking the old serial. Never bake keys into images.
+Do not provision a client certificate as a Sensor identity: the current Sensor does not use
+mTLS gRPC. Create a single-use, expiring enrollment through the UI, claim it during installation,
+then protect the resulting agent token in the Sensor's private state file. Subsequent requests
+use `X-Sensor-Token`. Administrators rotate or revoke it through
+`POST /api/v1/sensors/{sensor_id}/credentials/rotate` or
+`POST /api/v1/sensors/{sensor_id}/revoke`. Rotation returns the new token once; securely update
+the Sensor credential before expecting it to reconnect. Agent tokens have no automatic expiry;
+enrollment expiry and HTTPS server-certificate expiry are separate controls. Do not disable
+TLS verification to work around trust errors.
 
 ## Production boundary
 

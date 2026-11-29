@@ -25,8 +25,8 @@ Web UI (React/TypeScript/Vite)
   │
   ▼
 Controller API (FastAPI)
-  ├── Security middleware — Bearer token auth, RBAC, rate limiting (app.py:539-567)
-  ├── Observability middleware — request IDs, Prometheus metrics (app.py:569-577)
+  ├── Security middleware — account sessions/CSRF, RBAC, rate limiting
+  ├── Observability middleware — request IDs, Prometheus metrics
   ├── PostgreSQL: 사용자/센서/작업/후보/감사/정책
   ├── Redis: Celery broker/cache
   ├── ClickHouse: Flow/프로토콜 이벤트/관찰
@@ -41,44 +41,37 @@ Controller API (FastAPI)
        ├── metadata-last object publication
        └── terminal retention + staging orphan cleanup
 
-Security middleware skips auth for healthchecks, metrics, dev-login, and sensor-specific endpoints.
-Human routes enforce minimum roles (VIEWER ≤ ANALYST ≤ ADMIN). Sensor endpoints authenticate via
-X-Sensor-Token header with per-credential hash validation against PostgreSQL (app.py:665-678).
-Rate limiting applies to /auth/dev-login (per IP), enrollment claim (per IP), and analysis job creation
-(per auth subject) — all per-process fixed-window counters.
+Human routes use named accounts and server-side sessions by default, with CSRF on browser writes
+and route-specific RBAC (VIEWER ≤ ANALYST ≤ ADMIN). Account initialization is explicit; see
+`authentication.md` for readiness, session lifecycle and the legacy-token compatibility boundary.
+Device routes do not use human session credentials: they validate `X-Sensor-Token` against the
+stored sensor credential hash. Enrollment claim separately validates a one-time enrollment token.
 
 Sensor A/B (Go)
   ├── AF_PACKET TPACKET_V3 capture (테스트: libpcap/offline PCAP)
   ├── direction classifier + flow aggregator + protocol metadata
   ├── rotating PCAP writer
   ├── file spool / backpressure
-  └── outbound mTLS gRPC stream ───────────────► Sensor Gateway
+  └── outbound HTTPS / X-Sensor-Token + polling ► Controller REST API
 ```
 
-MVP는 논리적 컴포넌트를 유지하되 Controller API와 Sensor Gateway를 같은 Python 배포 단위에 둘 수 있다. Analysis Worker는 별도 프로세스로 실행한다. 이는 독립 확장 경계를 유지하면서 운영 복잡도를 줄이는 선택이다.
+Sensor Gateway는 Controller REST route의 논리적 경계이며 별도 gRPC 서버가 아니다.
+현재 전송 계약은 ADR-0003의 HTTPS/token이다. `proto/sensor.proto`는 향후 전송 설계 초안이지
+실행 계약이 아니다. Analysis Worker는 별도 프로세스로 실행한다.
 
 ### Authentication and authorization reference
 
-The security middleware chain (`controller/src/c2hunter_controller/security.py`) sits at the
-FastAPI HTTP layer — every request hits it before route dispatch:
+The current human-authentication contract is documented in `authentication.md` and implemented
+by the account-auth middleware/store and route policy. This is shared-team RBAC, not tenant
+isolation; existing private investigation ownership remains a separate check. Legacy static
+Bearer authentication is not an account-administration credential, and development login is
+disabled by default and incompatible with account mode.
 
-1. **Rate limit check** — dev-login, enrollment claim, analysis job creation are gated
-   by `FixedWindowRateLimiter` (per-process). Exceeded limits return 429 with `Retry-After`.
-2. **Role lookup** — `required_role()` determines the minimum role for the path/method.
-   Health/ready/metrics/dev-login/sensor routes return `None` (no auth required).
-3. **Authentication** — `TokenAuthenticator.authenticate()` validates Bearer tokens:
-   first checks in-memory sessions (dev-login), then compares SHA-256 digests with
-   `hmac.compare_digest` against configured static tokens.
-4. **Authorization** — `require_role()` raises 403 if the principal's role is below minimum.
-
-```text
-Request → RateLimiter.check() → required_role() → authenticator.authenticate()
-        → require_role() → route handler
-```
-
-Sensor authentication bypasses this chain entirely — sensor endpoints (`/sensors/register`,
-heartbeat, flow-batches, pcap-segments, agent-config) are exempt from Bearer/RBAC checks.
-They validate `X-Sensor-Token` directly in the request handler against stored credential hashes.
+Sensor endpoints (`/sensors/register`, heartbeat, flow-batches, pcap-segments, agent-config)
+validate `X-Sensor-Token` in the route handler. Enrollment tokens expire and are single-use;
+agent tokens are hash-checked and can be rotated/revoked. Agent tokens do not have a certificate
+identity or an automatic expiry field. HTTPS server-certificate trust is distinct from sensor
+identity. Controller-to-sensor inbound connections are not required.
 
 ## 3. 컴포넌트 경계와 책임
 
@@ -89,7 +82,8 @@ They validate `X-Sensor-Token` directly in the request handler against stored cr
 - AF_PACKET 기반 캡처, BPF/CIDR/port/protocol/IP version/direction 필터
 - Flow key 집계, 60초 기본 idle timeout, 프로토콜 특징 추출
 - 작업별 선택적 PCAP 회전(기본 1GB/5분), object upload
-- 등록/10초 heartbeat, 명령 poll/양방향 stream, batch upload
+- 등록/heartbeat, agent-config polling, batch upload. 현재 Controller가 전달하는 heartbeat
+  간격은 15초이고 configuration polling 간격은 1초다(초기 명세의 10초와 구분).
 - 메모리 queue → 디스크 spool → batch 축소 → 재시도 → 삭제/중지의 backpressure
 - batch ID, 로컬 ACK 상태, 데이터 손실 통계
 
@@ -108,7 +102,9 @@ They validate `X-Sensor-Token` directly in the request handler against stored cr
 - 감사 로그, 구조화 오류, health/readiness/metrics
 - 저장소 접근 조정 및 signed download URL 발급
 
-Controller가 센서에 직접 inbound 접속하지 않는다. 센서가 연 outbound gRPC stream에서 pending command를 수신하고 command 결과를 회신한다.
+Controller가 센서에 직접 inbound 접속하지 않는다. 센서는
+`GET /api/v1/sensors/{sensor_id}/agent-config`로 desired configuration과 `capture_jobs`를
+polling하고 heartbeat 및 batch/segment 업로드로 관측 상태와 결과를 보고한다.
 
 ### 3.3 Ingestion (`analysis/pipeline/`)
 
@@ -155,10 +151,12 @@ Redis는 시스템 기록의 권위 저장소가 아니다. 작업 상태는 Pos
 
 ### 4.1 센서 등록과 heartbeat
 
-1. 센서는 인증서로 outbound mTLS gRPC 연결을 생성한다.
-2. 등록 메시지의 Sensor ID와 인증서 identity를 결합해 고유성을 검증한다.
+1. 센서는 HTTPS로 일회성 enrollment token을 claim하고 Sensor ID와 agent token을 받는다.
+2. 이후 등록/heartbeat/configuration/업로드 요청에 `X-Sensor-Token`을 보내며 Controller는
+   해당 Sensor ID의 token hash와 폐기 상태를 검증한다.
 3. Controller는 기능/인터페이스/방향/시간/디스크/drop 정보를 저장한다.
-4. 센서는 기본 10초마다 상태·자원·capture·queue·오류를 전송한다.
+4. 센서는 전달받은 heartbeat 간격에 따라 상태·자원·capture·queue·오류를 전송한다.
+   현재 API 응답은 15초를 지정한다.
 5. Controller는 수신 시각과 센서 시각 차이를 측정한다. 2초 초과 시 `DEGRADED`, 결과에 clock warning을 남긴다.
 6. heartbeat timeout 시 `OFFLINE`으로 파생하되 마지막 보고 상태와 구분해 보존한다.
 
@@ -167,7 +165,7 @@ Redis는 시스템 기록의 권위 저장소가 아니다. 작업 상태는 Pos
 1. ANALYST가 `idempotency_key`와 capture/analysis 조건으로 job 생성.
 2. API가 센서/그룹, 시간, 필터, 한도를 검증하고 immutable parameter snapshot 생성.
 3. 상태: `CREATED → WAITING_FOR_SENSOR → CAPTURING`.
-4. 각 센서 outbound stream에 동일 job command를 전달한다.
+4. 선택 센서의 agent-config polling 응답에 해당 작업의 `capture_jobs`를 제공한다.
 5. 센서는 종료 조건 중 최초 충족까지 캡처하고 Flow batch/선택적 PCAP을 업로드한다.
 6. 상태: `UPLOADING → INGESTING`; ingestion watermark가 완료되면 `ANALYZING`.
 7. Controller는 payload가 아닌 job ID만 queue에 넣고, Worker가 PostgreSQL에서 해당 job의 immutable flow payload와 versioned signature snapshot을 한 번 로드해 detector와 scoring을 실행하고 후보/evidence를 저장한다.
@@ -216,10 +214,11 @@ CREATED → WAITING_FOR_SENSOR → CAPTURING → UPLOADING → INGESTING → ANA
 
 ## 7. 보안·개인정보
 
-- Sensor↔Controller mTLS, 사용자 API HTTPS, 인증서 만료·폐기 확인.
+- Sensor→Controller 및 사용자 API는 운영 환경에서 HTTPS를 사용한다. Sensor identity는
+  enrollment/agent token으로 검증하며 회전·폐기를 지원한다(ADR-0003). mTLS는 미구현이다.
 - 비밀은 환경변수/secret mount로 주입하며 저장소에 평문 비밀번호·개인키를 두지 않는다.
 - RBAC를 API와 object download 모두에 적용한다.
-- Pydantic/gRPC validation, 구조화 error code, object key allowlisting으로 입력 경계를 방어한다.
+- Pydantic/REST validation, 구조화 error code, object key allowlisting으로 입력 경계를 방어한다.
 - Payload 저장 opt-in, 기본 hash/statistics-only. 실제 운영 PCAP은 저장소/테스트 fixture에 포함하지 않는다.
 - 로그인, 작업, export/download, allowlist, sensor, 설정, 권한, 삭제를 append-only audit로 기록한다.
 
@@ -229,7 +228,11 @@ CREATED → WAITING_FOR_SENSOR → CAPTURING → UPLOADING → INGESTING → ANA
 
 ## 9. 배포와 검증 경계
 
-Docker Compose는 최소 controller, worker, web, sensor-a, sensor-b, PostgreSQL, Redis, ClickHouse, MinIO를 포함한다. 개발용 인증서와 합성 데이터는 setup/generator가 로컬 생성하며 비밀을 커밋하지 않는다. 필수 Make target 및 최종 검증 순서는 `TASKS.md`의 `CMD-*`, `VAL-*`가 단일 권위다.
+Docker Compose 서비스와 profile의 권위는 `docker-compose.yml`이다. Sensor A/B의 실제 ONLINE 및
+수집 수락은 별도 검증 대상이다. `make setup`은 의존성과 개발 디렉터리를 준비하지만 Sensor
+인증서를 발급하지 않는다. HTTPS 인증서/신뢰 체계와 계정 초기화는 운영자가 별도로 준비하며
+`deployment.md`, `authentication.md`를 따른다. 필수 Make target 및 최종 검증 순서는
+`TASKS.md`의 `CMD-*`, `VAL-*`가 단일 권위다.
 
 ## 10. MVP 이후 확장점
 

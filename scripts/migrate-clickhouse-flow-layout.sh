@@ -7,7 +7,7 @@ MIGRATION_MAX_THREADS="${MIGRATION_MAX_THREADS:-2}"
 MIGRATION_MAX_MEMORY_BYTES="${MIGRATION_MAX_MEMORY_BYTES:-2147483648}"
 
 for value in "$RETENTION_DAYS" "$MIGRATION_MAX_THREADS" "$MIGRATION_MAX_MEMORY_BYTES"; do
-  if [[ ! "$value" =~ ^[0-9]+$ ]] || [[ "$value" == "0" ]]; then
+  if [[ ! "$value" =~ ^[0-9]+$ ]] || [[ "$value" =~ ^0+$ ]]; then
     echo "numeric migration settings must be positive integers" >&2
     exit 2
   fi
