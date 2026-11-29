@@ -1,4 +1,4 @@
-import { type ReactNode, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { type ExportJob } from './ddosExport';
 import DDoSResponsiveDetail from './DDoSResponsiveDetail';
 import DDoSCandidateInspection from './DDoSCandidateInspection';
@@ -39,7 +39,7 @@ function reportIdentity(report: object) {
   return reportIdentities.get(report)!;
 }
 
-function Content({ report, detailOwner, setDetailOwner, ownerPrefix, current, job }: {
+const Content = memo(function Content({ report, detailOwner, setDetailOwner, ownerPrefix, current, job }: {
   report: DDoSAttackReport;
   detailOwner: string | undefined;
   setDetailOwner: (owner: string | undefined) => void;
@@ -159,7 +159,7 @@ function Content({ report, detailOwner, setDetailOwner, ownerPrefix, current, jo
     })}
     {pageCount > 1 && <nav className="pagination" aria-label={t('DDoS finding pages', 'DDoS 발견 항목 페이지')}><button className="secondary" disabled={page === 0} onClick={() => { setPage(page - 1); setDetailOwner(undefined); }}>{t('Previous', '이전')}</button><span role="status" aria-live="polite">{page + 1} / {pageCount}</span><button className="secondary" disabled={page + 1 >= pageCount} onClick={() => { setPage(page + 1); setDetailOwner(undefined); }}>{t('Next', '다음')}</button></nav>}
   </section>;
-}
+});
 
 type Props = {
   report: DDoSAttackReport;
@@ -180,13 +180,15 @@ function OwnedPanel({ report, detailOwner, setDetailOwner, children, job, source
   const [statusTarget, setStatusTarget] = useState<HTMLElement | null>(null);
   const active = useRef(true);
   useLayoutEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
-  const current = () => active.current && ddosSourceSnapshot(report, job) === sourceSnapshot;
+  // Portal target changes do not change report input. Keep Content's props
+  // stable for those updates, without caching any live authority decision.
+  const current = useCallback(() => active.current && ddosSourceSnapshot(report, job) === sourceSnapshot, [report, job, sourceSnapshot]);
   useLayoutEffect(() => {
     (setDetailOwner ?? setLocalOwner)(undefined);
   }, [setDetailOwner]);
   const signature = `${report.version}:${report.primary_finding_id ?? 'none'}:${String(report.summary?.finding_count ?? 'unknown')}`;
   const owner = setDetailOwner ? detailOwner : localOwner;
-  const select = (next: string | undefined) => { if (current()) (setDetailOwner ?? setLocalOwner)(next); };
+  const select = useCallback((next: string | undefined) => { if (current()) (setDetailOwner ?? setLocalOwner)(next); }, [current, setDetailOwner]);
   const findingPrefix = `ddos:${job?.id ?? ''}:${job?.dataset_id ?? ''}:${reportIdentity(report)}:${signature}`;
   const hasFinding = (id: string) => current() && Boolean(job) && report.findings.filter(item => item.id === id).length === 1;
   const navigateFinding = (id: string) => { if (hasFinding(id)) select(`${findingPrefix}:finding:${id}`); };
