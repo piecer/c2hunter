@@ -383,11 +383,19 @@ cd c2hunter
 test -f .env || cp .env.example .env
 
 # Before continuing, edit .env and replace every change-me value.
-# Use this development configuration only on an isolated, trusted host.
-make up
+# Configure the exact UI origin; keep account auth on and dev-login off.
+# Follow docs/authentication.md for core/auth migration and first-admin bootstrap
+# before starting the application. Use an isolated, trusted host.
+docker compose --env-file .env config --quiet
 ```
 
-`make up` builds and starts the Compose stack and waits for health checks. The one-shot `postgres-migrate` service initializes/upgrades the schema before the Controller and workers start. It is expected to exit successfully rather than stay running. For an existing deployment, back up the database and review migrations before upgrading.
+Follow [Authentication operations](docs/authentication.md#first-installation-explicit-local-bootstrap)
+to start dependencies, migrate the core and separate auth schemas, and create the first named
+administrator from an interactive local terminal. There is no default password or web bootstrap.
+After those steps, `make up` builds and starts the Compose stack and waits for health checks.
+The one-shot `postgres-migrate` initializes/upgrades the core schema, not the auth schema or users;
+it is expected to exit successfully rather than stay running. For an existing deployment, back
+up the database and review migrations before upgrading.
 
 Verify the controller:
 
@@ -397,9 +405,17 @@ curl --fail http://localhost:8000/api/v1/health
 curl --fail http://localhost:8000/api/v1/ready
 ```
 
-Open **http://localhost:8080**. The supplied `.env.example` enables the **Development login** form; enter a username to obtain a temporary development ADMIN session. This is not a password-authenticated production login.
+Open the exact UI origin configured in `C2HUNTER_AUTH_PUBLIC_ORIGIN` and sign in with the named
+account. The default Web port is `8080`; using local HTTP additionally requires the explicit
+loopback-only setting described in the authentication guide. A different hostname or port is
+not the same origin. Missing origin/auth initialization fails closed rather than enabling
+anonymous access.
 
-> The example enables `C2HUNTER_DEV_LOGIN_ENABLED=true`, although the application/Compose fallback is false. The supplied Compose port mappings are not restricted to loopback. Keep this setup off untrusted networks; disable development login and configure authentication and HTTPS ingress before any shared deployment.
+> Compose defaults to `C2HUNTER_ACCOUNT_AUTH_ENABLED=true` and
+> `C2HUNTER_DEV_LOGIN_ENABLED=false`. Account mode rejects development login. The supplied
+> Compose port mappings are not restricted to loopback: restrict local listeners and use
+> authentication plus HTTPS ingress before any shared deployment. Legacy static bearer
+> operation requires explicit account-mode opt-out; it is not the default login path.
 
 For local development, install the pinned Python and web dependencies separately:
 

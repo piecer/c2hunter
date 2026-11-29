@@ -8,8 +8,13 @@ Threats include malicious sensor enrollment, stolen credentials, forged telemetr
 
 ## Identity and authorization
 
-Human users authenticate with Bearer tokens. Sensors authenticate with `X-Sensor-Token` headers
-and credential hashes stored in PostgreSQL — they do not participate in the RBAC role hierarchy.
+Human users authenticate with named accounts and server-side sessions by default. Browser
+writes require session-bound CSRF; bootstrap, password changes, session revocation and audit
+retention are documented in `authentication.md`. This is shared-team RBAC, not tenant isolation.
+Service bearer credentials retain permitted domain operations but cannot manage human accounts
+or sessions; an invalid bearer is not rescued by a cookie and mixed credentials are rejected.
+Sensors authenticate with `X-Sensor-Token` headers and credential hashes stored by the repository
+— they do not participate in the human RBAC role hierarchy.
 
 ### Roles and minimum privilege
 
@@ -21,15 +26,16 @@ The Controller defines three roles (`security.py:14-17`):
 | ANALYST| 2         | Create jobs, cancel/reanalyze, export    |
 | ADMIN  | 3         | Enrollment, sensor config/rotate/revoke, settings |
 
-Every human API route enforces a minimum role (`security.py:140-164`).
-`GET` defaults to `VIEWER`; job creation and candidate mutations require `ANALYST`;
-`sensor-enrollments`, `sensor-groups`, `detector-weight-presets`,
-`sensors/{id}/configuration|rotate|revoke` require `ADMIN`.
+Account mode uses the closed, default-deny route policy in `auth_policy.py`; mounted operations
+are checked by `test_account_auth_policy.py`. Do not infer authority merely from the HTTP method.
+Route-specific ownership and resource checks still apply, including private investigations.
+Health/setup/device routes have explicit policies, not a general anonymous-access exception.
 
-Health checks (`/api/v1/health`, `/ready`, `/metrics`), the dev-login endpoint,
-and sensor-specific routes (heartbeat, flow-batches, pcap-segments, agent-config) skip role checks.
+### Legacy and service token configuration
 
-### Static token configuration
+Explicit `C2HUNTER_ACCOUNT_AUTH_ENABLED=false` selects legacy static-bearer mode while keeping
+`C2HUNTER_API_AUTH_REQUIRED=true`. In account mode, configured service bearers have only their
+documented domain permissions. See `authentication.md` for the exact compatibility boundary.
 
 Configure only SHA-256 hex digests (`security.py:70-99`):
 
@@ -61,13 +67,14 @@ fixed `ADMIN` role and configurable TTL (`C2HUNTER_DEV_TOKEN_TTL_SECONDS`,
 The response includes `access_token`, `token_type: bearer`, `expires_in`, `username`,
 `role: ADMIN`, and a `limitations` disclaimer. Disabled environments return HTTP 404
 (not 403) to avoid fingerprinting. Sessions live only in process memory — they expire on
-Controller restart or TTL expiry. Disable `C2HUNTER_DEV_LOGIN_ENABLED` outside local
-development and use OIDC/MFA instead.
+Controller restart or TTL expiry. Development login defaults off and is rejected when account
+auth is enabled or the environment is production. Use named accounts and HTTPS for shared
+deployments. OIDC, SSO and MFA are not implemented; do not present them as available switches.
 
 ### Rate limiting
 
-Three endpoints are rate-limited per-process with fixed-window counters
-(`security.py:103-127`, configured in `.env.example:23-26`):
+The following legacy/domain endpoints are rate-limited per-process with fixed-window counters
+(`security.py`). Account login has separate bounded controls described in `authentication.md`:
 
 | Endpoint                 | Key        | Default limit  | Window   | Override env                          |
 |--------------------------|------------|----------------|----------|---------------------------------------|
@@ -102,11 +109,18 @@ Cancellation is cooperative and checked between bounded phases; responses never 
 
 ## Input and resource defenses
 
-Validate REST/Pydantic and protobuf fields, normalized IP/CIDR/domain/fingerprint values, BPF policy, pagination limits, capture packet/byte/time limits, decompression/object size, checksums, and schema versions. Use bounded chunks/queues, timeouts, quotas, retry backoff, and idempotency ledgers. Never interpolate user input into paths, object keys, SQL, shell commands, or `Content-Disposition` filenames.
+Validate REST/Pydantic fields, normalized IP/CIDR/domain/fingerprint values, BPF policy, pagination limits, capture packet/byte/time limits, decompression/object size, checksums, and schema versions. The protobuf file is a future transport draft, not the current runtime validator (ADR-0003). Use bounded chunks/queues, timeouts, quotas, retry backoff, and idempotency ledgers. Never interpolate user input into paths, object keys, SQL, shell commands, or `Content-Disposition` filenames.
 
 ## Audit and integrity
 
-Append-only audits cover login, analysis create/cancel/reanalysis, PCAP export/download, allowlist, sensor enrollment/removal, settings, roles, and deletion. Record UTC time, actor, source IP, request ID, action, target, and result. Protect audit retention (default 365 days) and clock synchronization. Preserve detector version, parameter/allowlist snapshot, object checksum, loss/skew warning, and state transitions so a result can be reproduced and challenged.
+The audit contract covers login, analysis create/cancel/reanalysis, PCAP export/download,
+allowlist, sensor enrollment/removal, settings, roles, and deletion. Record UTC time, actor,
+source IP, request ID, action, target, and result. General audit retention defaults to 365 days;
+the separate account-security audit retention defaults to 180 days with protected lifecycle
+records (`authentication.md`). Full cross-domain audit acceptance remains tracked in TASKS.md;
+real PostgreSQL durable-job audit reconciliation is a separate pending gate. Preserve detector
+version, parameter/allowlist snapshot, object checksum, loss/skew warning, and state transitions
+so a result can be reproduced and challenged.
 
 PCAP export object keys and filenames are server-generated/sanitized; storage exceptions are mapped to typed public errors without backend keys, credentials, or provider details. Streaming publication independently counts and hashes exact `bytes` chunks and compensates failed PostgreSQL publication with object deletion. Download validates the complete object before headers, adds `nosniff`, ignores Range rather than exposing partial unvalidated bytes, and closes backend/local resources on exhaustion, faults, or cancellation. Cleanup failures are logged but never replace the primary integrity/storage error.
 

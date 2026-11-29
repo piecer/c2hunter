@@ -18,7 +18,12 @@
 | `users` | `id`, unique `username`, `password_hash` 또는 OIDC subject, `active`, timestamps; 평문 비밀번호 금지 |
 | `roles` | enum `ADMIN, ANALYST, VIEWER, SENSOR` |
 | `user_roles` | `(user_id, role)` unique |
-| `sensor_credentials` | `sensor_id`, certificate serial/fingerprint, expiry, revoked_at; 개인키 저장 금지 |
+| `sensor_credentials` (논리 레코드) | `sensor_id`, `token_hash`, `created_at`, `rotated_at`, `revoked_at`; agent token 원문/개인키 저장 금지. 인증서 serial/fingerprint 또는 agent-token expiry 필드는 없음(ADR-0003) |
+
+위 표의 엔터티는 논리 모델이며 독립 SQL table의 존재를 의미하지 않는다. 현재 Sensor credential은
+repository의 `sensor_credential` 객체로 저장된다. 일회성 enrollment의 `expires_at`과 agent token의
+회전/폐기는 서로 다른 수명주기다. 현재 named-account 물리 스키마와 세션/감사 계약은
+`auth_schema.py`, `authentication.md`를 따른다.
 
 ### 2.2 Sensor
 
@@ -210,4 +215,15 @@ Flow logical key:
 
 ## 7. 마이그레이션·보관
 
-PostgreSQL은 Alembic, ClickHouse는 순번 migration으로 schema version을 관리한다. 파괴적 변경은 producer/consumer 호환 기간을 둔다. cleanup은 PCAP→Flow→heartbeat/result/audit의 각 정책별 batch job으로 실행하며 삭제량/실패를 감사한다. 결과가 참조하는 PCAP이 만료되면 `EXPIRED`를 즉시 표시한다.
+PostgreSQL core는 `python -m c2hunter_controller.migrate`의 명시적 초기화/업그레이드와
+`postgres_schema.py`의 version/layout fingerprint로 검증한다. Alembic을 사용하지 않는다.
+계정 스키마는 별도 `python -m c2hunter_controller.auth_cli init` 단계다.
+ClickHouse fresh schema는 `ClickHouseFlowStore`가 생성하고 기존 flow layout 변경은
+`scripts/migrate-clickhouse-flow-layout.sh`로 명시적으로 수행한다. 순번 migration engine이나
+모든 저장소를 포괄하는 통합 migration gate가 구현됐다고 간주하지 않는다.
+CH shell의 확인/설정 검증, copy 실패·공간 부족·행 수 불일치 시 비공개 및 Controller 복구는
+`controller/tests/test_clickhouse_migration_script.py`로 검증한다. 이 오프라인 명령 대역 테스트는
+실제 ClickHouse SQL 실행·데이터 보존 검증을 대신하지 않는다.
+
+파괴적 변경은 backup과 producer/consumer 호환성 검토 후 수행한다. 보관 정책별 cleanup과
+참조 PCAP 만료 표시는 `TASKS.md` P5-001의 전체 수락 범위이며 미완료 항목을 유지한다.
