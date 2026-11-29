@@ -81,7 +81,10 @@ export default function DDoSAIInterpretation({ jobId, completed }: { jobId: stri
   const canStart = completed && config?.available === true && config.ddos_interpretation === true
     && (!config.remote || allowRemote) && !capabilities.isError && runs.isSuccess && runs.data?.discovery === 'resolved' && !runs.discoveryError && !runs.continuationPending && !runs.isFetching && !detail.isError && !detail.isFetching && !statusUnknown && (!latest || detail.isSuccess) && !active;
   const result = current?.status === 'COMPLETED' ? decodeDDoSInterpretation(current.ddos_interpretation) : undefined;
-  const navigationAllowed = currentOwner() && completed && current?.status === 'COMPLETED' && current.id === (selectedId ?? latest?.id ?? displaySaved?.id) && current.analysis_job_id === jobId && shared?.jobId === jobId && typeof current.dataset_id === 'string' && current.dataset_id.length > 0 && current.dataset_id === shared?.datasetId;
+  // A hidden/empty AI surface still rerenders on each report-owner transition.
+  // Inspect the full live source only when the cheap navigation prerequisites
+  // admit a candidate; the same authority fence also remains at click time.
+  const navigationAllowed = completed && current?.status === 'COMPLETED' && current.id === (selectedId ?? latest?.id ?? displaySaved?.id) && current.analysis_job_id === jobId && shared?.jobId === jobId && typeof current.dataset_id === 'string' && current.dataset_id.length > 0 && current.dataset_id === shared?.datasetId && currentOwner();
   // Public run responses omit ddos_input and carry no saved-report commitment.
   // IDs cannot authenticate historical measurements, even immediately after POST.
   const citations = (ids: string[], claim: string) => <span>{ids.map(id => <span key={id}><button type="button" className="secondary" disabled>{id}</button><button type="button" className="secondary" id={`ddos-claim:${jobId}:${claim}:${id}`} disabled={!navigationAllowed || !shared?.hasFinding?.(id)} onClick={event => { if (navigationAllowed && currentOwner() && shared?.hasFinding?.(id)) { setClaimReturn({ key: resultKey, source: shared.prefix, id: event.currentTarget.id }); shared.navigateFinding?.(id); } }}>{t('Inspect current report, not verified saved evidence:', '현재 보고서 조사 — 저장 근거 검증 아님:')} {id}</button></span>)}</span>;
