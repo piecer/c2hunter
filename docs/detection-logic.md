@@ -121,7 +121,29 @@ Analyst가 수동 TI lookup을 실행해도 그 결과가 operational candidate�
 
 ### 3.2 PERIODIC_BEACON (최대 15)
 
-내부 host↔외부 IP event timestamp를 정렬하고 inter-arrival time을 streaming window로 계산한다. 최소 표본 기본값은 요청의 `periodicity_min_samples`(예: 5)다.
+TCP 자격·control flood 억제를 통과한 event를 내부 host, sensor, protocol, 외부 service port,
+방향별 시간열로 나눈 뒤 timestamp를 정렬해 inter-arrival time을 계산한다.
+재접속마다 바뀌는 client ephemeral port는 시간열을 나누지 않는다.
+최소 표본은 각 시간열에서 요청의 `periodicity_min_samples`(기본 5)를 만족해야 한다.
+UNKNOWN/BIDIRECTIONAL 기록도 내부망 기준으로 식별한 송신·수신 측을 분리하고,
+명시적 방향 기록과는 별도 시간열로 유지한다.
+
+이 분리는 443에서도 요청 30초 간격에 응답 +1초가 추가됐을 때 간격을 1초·29초로
+혼합하여 비콘 근거가 사라지는 문제를 방지한다. 443 자체에 추가 점수를 주지는 않는다.
+원본 양방향 기록은 그대로 유지하며 TCP 세션 품질 등 다른 detector에서도 사용한다.
+CV가 낮고 독립 event가 많은 시간열을 우선하며, 동률은 표본 수와 시간열 식별자 순서로 결정한다.
+선택한 주기와 일치하는 regular 시간열만 evidence의 표본·크기·sensor 집계에 포함하고,
+host는 중복 없이 센다. 여러 시간열이 있어도 후보당 evidence는 하나이며 최대 15점이다.
+주기 일치 판정은 표시용 반올림 전의 실제 간격으로 수행한다.
+
+packet 단위 TCP에서는 handshake·ACK와 여러 data packet이 한 번의 통신에 섞일 수 있다.
+원래 시간열이 비주기적일 때만, TCP flag가 관측되고 각 기록이 packet 1개·duration 0인
+시간열에 한해 gap 크기 차이로 burst를 한 번 분할한다. 최대 burst 길이는 2초이며,
+burst 사이 idle은 최대 burst 길이의 5배 이상이어야 한다. 각 event에 payload가 있어야
+하고 독립 event 수가 최소 표본 조건을 만족해야 한다. 주기가 잘 나오도록 여러 분할을
+탐색하지 않는다. 길거나 겹치거나 구분이 불확실한 burst는 이 보완 경로에서 제외한다.
+`sample_count`는 실제 관측 행 수, `event_count`는 주기 계산의 독립 event 수다.
+event에 포함된 control/data 기록은 크기·내용·packet 수 계산에서 버리지 않는다.
 
 계산값:
 - mean/std inter-arrival, coefficient of variation(CV)
@@ -136,12 +158,24 @@ Evidence metrics: sample count, period, jitter/CV, autocorrelation, size similar
 ### 3.2.1 SINGLE_HOST_BEACON (최대 35)
 
 기존 다중-host 중심 탐지의 사각지대를 보완한다. 한 내부 host만 관찰되더라도 최소 5개
-표본, interval CV ≤0.30, 평균 packet count ≤10을 만족하고 동일 Payload hash 비율이
+방향별 시간열의 표본, interval CV ≤0.30, event당 평균 packet count ≤10을 만족하고 동일 Payload hash 비율이
 60% 이상이거나 packet-size CV가 0.20 이하이면 복합 beacon evidence를 만든다.
 이 evidence가 있는 단일 host 감점은 -10으로 완화한다. 따라서 낮은 점수까지 표시하는
 hunting 설정에서는 단일 감염 초기 단계도 검토할 수 있다.
 
-Evidence metrics: sample count, period/CV, payload stability, size CV, average packets, sensors.
+각 시간열에서 주기와 Payload/크기 조건을 함께 확인하고, 위 우선순위로 통과한 하나만
+선택한다. 응답 burst나 다른 service의 크기를 해당 시간열의 통계에 섞지 않으며,
+여러 시간열이 통과해도 최대 35점은 중복 가산하지 않는다.
+두 비콘 detector의 의미 버전은 `1.3.0`이다. TCP gate, allowlist, 최소 후보 점수와
+`max_candidates`는 그대로 적용한다. 기존 완료 결과는 자동 갱신하지 않으므로 새 로직을
+적용하려면 재분석해야 한다.
+
+규칙적인 정상 HTTPS polling도 같은 주기·크기 패턴을 보이면 후보가 될 수 있다.
+비콘 점수는 악성 확정이 아니라 조사 우선순위다. 정상 서비스의 명시적 allowlist와
+도메인·인증서·Payload 등 추가 근거를 함께 확인하며, 포트 443만으로 정상 또는 악성을
+판정하지 않는다.
+
+Evidence metrics: sample/event count, period/CV, payload stability, size CV, average packets per event, sensors.
 
 ### 3.2.2 ANALYST_PAYLOAD_SIGNATURE (최대 80)
 
