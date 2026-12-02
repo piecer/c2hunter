@@ -23,6 +23,8 @@ from .tcp_sessions import (
 )
 
 TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION = "1.2.0"
+DIRECTIONAL_BEACON_DETECTOR_VERSION = "1.3.0"
+_DIRECTIONAL_BEACON_DETECTORS = frozenset({"periodic_beacon", "single_host_composite_beacon"})
 _TCP_CONTROL_SUPPRESSION_DETECTORS = frozenset(
     {
         "common_destination",
@@ -87,11 +89,12 @@ def _base_evidence(
     warnings: tuple[str, ...] = (),
 ) -> Evidence:
     timestamps = [flow.timestamp for _, flow in rows]
-    version = (
-        TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION
-        if detector in _TCP_CONTROL_SUPPRESSION_DETECTORS
-        else "1.0.0"
-    )
+    if detector in _DIRECTIONAL_BEACON_DETECTORS:
+        version = DIRECTIONAL_BEACON_DETECTOR_VERSION
+    elif detector in _TCP_CONTROL_SUPPRESSION_DETECTORS:
+        version = TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION
+    else:
+        version = "1.0.0"
     return Evidence(
         candidate,
         kind,
@@ -264,38 +267,160 @@ class NonWellKnownPortDetector:
 
 
 @dataclass(frozen=True)
+class _BeaconStream:
+    key: tuple[str, str, str, int, str]
+    rows: list[tuple[str, Flow]]
+    period: float
+    cv: float
+    event_count: int
+
+
+def _packet_beacon_events(
+    ordered: list[tuple[str, Flow]], minimum: int
+) -> list[list[tuple[str, Flow]]]:
+    """One conservative burst partition, without dropping control/data rows.
+
+    This fallback is only for irregular packet-level TCP streams after session
+    qualification. Pick the largest separation of gap scales, not the partition
+    with the best cadence. Bursts must fit within two seconds and be separated
+    by at least five times their entire span. No port or payload value is special.
+    """
+    if not all(
+        flow.protocol.upper() == "TCP"
+        and flow.tcp_flags_observed
+        and flow.packet_count == 1
+        and flow.duration_seconds == 0
+        for _, flow in ordered
+    ):
+        return []
+    gaps = [
+        (right[1].timestamp - left[1].timestamp).total_seconds()
+        for left, right in zip(ordered, ordered[1:], strict=False)
+    ]
+    positive = sorted(set(gap for gap in gaps if gap > 0))
+    splits = [
+        (high / low, low)
+        for low, high in zip(positive, positive[1:], strict=False)
+        if low <= 2 and high >= 5 * low
+    ]
+    if not splits:
+        return []
+    _, threshold = max(splits)
+    events = [[ordered[0]]]
+    for gap, row in zip(gaps, ordered[1:], strict=True):
+        if gap > threshold:
+            events.append([])
+        events[-1].append(row)
+    if len(events) < minimum:
+        return []
+    maximum_span = max(
+        (event[-1][1].timestamp - event[0][1].timestamp).total_seconds() for event in events
+    )
+    minimum_idle = min(gap for gap in gaps if gap > threshold)
+    if maximum_span > 2 or minimum_idle < 5 * maximum_span:
+        return []
+    # A handshake/ACK train alone is not an independent application exchange.
+    if not all(any((flow.payload_length or 0) > 0 for _, flow in event) for event in events):
+        return []
+    return events
+
+
+def _regular_beacon_streams(
+    context: AnalysisContext, rows: list[tuple[str, Flow]]
+) -> list[_BeaconStream]:
+    """Measure retained observations per directional service, never per TCP 5-tuple.
+
+    Call only after _groups: session/retry/flood suppression must precede cadence.
+    Client ephemeral ports deliberately do not partition repeated connections.
+    """
+    streams: dict[tuple[str, str, str, int, str], list[tuple[str, Flow]]] = defaultdict(list)
+    for host, flow in rows:
+        port = _service_port(context, flow)
+        direction = flow.direction.upper()
+        if direction not in {"OUTBOUND", "INBOUND"}:
+            # _groups already resolved the internal host from configured networks.
+            # Keep ambiguous aggregates distinct from authoritative directional rows.
+            side = "OUTBOUND" if flow.source_ip == host else "INBOUND"
+            direction = f"{direction}:{side}"
+        key = (
+            host,
+            flow.sensor_id,
+            flow.protocol.upper(),
+            port if port is not None else -1,
+            direction,
+        )
+        streams[key].append((host, flow))
+    minimum = max(2, int(context.parameters.get("periodicity_min_samples", 5)))
+    maximum_cv = float(context.parameters.get("maximum_beacon_cv", 0.30))
+    regular: list[_BeaconStream] = []
+    for key, selected in sorted(streams.items()):
+        if len(selected) < minimum:
+            continue
+        if all(
+            flow.protocol.upper() == "TCP"
+            and flow.tcp_flags_observed
+            and flow.packet_count == 1
+            and flow.duration_seconds == 0
+            for _, flow in selected
+        ) and not any(
+            (flow.payload_length or 0) > 0 or flow.payload_hash or flow.tcp_syn_only_count
+            for _, flow in selected
+        ):
+            # Raw response-side control rows alone are not an application
+            # exchange. Keep legacy initiating-SYN cadence behavior unchanged.
+            continue
+        ordered = sorted(selected, key=lambda row: row[1].timestamp)
+        times = [flow.timestamp for _, flow in ordered]
+        intervals = [
+            (right - left).total_seconds() for left, right in zip(times, times[1:], strict=False)
+        ]
+        mean = statistics.fmean(intervals)
+        cv = statistics.pstdev(intervals) / mean if mean else math.inf
+        event_count = len(selected)
+        if mean <= 0 or cv > maximum_cv:
+            events = _packet_beacon_events(ordered, minimum)
+            if not events:
+                continue
+            event_count = len(events)
+            times = [event[0][1].timestamp for event in events]
+            intervals = [
+                (right - left).total_seconds()
+                for left, right in zip(times, times[1:], strict=False)
+            ]
+            mean = statistics.fmean(intervals)
+            cv = statistics.pstdev(intervals) / mean if mean else math.inf
+        if mean > 0 and cv <= maximum_cv:
+            regular.append(_BeaconStream(key, ordered, mean, cv, event_count))
+    return regular
+
+
+@dataclass(frozen=True)
 class PeriodicBeaconDetector:
     name: str = "periodic_beacon"
-    version: str = TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION
+    version: str = DIRECTIONAL_BEACON_DETECTOR_VERSION
 
     def analyze(self, context: AnalysisContext) -> list[Evidence]:
-        minimum = int(context.parameters.get("periodicity_min_samples", 5))
         result: list[Evidence] = []
         for candidate, rows in _groups(context).items():
-            by_host: dict[str, list[Flow]] = defaultdict(list)
-            for host, flow in rows:
-                by_host[host].append(flow)
-            regular: list[tuple[str, float, float, int]] = []
-            for host, flows in by_host.items():
-                times = sorted(flow.timestamp.timestamp() for flow in flows)
-                if len(times) < minimum:
-                    continue
-                intervals = [right - left for left, right in zip(times, times[1:], strict=False)]
-                mean = statistics.fmean(intervals)
-                cv = statistics.pstdev(intervals) / mean if mean else math.inf
-                if 0 < mean and cv <= float(context.parameters.get("maximum_beacon_cv", 0.30)):
-                    regular.append((host, mean, cv, len(times)))
+            regular = _regular_beacon_streams(context, rows)
             if not regular:
                 continue
-            # Keep short beacon periods meaningful; only coarse-bin periods where a
-            # five-second bucket cannot collapse the estimate to zero.
-            median_period = statistics.median(item[1] for item in regular)
-            period = round(median_period / 5) * 5 if median_period >= 5 else median_period
-            cv = statistics.fmean(item[2] for item in regular)
-            matching = [item for item in regular if abs(item[1] - period) / period <= 0.30]
-            selected = [
-                (host, flow) for host, flow in rows if host in {item[0] for item in matching}
+            # Anchor to one observed cadence instead of averaging unrelated services
+            # into a period that no stream exhibits. Ties are input-order independent.
+            best = min(
+                regular, key=lambda item: (item.cv, -item.event_count, -len(item.rows), item.key)
+            )
+            # Match against the actual anchor, never a coarse display bin.
+            matching = [
+                item for item in regular if abs(item.period - best.period) / best.period <= 0.30
             ]
+            period = round(best.period / 5) * 5 if best.period >= 5 else best.period
+            # Preserve established display rounding only while the anchor
+            # itself fits that bin. A 7s cadence must not disappear into 5s.
+            if abs(best.period - period) / period > 0.30:
+                period = best.period
+            cv = statistics.fmean(item.cv for item in matching)
+            selected = [row for item in matching for row in item.rows]
             sizes = [size for _, flow in selected for size in flow.packet_sizes] or [
                 flow.total_bytes for _, flow in selected
             ]
@@ -305,13 +430,14 @@ class PeriodicBeaconDetector:
                 else 0.0
             )
             metrics = {
-                "sample_count": sum(item[3] for item in matching),
+                "sample_count": len(selected),
+                "event_count": sum(item.event_count for item in matching),
                 "period_seconds": round(period, 6),
                 "coefficient_of_variation": cv,
                 "jitter_ratio": cv,
                 "autocorrelation": max(0.0, 1.0 - cv),
                 "size_similarity": max(0.0, 1.0 - size_cv),
-                "matching_hosts": len(matching),
+                "matching_hosts": len({host for host, _ in selected}),
                 "distinct_sensors": len({flow.sensor_id for _, flow in selected}),
             }
             result.append(
@@ -331,57 +457,56 @@ class PeriodicBeaconDetector:
 @dataclass(frozen=True)
 class SingleHostCompositeBeaconDetector:
     name: str = "single_host_composite_beacon"
-    version: str = TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION
+    version: str = DIRECTIONAL_BEACON_DETECTOR_VERSION
 
     def analyze(self, context: AnalysisContext) -> list[Evidence]:
-        minimum = int(context.parameters.get("periodicity_min_samples", 5))
-        maximum_cv = float(context.parameters.get("maximum_beacon_cv", 0.30))
         result: list[Evidence] = []
         for candidate, rows in _groups(context).items():
-            if len({host for host, _ in rows}) != 1 or len(rows) < minimum:
+            if len({host for host, _ in rows}) != 1:
                 continue
-            ordered = sorted(rows, key=lambda item: item[1].timestamp)
-            intervals = [
-                (right[1].timestamp - left[1].timestamp).total_seconds()
-                for left, right in zip(ordered, ordered[1:], strict=False)
-            ]
-            mean_interval = statistics.fmean(intervals)
-            interval_cv = (
-                statistics.pstdev(intervals) / mean_interval if mean_interval else math.inf
+            # Strongest cadence first, then sample support, then stable stream identity.
+            # Emit only the first shape-qualified stream, not one bonus per stream.
+            regular = sorted(
+                _regular_beacon_streams(context, rows),
+                key=lambda item: (item.cv, -item.event_count, -len(item.rows), item.key),
             )
-            if mean_interval <= 0 or interval_cv > maximum_cv:
-                continue
-            hashes = Counter(flow.payload_hash for _, flow in rows if flow.payload_hash)
-            payload_stability = max(hashes.values()) / len(rows) if hashes else 0.0
-            sizes = [size for _, flow in rows for size in flow.packet_sizes] or [
-                flow.total_bytes for _, flow in rows
-            ]
-            average_size = statistics.fmean(sizes) if sizes else 0.0
-            size_cv = statistics.pstdev(sizes) / average_size if average_size else math.inf
-            average_packets = statistics.fmean(flow.packet_count for _, flow in rows)
-            if (payload_stability < 0.60 and size_cv > 0.20) or average_packets > 10:
-                continue
-            metrics = {
-                "sample_count": len(rows),
-                "period_seconds": round(mean_interval, 6),
-                "coefficient_of_variation": interval_cv,
-                "payload_stability": payload_stability,
-                "size_coefficient_of_variation": size_cv,
-                "average_packets": average_packets,
-                "distinct_sensors": len({flow.sensor_id for _, flow in rows}),
-            }
-            result.append(
-                _base_evidence(
-                    candidate,
-                    "SINGLE_HOST_BEACON",
-                    self.name,
-                    35,
-                    rows,
-                    metrics,
-                    "단일 내부 호스트의 저용량 주기 통신과 안정된 Payload/크기 패턴",
-                    confidence=0.7,
+            for stream in regular:
+                selected = stream.rows
+                hashes = Counter(flow.payload_hash for _, flow in selected if flow.payload_hash)
+                payload_stability = max(hashes.values()) / len(selected) if hashes else 0.0
+                sizes = [size for _, flow in selected for size in flow.packet_sizes] or [
+                    flow.total_bytes for _, flow in selected
+                ]
+                average_size = statistics.fmean(sizes) if sizes else 0.0
+                size_cv = statistics.pstdev(sizes) / average_size if average_size else math.inf
+                average_packets = (
+                    sum(flow.packet_count for _, flow in selected) / stream.event_count
                 )
-            )
+                if (payload_stability < 0.60 and size_cv > 0.20) or average_packets > 10:
+                    continue
+                metrics = {
+                    "sample_count": len(selected),
+                    "event_count": stream.event_count,
+                    "period_seconds": round(stream.period, 6),
+                    "coefficient_of_variation": stream.cv,
+                    "payload_stability": payload_stability,
+                    "size_coefficient_of_variation": size_cv,
+                    "average_packets": average_packets,
+                    "distinct_sensors": len({flow.sensor_id for _, flow in selected}),
+                }
+                result.append(
+                    _base_evidence(
+                        candidate,
+                        "SINGLE_HOST_BEACON",
+                        self.name,
+                        35,
+                        selected,
+                        metrics,
+                        "단일 내부 호스트의 저용량 주기 통신과 안정된 Payload/크기 패턴",
+                        confidence=0.7,
+                    )
+                )
+                break
         return result
 
 
