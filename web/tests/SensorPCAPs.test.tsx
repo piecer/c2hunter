@@ -33,7 +33,7 @@ it('lists sensor PCAP archives from navigation and downloads with API authentica
     return json({ error: { message: 'Not found' } }, 404);
   });
   vi.stubGlobal('fetch', fetchMock);
-  vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:pcap'), revokeObjectURL: vi.fn() });
+  vi.stubGlobal('URL', class extends URL { static createObjectURL = vi.fn(() => 'blob:pcap'); static revokeObjectURL = vi.fn(); });
   vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
 
   render(
@@ -75,7 +75,7 @@ it('shows and downloads only PCAP archives linked to the current analysis', asyn
     return json({ error: { message: 'Not found' } }, 404);
   });
   vi.stubGlobal('fetch', fetchMock);
-  vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:pcap'), revokeObjectURL: vi.fn() });
+  vi.stubGlobal('URL', class extends URL { static createObjectURL = vi.fn(() => 'blob:pcap'); static revokeObjectURL = vi.fn(); });
   vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
 
   render(

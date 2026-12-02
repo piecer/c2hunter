@@ -959,7 +959,7 @@ describe('C2Hunter UI', () => {
       }
       return new Response(JSON.stringify(responses[path] ?? { items: [] }), { status: responses[path] ? 200 : 404 });
     });
-    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:filtered-pcap'), revokeObjectURL: vi.fn() });
+    vi.stubGlobal('URL', class extends URL { static createObjectURL = vi.fn(() => 'blob:filtered-pcap'); static revokeObjectURL = vi.fn(); });
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
     renderAt('/analyses/job-1', fetchMock);
     const user = userEvent.setup();
@@ -1227,7 +1227,7 @@ describe('C2Hunter UI', () => {
       }
       return new Response(JSON.stringify(responses[path]), { status: responses[path] ? 200 : 404 });
     });
-    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:candidate-pcap'), revokeObjectURL: vi.fn() });
+    vi.stubGlobal('URL', class extends URL { static createObjectURL = vi.fn(() => 'blob:candidate-pcap'); static revokeObjectURL = vi.fn(); });
     let downloadedFilename = '';
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
       downloadedFilename = this.download;
