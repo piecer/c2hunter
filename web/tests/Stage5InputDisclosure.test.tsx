@@ -44,7 +44,7 @@ for (const upload of [true, false]) for (const module of ['c2', 'network_anomaly
   toggle();
   fireEvent.submit(form);
   await screen.findByText('Retained admission failure');
-  const analysis = module === 'c2' ? { module, profile: 'ddos_botnet', minimum_candidate_score: upload ? 0 : 50, minimum_distinct_clients: 3, ...(upload ? { periodicity_min_samples: 5 } : {}), ml_anomaly_enabled: false, ml_anomaly_allow_standalone: false } : { module, ...(module === 'ddos_attack' ? ddos : {}) };
+  const analysis = module === 'c2' ? { module, profile: 'ddos_botnet', max_candidates: 100, minimum_candidate_score: upload ? 0 : 50, minimum_distinct_clients: 3, ...(upload ? { periodicity_min_samples: 5 } : {}), ml_anomaly_enabled: false, ml_anomaly_allow_standalone: false } : { module, ...(module === 'ddos_attack' ? ddos : {}) };
   const base = { name: 'Stage5 input', idempotency_key: expect.any(String), internal_networks: upload ? ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'] : ['10.0.0.0/8'], analysis, ...(module === 'ddos_attack' ? { ddos_normal_reference: null } : {}) };
   const expected = upload ? { ...base, description: '', filename: 'test.pcap', analysis_module: module } : { ...base, sensor_ids: ['sensor-A'], mode: 'LIVE', start_time: expect.any(String), end_time: expect.any(String), capture: { duration_seconds: 300, max_packets: 2000000, directions: ['INBOUND', 'OUTBOUND'], bpf_filter: 'ip', store_pcap: true } };
   expect(post.mock.calls[0]).toEqual([upload ? '/pcap-analysis-jobs/initiate' : '/analysis-jobs', expected]);
@@ -54,6 +54,7 @@ for (const upload of [true, false]) for (const module of ['c2', 'network_anomaly
   else { change('Maximum packets', '1234'); change('BPF filter', 'tcp'); fireEvent.click(screen.getByLabelText('OUTBOUND')); fireEvent.click(screen.getByLabelText('Store PCAP')); }
   if (module === 'c2') {
     change('Minimum score', '0');
+    change('Max candidates (최대 후보 수)', '7');
     fireEvent.click(screen.getByLabelText('후보군 대비 이상 통신 탐지 사용'));
     fireEvent.change(screen.getAllByRole('spinbutton', { name: / 가중치$/ })[0], { target: { value: '0' } });
   }
@@ -69,7 +70,7 @@ for (const upload of [true, false]) for (const module of ['c2', 'network_anomaly
   fireEvent.submit(form);
   await waitFor(() => expect(post).toHaveBeenCalledTimes(2));
   await screen.findByText('Retained admission failure');
-  const expectedEdited = { ...expected, internal_networks: ['192.0.2.0/24'], ...(upload ? { description: 'Retained note' } : { capture: { duration_seconds: 300, max_packets: 1234, directions: ['INBOUND'], bpf_filter: 'tcp', store_pcap: false } }), ...(module === 'ddos_attack' ? { ddos_normal_reference: { job_id: 'normal-job', dataset_id: 'normal-data' } } : {}), analysis: { ...analysis, ...(module === 'c2' ? { minimum_candidate_score: 0, ml_anomaly_enabled: true, detector_weights: { ...weights, common_destination: 0 } } : module === 'ddos_attack' ? { ddos_response_ratio_max: 0 } : {}) } };
+  const expectedEdited = { ...expected, internal_networks: ['192.0.2.0/24'], ...(upload ? { description: 'Retained note' } : { capture: { duration_seconds: 300, max_packets: 1234, directions: ['INBOUND'], bpf_filter: 'tcp', store_pcap: false } }), ...(module === 'ddos_attack' ? { ddos_normal_reference: { job_id: 'normal-job', dataset_id: 'normal-data' } } : {}), analysis: { ...analysis, ...(module === 'c2' ? { max_candidates: 7, minimum_candidate_score: 0, ml_anomaly_enabled: true, detector_weights: { ...weights, common_destination: 0 } } : module === 'ddos_attack' ? { ddos_response_ratio_max: 0 } : {}) } };
   expect(post.mock.calls[1]).toEqual([upload ? '/pcap-analysis-jobs/initiate' : '/analysis-jobs', expectedEdited]);
 });
 
