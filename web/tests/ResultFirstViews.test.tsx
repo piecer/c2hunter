@@ -262,11 +262,11 @@ it('retains controlled reanalysis weights and pending errors across work switche
   let reject!: (error: Error) => void;
   post.mockImplementation(() => new Promise((_, fail) => { reject = fail; }));
   fireEvent.click(await screen.findByRole('button', { name: '작업 정보' }));
-  const weights = screen.getAllByRole('spinbutton');
-  fireEvent.change(weights[0], { target: { value: '1.7' } });
+  const weight = screen.getByRole('spinbutton', { name: '공통 목적지 가중치' });
+  fireEvent.change(weight, { target: { value: '1.7' } });
   fireEvent.click(screen.getByRole('button', { name: '결과·근거' }));
   fireEvent.click(screen.getByRole('button', { name: '작업 정보' }));
-  expect(screen.getAllByRole('spinbutton')[0]).toHaveValue(1.7);
+  expect(screen.getByRole('spinbutton', { name: '공통 목적지 가중치' })).toHaveValue(1.7);
   fireEvent.click(screen.getByRole('button', { name: '탐지 가중치로 재분석' }));
   fireEvent.click(screen.getByRole('button', { name: '결과·근거' }));
   expect(screen.getByText('재분석 생성 중…')).toBeVisible();
@@ -275,7 +275,7 @@ it('retains controlled reanalysis weights and pending errors across work switche
   await act(async () => reject(new Error('Reanalysis rejected')));
   expect(await screen.findByText('Reanalysis rejected')).toBeVisible();
   fireEvent.click(screen.getByRole('button', { name: '작업 정보' }));
-  expect(screen.getAllByRole('spinbutton')[0]).toHaveValue(1.7);
+  expect(screen.getByRole('spinbutton', { name: '공통 목적지 가중치' })).toHaveValue(1.7);
   expect(await screen.findByText('Reanalysis rejected')).toBeVisible();
   expect(post).toHaveBeenCalledTimes(1);
 });
