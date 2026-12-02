@@ -13,6 +13,23 @@ class Detector:
 
 `AnalysisContext`는 dataset/time range, selected sensors, internal CIDRs, normalized Flow/event query, clock offsets, profile parameters, allowlist snapshot을 제공한다. `Evidence`는 candidate IP, type, detector/version, raw metric, 0 이상 contribution, 설명, 관련 host/sensor/time, 신뢰도·warning을 포함한다. detector는 최종 점수를 직접 덮어쓰지 않는다.
 
+### 분석별 후보 선정 상한
+
+`analysis.max_candidates`는 분석 한 번에서 저장할 최대 후보 수다. 기본값은 **100개**이며
+**1~10,000의 정수**만 허용한다. 일반 분석과 PCAP 업로드의 고급 설정에서 지정할 수 있다.
+재분석 API의 `max_candidates`를 생략하면 원본 설정을 상속하고, 지정하면 새 작업에만
+적용한다. 옵션이 없는 구버전 대기 작업에는 기본값을 적용하지만 기존 저장 결과는 삭제하지 않는다.
+
+Allowlist와 점수 정책을 적용한 뒤 `(-score, candidate_ip)` 순으로 상위 N개를 선정한다.
+점수 기준의 예외인 `COMMUNICATION_STATUS`도 총 후보 수 상한에는 포함한다. 상세 traffic
+집계·후보 직렬화·저장·자동 등록/TI 조회 전에 제한하며, Controller는 구버전 worker가
+상한보다 많은 결과를 반환하더라도 저장된 작업 설정을 기준으로 다시 제한한다.
+
+작업의 `candidate_selection`에는 `limit`, `eligible_count`, `selected_count`,
+`omitted_count`, `truncated`가 기록된다. 상한으로 제외된 후보가 있으면 UI에 표시하지만,
+정상적으로 완료된 분석을 실행 실패로 바꾸지는 않는다. 원본 flow와 관측 증거는 유지한다.
+이 옵션은 탐지 계산량 전체나 별도 AI/BEHAVIOR 검토 풀을 제한하는 옵션이 아니다.
+
 ## 2. 전처리
 
 1. **범위 제한**: job/dataset/time/sensor/protocol 조건으로 streaming query한다.

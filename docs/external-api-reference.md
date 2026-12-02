@@ -1,9 +1,23 @@
 # 외부 API 참조 (External API Reference)
 
+## 분석별 Candidate 선정 상한
+
+일반 분석 및 `POST /api/v1/pcap-analysis-jobs/initiate` JSON의
+`analysis.max_candidates`는 **1~10,000의 정수**, 기본 **100**이다.
+단일 요청 PCAP 업로드(`POST /api/v1/pcap-analysis-jobs`)는 같은 이름의 query parameter를
+사용한다. 재분석 요청의 최상위 `max_candidates`는 선택 사항이며 생략하면 원본 설정을
+상속한다. 0은 무제한을 의미하지 않으며 거부된다.
+
+점수 기준을 통과한 후보를 점수 내림차순·동률 IP 오름차순으로 제한한다. 통신 상태 후보도
+공통 상한에 포함한다. `candidate_count`는 실제 저장된 수이며, 작업의
+`candidate_selection`은 `limit`, `eligible_count`, `selected_count`, `omitted_count`,
+`truncated`를 제공한다. 기존 저장 후보는 변경하지 않으며 원본 flow는 유지한다.
+별도 AI/BEHAVIOR 발견 풀과 DDoS/Network 관찰 결과에는 이 선정 정책을 적용하지 않는다.
+
 ## Candidate 자동 위협 인텔리전스
 
 분석 결과에 Candidate가 저장되면 Controller는 구성된 외부 공급자를 점수 상위 순으로 자동
-조회한다. `C2HUNTER_CANDIDATE_AUTO_ENRICHMENT_LIMIT`은 작업별 최대 후보 수이며 `0`이면
+조회한다. `C2HUNTER_CANDIDATE_AUTO_ENRICHMENT_LIMIT`은 저장된 후보 중 작업별 자동 조회 대상 수이며 `0`이면
 자동 조회를 끈다. 조회는 worker 수와 전역 in-flight queue capacity가 제한된 executor에서
 실행되므로 외부 서비스 실패, timeout, backlog가 분석 작업의 `COMPLETED` 전이를 막지 않는다.
 용량을 초과한 조회는 민감한 내부 정보 없이 `FAILED` resource로 기록된다.

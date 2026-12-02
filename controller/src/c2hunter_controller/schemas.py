@@ -306,6 +306,7 @@ class AnalysisParameters(BaseModel):
     profile: str = Field(default="ddos_botnet", min_length=1, max_length=100)
     minimum_distinct_clients: int = Field(default=3, ge=2, le=100000)
     minimum_candidate_score: int = Field(default=0, ge=0, le=100)
+    max_candidates: int = Field(default=100, ge=1, le=10000, strict=True)
     command_correlation_window_seconds: int = Field(default=10, ge=1, le=30)
     periodicity_min_samples: int = Field(default=5, ge=3, le=100000)
     well_known_port_max: int = Field(default=1023, ge=0, le=65535)
@@ -1902,6 +1903,7 @@ class ReanalysisRequest(BaseModel):
     ddos_normal_reference: DDoSNormalReference | None = None
     idempotency_key: str = Field(min_length=1, max_length=200)
     minimum_candidate_score: int | None = Field(default=None, ge=0, le=100)
+    max_candidates: int | None = Field(default=None, ge=1, le=10000, strict=True)
     minimum_distinct_clients: int | None = Field(default=None, ge=2)
     detector_weights: dict[str, float] | None = None
     ddos_min_source_count: int | None = Field(default=None, ge=2, le=100000, strict=True)
