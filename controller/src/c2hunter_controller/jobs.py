@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
+from c2hunter_analysis.candidate_selection import candidate_limit, select_scored_candidates
 from c2hunter_analysis.custom import (
     DetectorRegistryCache,
     normalize_custom_detector_directory,
@@ -300,13 +301,11 @@ def evaluate_candidates(
 def calculate(
     job: dict[str, Any], allowlist: list[dict[str, Any]] | None = None
 ) -> list[dict[str, Any]]:
+    limit = candidate_limit(job["analysis"])
     scored = evaluate_candidates(job, allowlist)
     minimum_score = int(job["analysis"]["minimum_candidate_score"])
-    retained = [
-        candidate
-        for candidate in scored
-        if candidate.score >= minimum_score or candidate.candidate_kind == "COMMUNICATION_STATUS"
-    ]
+    retained, selection = select_scored_candidates(scored, minimum_score, limit)
+    job["candidate_selection"] = selection
     traffic = summarize_candidate_traffic(
         job["flow_records"], {candidate.candidate_ip for candidate in retained}
     )

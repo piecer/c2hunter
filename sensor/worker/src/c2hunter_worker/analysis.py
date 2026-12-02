@@ -5,6 +5,10 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any
 
+from c2hunter_analysis.candidate_selection import (
+    candidate_limit,
+    select_scored_candidates,
+)
 from c2hunter_analysis.custom import (
     DetectorRegistryCache,
     normalize_custom_detector_directory,
@@ -37,6 +41,7 @@ def execute_analysis(payload: dict[str, Any]) -> dict[str, Any]:
         return analyze_ddos_job(payload)
     if module != "c2":
         raise ValueError(f"unsupported analysis module: {module}")
+    limit = candidate_limit(payload.get("analysis", {}))
     flows: list[Flow] = []
     for stored in payload.get("flow_records", []):
         record = dict(stored)
@@ -127,13 +132,10 @@ def execute_analysis(payload: dict[str, Any]) -> dict[str, Any]:
         },
     )
     minimum_score = int(analysis.get("minimum_candidate_score", 0))
+    selected, selection = select_scored_candidates(candidates, minimum_score, limit)
     return {
-        "candidates": [
-            _json_value(asdict(candidate))
-            for candidate in candidates
-            if candidate.score >= minimum_score
-            or candidate.candidate_kind == "COMMUNICATION_STATUS"
-        ]
+        "candidates": [_json_value(asdict(candidate)) for candidate in selected],
+        "candidate_selection": selection,
     }
 
 

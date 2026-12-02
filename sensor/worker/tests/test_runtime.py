@@ -10,6 +10,17 @@ from c2hunter_worker.health import check_health
 from c2hunter_worker.queue import RedisQueue
 from c2hunter_worker.runtime import Worker
 
+EMPTY_C2_RESULT = {
+    "candidates": [],
+    "candidate_selection": {
+        "limit": 100,
+        "eligible_count": 0,
+        "selected_count": 0,
+        "omitted_count": 0,
+        "truncated": False,
+    },
+}
+
 
 def test_redis_result_messages_are_published_fifo_for_rpop_consumers() -> None:
     class Client:
@@ -47,7 +58,7 @@ def test_execute_analysis_runs_real_detector_pipeline() -> None:
             "flow_records": [],
         }
     )
-    assert result == {"candidates": []}
+    assert result == EMPTY_C2_RESULT
 
 
 def test_execute_analysis_preserves_operational_syn_status_below_c2_threshold() -> None:
@@ -150,7 +161,7 @@ def test_execute_analysis_treats_whitespace_detector_directory_as_unset(
         }
     )
 
-    assert result == {"candidates": []}
+    assert result == EMPTY_C2_RESULT
 
 
 def test_execute_analysis_suppresses_allowlisted_candidate() -> None:
@@ -192,7 +203,7 @@ def test_execute_analysis_suppresses_allowlisted_candidate() -> None:
         }
     )
 
-    assert result == {"candidates": []}
+    assert result == EMPTY_C2_RESULT
 
 
 def test_execute_analysis_applies_detector_weights_from_job_snapshot() -> None:
@@ -233,7 +244,7 @@ def test_execute_analysis_applies_detector_weights_from_job_snapshot() -> None:
             },
         }
     )
-    assert tuned == {"candidates": []}
+    assert tuned == EMPTY_C2_RESULT
 
 
 def test_healthcheck_accepts_live_degraded_worker_but_rejects_stopped(

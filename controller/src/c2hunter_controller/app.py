@@ -20,6 +20,7 @@ from time import perf_counter, sleep
 from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
 
+from c2hunter_analysis.candidate_selection import candidate_limit
 from c2hunter_analysis.network_coverage import (
     attach_network_coverage_context,
     network_coverage_context,
@@ -2977,9 +2978,62 @@ def create_app(
         module = job.get("analysis", {}).get("module", "c2")
 
         def durable_c2_candidates() -> list[dict[str, Any]]:
-            raw_candidates = list(result.get("result", {}).get("candidates", []))
+            parameters = job.get("analysis", {})
+            limit = candidate_limit(parameters)
+            minimum_score = int(parameters.get("minimum_candidate_score", 0))
+            worker_result = result.get("result", {})
+            raw_candidates = worker_result.get("candidates", [])
+            if not isinstance(raw_candidates, list) or any(
+                not isinstance(candidate, dict) for candidate in raw_candidates
+            ):
+                raise ValueError("invalid C2 candidates")
+            eligible = sorted(
+                (
+                    dict(candidate)
+                    for candidate in raw_candidates
+                    if candidate.get("score", 0) >= minimum_score
+                    or candidate.get("candidate_kind") == "COMMUNICATION_STATUS"
+                ),
+                key=lambda candidate: (
+                    -candidate.get("score", 0),
+                    candidate.get("candidate_ip", ""),
+                ),
+            )
+            selected = eligible[:limit]
+            eligible_count = len(eligible)
+            if "candidate_selection" in worker_result:
+                metadata = worker_result["candidate_selection"]
+                fields = {"limit", "eligible_count", "selected_count", "omitted_count", "truncated"}
+                if not isinstance(metadata, dict) or set(metadata) != fields:
+                    raise ValueError("invalid candidate selection fields")
+                for field in fields - {"truncated"}:
+                    if type(metadata[field]) is not int or metadata[field] < 0:
+                        raise ValueError("invalid candidate selection count")
+                worker_limit = candidate_limit({"max_candidates": metadata["limit"]})
+                if (
+                    type(metadata["truncated"]) is not bool
+                    or metadata["selected_count"] != len(raw_candidates)
+                    or len(eligible) != len(raw_candidates)
+                    or metadata["selected_count"] != min(worker_limit, metadata["eligible_count"])
+                    or metadata["omitted_count"]
+                    != metadata["eligible_count"] - metadata["selected_count"]
+                    or metadata["truncated"] != (metadata["omitted_count"] > 0)
+                    or len(selected) != min(limit, metadata["eligible_count"])
+                ):
+                    raise ValueError("inconsistent candidate selection metadata")
+                # A new worker already omitted eligible rows. Preserve their count
+                # while applying the saved job's authoritative cap once more.
+                eligible_count = metadata["eligible_count"]
+            omitted = eligible_count - len(selected)
+            job["candidate_selection"] = {
+                "limit": limit,
+                "eligible_count": eligible_count,
+                "selected_count": len(selected),
+                "omitted_count": omitted,
+                "truncated": omitted > 0,
+            }
             durable: list[dict[str, Any]] = []
-            for index, raw_candidate in enumerate(raw_candidates):
+            for index, raw_candidate in enumerate(selected):
                 candidate = dict(raw_candidate)
                 candidate.setdefault(
                     "id",
@@ -3052,7 +3106,15 @@ def create_app(
                 job["ddos_attack_summary"] = _ddos_summary(report)
                 candidates = []
             elif module == "c2":
-                candidates = durable_c2_candidates()
+                try:
+                    candidates = durable_c2_candidates()
+                except (TypeError, ValueError):
+                    job["error_code"] = "INVALID_C2_RESULT"
+                    job["error"] = "worker returned an invalid C2 candidate selection"
+                    machine.transition(job, JobState.FAILED, "invalid C2 worker result")
+                    terminal_analysis(job)
+                    work_queue.ack_result(receipt)
+                    return
             else:
                 job["error_code"] = "UNSUPPORTED_ANALYSIS_MODULE"
                 job["error"] = "worker result references an unsupported analysis module"
@@ -3652,6 +3714,7 @@ def create_app(
         description: str = Query(default="", max_length=5000),
         idempotency_key: str | None = Query(default=None, min_length=1, max_length=200),
         minimum_candidate_score: int = Query(default=0, ge=0, le=100),
+        max_candidates: int = Query(default=100, ge=1, le=10000),
         minimum_distinct_clients: int = Query(default=3, ge=2, le=100000),
         periodicity_min_samples: int = Query(default=5, ge=3, le=100000),
         detector_weights: str | None = Query(default=None, max_length=2000),
@@ -3767,6 +3830,7 @@ def create_app(
             "profile": "ddos_botnet",
             "module": analysis_module,
             "minimum_candidate_score": minimum_candidate_score,
+            "max_candidates": max_candidates,
             "minimum_distinct_clients": minimum_distinct_clients,
             "periodicity_min_samples": periodicity_min_samples,
             "detector_weights": normalized_detector_weights,
@@ -4871,6 +4935,7 @@ def create_app(
         if module == "ddos_attack":
             if (
                 payload.minimum_candidate_score is not None
+                or payload.max_candidates is not None
                 or payload.minimum_distinct_clients is not None
                 or payload.detector_weights is not None
             ):
@@ -4890,7 +4955,7 @@ def create_app(
                     "INVALID_C2_REANALYSIS_PARAMETER",
                     "DDoS threshold는 DDoS 분석 재실행에서만 사용할 수 있습니다",
                 )
-            for field in ("minimum_candidate_score", "minimum_distinct_clients"):
+            for field in ("minimum_candidate_score", "minimum_distinct_clients", "max_candidates"):
                 value = getattr(payload, field)
                 if value is not None:
                     parameters[field] = value

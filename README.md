@@ -632,6 +632,16 @@ Copy `.env.example` to `.env` and replace every `change-me` value. Commonly used
 
 See [Deployment](docs/deployment.md) for the full reference.
 
+C2 analysis also has a per-job candidate selection limit: `analysis.max_candidates`
+defaults to **100**, accepts integers from **1 to 10,000**, and can be set in the
+advanced options for new analyses and PCAP uploads or when starting reanalysis.
+The highest-scoring eligible candidates are retained (candidate IP breaks ties),
+before candidate persistence and enrichment. Communication-status candidates
+share this limit. Job results expose `candidate_selection` with selected, eligible
+and omitted counts; the UI warns when candidates were omitted. Existing saved
+results and source flows are not deleted. This is not the separate automatic TI
+lookup limit, an AI discovery-pool limit, or a detector-computation budget.
+
 ---
 
 ## Security Boundaries
