@@ -34,6 +34,8 @@ import HistoricalReferenceDetails, { type BaselineSummary } from './HistoricalRe
 import { historicalAccessDenied, historicalErrorText } from './historicalReferenceErrors';
 import { useReportLanguage } from './reportLanguageContext';
 import AnalysisConfiguration, { StructuredValue } from './AnalysisConfiguration';
+import SingleHostDetectionFields from './SingleHostDetectionFields';
+import { singleHostEvidenceWarningLabels } from './singleHostEvidenceWarningLabels';
 import { runPcapExportLifecycle, type PcapExportLifecycleResult } from './pcapExportLifecycle';
 import ResultDetailPanel, { CandidateDeleteConfirmation } from './ResultDetailPanel';
 import { useCandidateDetailSelection } from './useCandidateDetailSelection';
@@ -181,6 +183,7 @@ const evidenceLabels: Record<string, string> = {
   TCP_COMMUNICATION_ATTEMPT_ANALYSIS_INCOMPLETE: 'TCP 재시도 분석 불완전',
 };
 const metricLabels: Record<string, string> = {
+  detection_scope: '탐지 범위',
   reason: '분석 제한 사유',
   outcome: '통신 결과',
   syn_transmission_count: 'SYN 전송 수',
@@ -198,10 +201,11 @@ const metricLabels: Record<string, string> = {
   action: '처리 방식', affected_hosts: '영향 호스트', analyst_confirmed: '분석가 확인', anomaly_score: '이상 점수', attack_target: '공격 대상', autocorrelation: '자기상관', available_feature_count: '사용 가능 특성 수', average_packets: '평균 패킷 수', baseline_population: '기준 모집단', cdn_cloud: 'CDN·클라우드 여부', coefficient_of_variation: '변동계수', command_size: '명령 크기', comparable_features: '비교 가능 특성', comparisons: '비교 결과', connections: '연결 수', connections_per_host: '호스트당 연결 수', destination_stability: '목적지 안정성', directional_feature_count: '방향별 특성 수', directional_z_score: '방향별 Z 점수', directional_z_scores: '방향별 Z 점수 목록', distinct_domains: '고유 도메인 수', distinct_hosts: '고유 호스트 수', distinct_sensors: '고유 센서 수', domain_diversity: '도메인 다양성', domain_diversity_ratio: '도메인 다양성 비율', dominant_feature_ratio: '주요 특성 비율', dominant_port: '주요 포트', dominant_port_ratio: '주요 포트 비율', duration_seconds: '지속 시간(초)', entropy_difference: '엔트로피 차이', entropy_tolerance: '엔트로피 허용치', event_count: '이벤트 수', feature: '특성', feature_vector: '특성 벡터', feature_z_floor: '특성 Z 점수 하한', fingerprint_ratio: '지문 일치 비율', fingerprint_stability: '지문 안정성', flow_payload_hashes: '흐름 페이로드 해시', increase_ratio: '증가 비율', independent_hosts: '독립 호스트 수', interval_cv: '통신 간격 변동계수', jitter_ratio: '지터 비율', length_difference: '길이 차이', length_tolerance: '길이 허용치', match_mode: '일치 방식', matched_flow_count: '일치 흐름 수', matched_payload_hash: '일치 페이로드 해시', matched_payload_position: '일치 페이로드 위치', matching_hosts: '일치 호스트 수', minimum_feature_population: '최소 특성 모집단', non_well_known_ratio: '비표준 포트 비율', observation_count: '관측 수', observed_flow_count: '관측 흐름 수', observed_spread: '관측 분산', payload_hash: '페이로드 해시', payload_stability: '페이로드 안정성', period_seconds: '주기(초)', population_size: '모집단 크기', port_stability: '포트 안정성', prefix_match: '접두부 일치', public_dns_ntp: '공용 DNS·NTP 여부', rarity: '희소도', raw_z_scores: '원시 Z 점수', repetition_count: '반복 횟수', sample_count: '표본 수', service_port: '서비스 포트', service_ports: '서비스 포트 목록', signature_id: '서명 ID', signature_name: '서명 이름', signature_version: '서명 버전', simhash_distance: 'SimHash 거리', simhash_max_distance: 'SimHash 최대 거리', size_coefficient_of_variation: '크기 변동계수', size_cv: '크기 변동계수', size_similarity: '크기 유사도', synchronized_hosts: '동기화 호스트 수', target_port: '대상 포트', target_protocol: '대상 프로토콜', timestamp_tolerance_seconds: '시각 허용 범위(초)', top_contributing_features: '주요 기여 특성', well_known_port_max: '표준 포트 상한', window_seconds: '관측 구간(초)', z_threshold: 'Z 점수 임계값',
 };
 
-const adjustmentLabels: Record<string, string> = { SINGLE_HOST: '단일 호스트 감점', LOW_SAMPLE: '표본 부족 감점', PUBLIC_DNS_NTP: '공용 DNS·NTP 감점', CDN_CLOUD: 'CDN·클라우드 감점', HIGH_VOLUME: '대용량 통신 감점', HIGH_VOLUME_TCP_SESSION: '대용량 TCP 세션 감점' };
+const adjustmentLabels: Record<string, string> = { SINGLE_HOST_HUNTING_MODE: '단일 호스트 탐지 모드', SINGLE_HOST: '단일 호스트 감점', LOW_SAMPLE: '표본 부족 감점', PUBLIC_DNS_NTP: '공용 DNS·NTP 감점', CDN_CLOUD: 'CDN·클라우드 감점', HIGH_VOLUME: '대용량 통신 감점', HIGH_VOLUME_TCP_SESSION: '대용량 TCP 세션 감점' };
 const evidenceLabel = (type?: string) => type ? evidenceLabels[type] ?? '사용자 정의 탐지 근거' : '탐지 근거';
 const detectorLabel = (name?: string) => name ? detectorLabels[name] ?? '사용자 정의 탐지기' : '알 수 없는 탐지기';
 const metricLabel = (name: string) => metricLabels[name] ?? humanize(name);
+const evidenceWarningLabel = (warning: string) => Object.hasOwn(singleHostEvidenceWarningLabels, warning) ? singleHostEvidenceWarningLabels[warning].join(' / ') : warning;
 
 const adjustmentLabel = (value: unknown) => {
   const kind = String(value ?? '');
@@ -214,7 +218,7 @@ const localizedMetricValue = (value: unknown) => {
 const MetricValue = ({ name, value }: { name: string; value: unknown }) =>
   typeof value === 'object' && value !== null
     ? <StructuredValue value={value} field={name}/>
-    : <>{localizedMetricValue(value)}</>;
+    : <>{name === 'detection_scope' && value === 'HOST' ? '호스트별 검사' : localizedMetricValue(value)}</>;
 
 const isCompactEvidenceMetric = (value: unknown) => {
   if (value === null || typeof value !== 'object') return true;
@@ -832,6 +836,7 @@ function PcapUpload() {
         profile: 'ddos_botnet',
         max_candidates: Number(form.get('max_candidates')), minimum_candidate_score: Number(form.get('score')),
         minimum_distinct_clients: Number(form.get('hosts')),
+        single_host_detection_enabled: form.get('single_host_detection_enabled') === 'on',
         periodicity_min_samples: Number(form.get('samples')),
         ml_anomaly_enabled: form.get('ml_anomaly_enabled') === 'on',
         ml_anomaly_allow_standalone: form.get('ml_anomaly_allow_standalone') === 'on',
@@ -892,7 +897,7 @@ function PcapUpload() {
     {analysisModule === 'network_anomaly' && <NetworkObservationHelp/>}
       {isDDoS && <><DDoSAnalysisHelp/><DDoSThresholdFields/><DDoSNormalReference disabled={mutation.isPending}/></>}
       <fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><legend>C2 candidate thresholds</legend><div className="grid"><label>Max candidates (최대 후보 수)<input name="max_candidates" type="number" min="1" max="10000" step="1" defaultValue="100" required /></label><label>Minimum score<input name="score" type="number" min="0" max="100" defaultValue="0" required /></label><label>Minimum internal hosts<input name="hosts" type="number" min="2" defaultValue="3" required /></label><label>Beacon minimum samples<input name="samples" type="number" min="3" defaultValue="5" required /></label></div></fieldset>
-      <fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><DetectorWeightFields weights={detectorWeights} setWeights={updateDetectorWeights} enabled={isC2}/><fieldset><legend>모집단 이상 탐지</legend><label className="check"><input type="checkbox" name="ml_anomaly_enabled"/>후보군 대비 이상 통신 탐지 사용</label><label className="check"><input type="checkbox" name="ml_anomaly_allow_standalone"/>이상 탐지만으로 후보 생성 허용</label><p className="muted">기본값은 사용 안 함입니다. 단독 후보 생성은 실험 기능이며, 허용하지 않으면 다른 탐지 근거가 있는 후보의 점수만 보강합니다.</p></fieldset></fieldset>
+      <fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><SingleHostDetectionFields/><DetectorWeightFields weights={detectorWeights} setWeights={updateDetectorWeights} enabled={isC2}/><fieldset><legend>모집단 이상 탐지</legend><label className="check"><input type="checkbox" name="ml_anomaly_enabled"/>후보군 대비 이상 통신 탐지 사용</label><label className="check"><input type="checkbox" name="ml_anomaly_allow_standalone"/>이상 탐지만으로 후보 생성 허용</label><p className="muted">기본값은 사용 안 함입니다. 단독 후보 생성은 실험 기능이며, 허용하지 않으면 다른 탐지 근거가 있는 후보의 점수만 보강합니다.</p></fieldset></fieldset>
       <p className="muted">Supported containers: classic PCAP and PCAPNG. Supported packet links include Ethernet, raw IP, Linux cooked capture v1/v2, and loopback. The upload limit is 500 MiB and 2,000,000 packets.</p>
     </div></details>
     </form>
@@ -925,7 +930,7 @@ function NewAnalysis() {
       end_time: end.toISOString(),
       internal_networks: String(form.get('internal_networks')).split(',').map(value => value.trim()).filter(Boolean),
       capture: { duration_seconds: Number(form.get('duration')), max_packets: Number(form.get('max_packets')), directions: form.getAll('directions'), bpf_filter: form.get('bpf'), store_pcap: form.get('store_pcap') === 'on' },
-      analysis: form.get('analysis_module') === 'network_anomaly' ? { module: 'network_anomaly' } : isDDoS ? { module: 'ddos_attack', ...ddosParameters(form) } : { module: 'c2', profile: 'ddos_botnet', max_candidates: Number(form.get('max_candidates')), minimum_candidate_score: Number(form.get('score')), minimum_distinct_clients: Number(form.get('hosts')), ...(form.has('detector_weights_explicit') ? { detector_weights: detectorWeights } : {}), ml_anomaly_enabled: form.get('ml_anomaly_enabled') === 'on', ml_anomaly_allow_standalone: form.get('ml_anomaly_allow_standalone') === 'on' },
+      analysis: form.get('analysis_module') === 'network_anomaly' ? { module: 'network_anomaly' } : isDDoS ? { module: 'ddos_attack', ...ddosParameters(form) } : { module: 'c2', profile: 'ddos_botnet', max_candidates: Number(form.get('max_candidates')), minimum_candidate_score: Number(form.get('score')), minimum_distinct_clients: Number(form.get('hosts')), single_host_detection_enabled: form.get('single_host_detection_enabled') === 'on', ...(form.has('detector_weights_explicit') ? { detector_weights: detectorWeights } : {}), ml_anomaly_enabled: form.get('ml_anomaly_enabled') === 'on', ml_anomaly_allow_standalone: form.get('ml_anomaly_allow_standalone') === 'on' },
     };
     const intent = isDDoS ? submission.prepare(form, () => body) : body;
     if (intent) mutation.mutate(intent);
@@ -943,12 +948,13 @@ function NewAnalysis() {
     <details className="input-advanced"><summary>Advanced options / 고급 설정</summary><div className="advanced-fields">
     {analysisModule === 'network_anomaly' && <><NetworkObservationHelp/></>}{isDDoS && <><DDoSAnalysisHelp/><DDoSThresholdFields/><DDoSNormalReference disabled={mutation.isPending}/></>}
     <div className="grid"><label>Maximum packets<input name="max_packets" type="number" min="1" defaultValue="2000000" /></label><label>BPF filter<input name="bpf" defaultValue="ip" /></label></div>
-    <fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><legend>C2 candidate thresholds</legend><div className="grid"><label>Max candidates (최대 후보 수)<input name="max_candidates" type="number" min="1" max="10000" step="1" defaultValue="100" required /></label><label>Minimum score<input name="score" type="number" min="0" max="100" defaultValue="50" /></label><label>Minimum internal hosts<input name="hosts" type="number" min="2" defaultValue="3" /></label></div></fieldset><fieldset><legend>Directions</legend>{['INBOUND','OUTBOUND'].map(value => <label className="check" key={value}><input type="checkbox" name="directions" value={value} defaultChecked/>{value}</label>)}</fieldset><fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><DetectorWeightFields weights={detectorWeights} setWeights={setDetectorWeights} enabled={isC2}/><fieldset><legend>모집단 이상 탐지</legend><label className="check"><input type="checkbox" name="ml_anomaly_enabled"/>후보군 대비 이상 통신 탐지 사용</label><label className="check"><input type="checkbox" name="ml_anomaly_allow_standalone"/>이상 탐지만으로 후보 생성 허용</label><p className="muted">기본값은 사용 안 함입니다. 단독 후보 생성은 실험 기능이며, 허용하지 않으면 다른 탐지 근거가 있는 후보의 점수만 보강합니다.</p></fieldset></fieldset><label className="check"><input type="checkbox" name="store_pcap" defaultChecked/>Store PCAP</label>
+    <fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><legend>C2 candidate thresholds</legend><div className="grid"><label>Max candidates (최대 후보 수)<input name="max_candidates" type="number" min="1" max="10000" step="1" defaultValue="100" required /></label><label>Minimum score<input name="score" type="number" min="0" max="100" defaultValue="50" /></label><label>Minimum internal hosts<input name="hosts" type="number" min="2" defaultValue="3" /></label></div></fieldset><fieldset><legend>Directions</legend>{['INBOUND','OUTBOUND'].map(value => <label className="check" key={value}><input type="checkbox" name="directions" value={value} defaultChecked/>{value}</label>)}</fieldset><fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><SingleHostDetectionFields/><DetectorWeightFields weights={detectorWeights} setWeights={setDetectorWeights} enabled={isC2}/><fieldset><legend>모집단 이상 탐지</legend><label className="check"><input type="checkbox" name="ml_anomaly_enabled"/>후보군 대비 이상 통신 탐지 사용</label><label className="check"><input type="checkbox" name="ml_anomaly_allow_standalone"/>이상 탐지만으로 후보 생성 허용</label><p className="muted">기본값은 사용 안 함입니다. 단독 후보 생성은 실험 기능이며, 허용하지 않으면 다른 탐지 근거가 있는 후보의 점수만 보강합니다.</p></fieldset></fieldset><label className="check"><input type="checkbox" name="store_pcap" defaultChecked/>Store PCAP</label>
     </div></details></form></>;
 }
 
 function JobReanalysis({ job, visible = true }: { job: Job; visible?: boolean }) {
   const navigate = useNavigate();
+  const [singleHostDetectionEnabled, setSingleHostDetectionEnabled] = useState(job.analysis?.single_host_detection_enabled === true);
   const recordedLimit = job.analysis?.max_candidates;
   const maxCandidatesInput = useRef<HTMLInputElement>(null);
   const [maxCandidates, setMaxCandidates] = useState(String(typeof recordedLimit === 'number' && Number.isInteger(recordedLimit) && recordedLimit >= 1 && recordedLimit <= 10000 ? recordedLimit : 100));
@@ -960,11 +966,11 @@ function JobReanalysis({ job, visible = true }: { job: Job; visible?: boolean })
   }, {});
   const [weights, setWeights] = useState<DetectorWeights>(initialWeights);
   const reanalyze = useMutation({
-    mutationFn: () => api.post<Job>(`/analysis-jobs/${encodeURIComponent(job.id)}/reanalyze`, { idempotency_key: idempotencyKey(), detector_weights: weights, max_candidates: Number(maxCandidates) }),
+    mutationFn: () => api.post<Job>(`/analysis-jobs/${encodeURIComponent(job.id)}/reanalyze`, { idempotency_key: idempotencyKey(), detector_weights: weights, max_candidates: Number(maxCandidates), single_host_detection_enabled: singleHostDetectionEnabled }),
     onSuccess: created => navigate(`/analyses/${encodeURIComponent(created.id)}`),
   });
   if (!visible) return <section aria-label="Reanalysis status">{reanalyze.isPending && <p role="status">재분석 생성 중…</p>}{reanalyze.error && <p role="alert">{reanalyze.error.message}</p>}</section>;
-  return <section className="panel compact"><h2>가중치 조정 후 재분석</h2><p className="muted">데이터셋 {job.dataset_id}을 다시 업로드하거나 파싱하지 않고 탐지 가중치별 후보 점수를 비교합니다.</p><label>Max candidates (최대 후보 수)<input name="max_candidates" type="number" min="1" max="10000" step="1" required ref={maxCandidatesInput} value={maxCandidates} onChange={event => setMaxCandidates(event.target.value)} /></label><DetectorWeightFields weights={weights} setWeights={setWeights} applyDefault={false}/>{reanalyze.error && <p role="alert" className="error-text">{reanalyze.error.message}</p>}<button disabled={reanalyze.isPending} onClick={() => { if (!reanalyze.isPending && maxCandidatesInput.current?.reportValidity()) reanalyze.mutate(); }}>{reanalyze.isPending ? '재분석 생성 중…' : '탐지 가중치로 재분석'}</button></section>;
+  return <section className="panel compact"><h2>가중치 조정 후 재분석</h2><p className="muted">데이터셋 {job.dataset_id}을 다시 업로드하거나 파싱하지 않고 탐지 가중치별 후보 점수를 비교합니다.</p><label>Max candidates (최대 후보 수)<input name="max_candidates" type="number" min="1" max="10000" step="1" required ref={maxCandidatesInput} value={maxCandidates} onChange={event => setMaxCandidates(event.target.value)} /></label><SingleHostDetectionFields checked={singleHostDetectionEnabled} onChange={setSingleHostDetectionEnabled}/><DetectorWeightFields weights={weights} setWeights={setWeights} applyDefault={false}/>{reanalyze.error && <p role="alert" className="error-text">{reanalyze.error.message}</p>}<button disabled={reanalyze.isPending} onClick={() => { if (!reanalyze.isPending && maxCandidatesInput.current?.reportValidity()) reanalyze.mutate(); }}>{reanalyze.isPending ? '재분석 생성 중…' : '탐지 가중치로 재분석'}</button></section>;
 }
 
 function DDoSJobReanalysis({ job }: { job: Job }) {
@@ -1708,7 +1714,7 @@ function CandidateDetailOwner({ id }: { id?: string }) {
           <article><strong>{evidence.length}</strong><span>보존 탐지 신호</span></article>
         </div>
         <ul>{evidence.slice(0, 3).map((item, index) => <li key={index}>{item.description ?? evidenceLabel(item.type)}</li>)}</ul>
-        {evidence.flatMap((item, index) => strings(item.warnings).map((warning, warningIndex) => <p className="warning" key={`${index}-${warningIndex}`}>{warning}</p>))}
+        {evidence.flatMap((item, index) => strings(item.warnings).map((warning, warningIndex) => <p className="warning" title={warning} key={`${index}-${warningIndex}`}>{evidenceWarningLabel(warning)}</p>))}
         <p>다음 확인: 탐지 근거를 선택하여 관측 사실과 한계를 검토하세요.</p>
       </section>
       <nav className="candidate-navigation" aria-label="Candidate detail selection" tabIndex={-1}>
@@ -1727,7 +1733,7 @@ function CandidateDetailOwner({ id }: { id?: string }) {
       <CandidateEnrichmentPanel candidate={candidate} visible={selection === '판정 및 외부 검증'} onUpdated={async () => { await q.refetch(); }} />
       <FlowReviewPanel candidate={candidate} available={!unavailable} visible={selection === 'Flow review'} navigation={detailNavigation}/>
       {evidenceInvalid && <p role="status">Selected evidence is no longer available. Select the retained evidence again.</p>}
-      {!evidenceInvalid && selection?.startsWith('evidence-') && <section className="panel compact detection-evidence"><h2>탐지 근거</h2>{evidence.length ? evidence.map((item, index) => selection === `evidence-${index}` && <article className="evidence detailed" key={`${item.detector ?? item.type}-${index}`}><div className="evidence-heading"><strong title={item.type}>{evidenceLabel(item.type)}</strong><small title={item.detector}>{detectorLabel(item.detector)}{item.version ? ` · v${item.version}` : ''}</small></div><span className="evidence-score">+{formatValue(item.contribution ?? item.score ?? item.raw_score)}</span><p>{item.description ?? '기록된 탐지 근거 설명이 없습니다.'}</p><dl><dt>원시 점수</dt><dd>{formatValue(item.raw_score)}</dd><dt>신뢰도</dt><dd>{typeof item.confidence !== 'number' ? '기록 없음' : `${Math.round(item.confidence * 100)}%`}</dd><dt>관측 시각</dt><dd>{fmt(item.first_seen)} – {fmt(item.last_seen)}</dd><dt>호스트</dt><dd>{formatValue(item.hosts)}</dd><dt>센서</dt><dd>{formatValue(item.sensors)}</dd></dl>{item.metrics && Object.keys(item.metrics).length > 0 && <EvidenceMetrics metrics={item.metrics}/>} {strings(item.warnings).map(warning => <p className="warning" key={warning}>{warning}</p>)}</article>) : <p className="muted">기록된 탐지 근거가 없습니다.</p>}</section>}
+      {!evidenceInvalid && selection?.startsWith('evidence-') && <section className="panel compact detection-evidence"><h2>탐지 근거</h2>{evidence.length ? evidence.map((item, index) => selection === `evidence-${index}` && <article className="evidence detailed" key={`${item.detector ?? item.type}-${index}`}><div className="evidence-heading"><strong title={item.type}>{evidenceLabel(item.type)}</strong><small title={item.detector}>{detectorLabel(item.detector)}{item.version ? ` · v${item.version}` : ''}</small></div><span className="evidence-score">+{formatValue(item.contribution ?? item.score ?? item.raw_score)}</span><p>{item.description ?? '기록된 탐지 근거 설명이 없습니다.'}</p><dl><dt>원시 점수</dt><dd>{formatValue(item.raw_score)}</dd><dt>신뢰도</dt><dd>{typeof item.confidence !== 'number' ? '기록 없음' : `${Math.round(item.confidence * 100)}%`}</dd><dt>관측 시각</dt><dd>{fmt(item.first_seen)} – {fmt(item.last_seen)}</dd><dt>호스트</dt><dd>{formatValue(item.hosts)}</dd><dt>센서</dt><dd>{formatValue(item.sensors)}</dd></dl>{item.metrics && Object.keys(item.metrics).length > 0 && <EvidenceMetrics metrics={item.metrics}/>} {strings(item.warnings).map(warning => <p className="warning" title={warning} key={warning}>{evidenceWarningLabel(warning)}</p>)}</article>) : <p className="muted">기록된 탐지 근거가 없습니다.</p>}</section>}
       <section className={selection === '점수 조정 및 작업' ? "panel compact" : undefined}>{selection === '점수 조정 및 작업' && <><h2>점수 조정</h2>{adjustments.length ? <ul className="adjustments">{adjustments.map((adjustment, index) => <li key={`${adjustment.kind}-${index}`}><strong className={adjustment.points < 0 ? 'critical' : 'low'}>{adjustment.points > 0 ? '+' : ''}{adjustment.points}</strong><span title={String(adjustment.kind)}>{adjustmentLabel(adjustment.kind)} · {adjustment.explanation}</span></li>)}</ul> : <p className="muted">적용된 점수 조정이 없습니다.</p>}<div className="actions">
         <RoleControl minimum="ANALYST"><button disabled={!candidate.job_id || exportPcap.isPending} onClick={() => exportPcap.mutate()}>{exportPcap.isPending ? 'Requesting export…' : 'Export candidate PCAP'}</button></RoleControl>
         <RoleControl minimum="ANALYST"><button className="secondary" disabled={!candidate.job_id || reanalyze.isPending} onClick={() => reanalyze.mutate()}>{reanalyze.isPending ? 'Creating reanalysis…' : 'Reanalyze'}</button></RoleControl>

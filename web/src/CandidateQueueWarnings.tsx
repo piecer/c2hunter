@@ -1,7 +1,9 @@
 import { useState } from 'react';
+import { singleHostEvidenceWarningLabels } from './singleHostEvidenceWarningLabels';
 
 type Evidence = { type: string; warnings?: unknown };
 const labels: Record<string, [string, string]> = {
+  ...singleHostEvidenceWarningLabels,
   no_response_is_not_host_unavailable: ['No response does not establish that the host is unavailable.', '응답 미관측은 호스트 사용 불가를 입증하지 않습니다.'],
   capture_loss_or_asymmetry_possible: ['Capture loss or asymmetric visibility may hide responses.', '캡처 손실이나 비대칭 관측으로 응답이 보이지 않을 수 있습니다.'],
   response_correlation_truncated: ['Response correlation reached its retention limit; completion may be unobserved.', '응답 상관 분석의 보존 한도에 도달하여 연결 완료를 놓쳤을 수 있습니다.'],

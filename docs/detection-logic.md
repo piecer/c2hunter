@@ -166,7 +166,7 @@ hunting 설정에서는 단일 감염 초기 단계도 검토할 수 있다.
 각 시간열에서 주기와 Payload/크기 조건을 함께 확인하고, 위 우선순위로 통과한 하나만
 선택한다. 응답 burst나 다른 service의 크기를 해당 시간열의 통계에 섞지 않으며,
 여러 시간열이 통과해도 최대 35점은 중복 가산하지 않는다.
-두 비콘 detector의 의미 버전은 `1.3.0`이다. TCP gate, allowlist, 최소 후보 점수와
+주기 비콘 detector의 의미 버전은 `1.3.0`, 단일 호스트 복합 비콘은 `1.4.0`이다. TCP gate, allowlist, 최소 후보 점수와
 `max_candidates`는 그대로 적용한다. 기존 완료 결과는 자동 갱신하지 않으므로 새 로직을
 적용하려면 재분석해야 한다.
 
@@ -176,6 +176,31 @@ hunting 설정에서는 단일 감염 초기 단계도 검토할 수 있다.
 판정하지 않는다.
 
 Evidence metrics: sample/event count, period/CV, payload stability, size CV, average packets per event, sensors.
+
+#### 단일 호스트 기준 탐지 옵션
+
+`analysis.single_host_detection_enabled`는 기본값이 `false`인 선택 옵션이다.
+LIVE/HISTORICAL 생성과 PCAP 업로드의 C2 고급 설정에서 켜거나, 완료된 데이터셋을
+재분석할 때 변경할 수 있다. JSON API는 실제 boolean만 허용한다. 재분석에서 생략하면
+원본 설정을 상속하고, 명시적인 `false`는 해제한다. 기존 완료 결과와 원본 관측은 바꾸지 않는다.
+
+- 기본값에서는 한 외부 IP에 내부 호스트가 하나인 경우에만 복합 비콘을 검사한다.
+  켜면 같은 외부 IP에 다른 호스트가 접속해도 호스트별 방향·sensor·protocol·service port
+  시간열의 주기/저용량/Payload 또는 크기 조건을 독립적으로 검사한다.
+- 표본을 여러 호스트에서 모아 최소 표본을 채우지 않으며, 여러 호스트가 조건을 통과해도
+  후보당 최상위 복합 비콘 하나만 보존하고 기존 35점 상한을 유지한다.
+- 복합 비콘이 확인된 단일 호스트 후보에 한해서 기존 -10점 감점을 제외한다.
+  `SINGLE_HOST_HUNTING_MODE` 0점 조정으로 이 정책을 기록한다. 복합 비콘이 없는
+  단일 호스트 근거에는 기존 -20점 감점을 유지한다. TCP 품질·주기 근거가 있는
+  단방향 443 회귀 시나리오는 기본 45점, 옵션 사용 시 55점으로 최소 50점 기준을 통과한다.
+- `minimum_distinct_clients`는 여전히 다중 호스트 탐지기의 기준이며 최소 2를 유지한다.
+  이를 1로 낮추거나 포트 443에 가산점을 주지 않는다. allowlist, TCP gate와 제어 패킷
+  플러드 억제, 최소 점수, 가중치, 후보 수 제한, 대용량 감점/상한도 유지한다.
+
+옵션으로 생성한 복합 비콘에는 `detection_scope=HOST`, `internal_host`, `service_port`와
+`single_host_hunting_mode`, `benign_periodic_traffic_possible` 경고를 보존한다.
+정상 HTTPS polling/keepalive도 통과할 수 있으므로 악성 확정이나 TLS 복호화 결과가 아니다.
+정상 트래픽 비교와 추가 근거 검토가 필요하다.
 
 ### 3.2.2 ANALYST_PAYLOAD_SIGNATURE (최대 80)
 

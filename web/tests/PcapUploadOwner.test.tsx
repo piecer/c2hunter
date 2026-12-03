@@ -87,7 +87,7 @@ it.each([['c2', 'ddos_attack'], ['network_anomaly', 'ddos_attack'], ['c2', 'netw
   expect(put.mock.calls[1][0]).toBe('/pcap-analysis-jobs/B/capture');
 });
 
-it.each(['file', 'same-metadata-file', 'networks', 'threshold', 'weights', 'preset-button'])('retires an admission when the wire intent/file changes: %s', async change => {
+it.each(['file', 'same-metadata-file', 'networks', 'threshold', 'single-host', 'weights', 'preset-button'])('retires an admission when the wire intent/file changes: %s', async change => {
   const post = vi.spyOn(api, 'post').mockResolvedValueOnce({ id: 'A' }).mockResolvedValueOnce({ id: 'B' });
   const put = vi.spyOn(api, 'uploadWithProgress').mockRejectedValue(new Error('Owned capture interruption'));
   const { form, file } = await uploadForm('c2');
@@ -100,6 +100,7 @@ it.each(['file', 'same-metadata-file', 'networks', 'threshold', 'weights', 'pres
     fireEvent.change(screen.getByLabelText('Capture file'), { target: { files: [next] } });
   } else if (change === 'networks') fireEvent.change(screen.getByLabelText('Internal networks'), { target: { value: '192.0.2.0/24' } });
   else if (change === 'threshold') fireEvent.change(screen.getByLabelText('Minimum score'), { target: { value: '12' } });
+  else if (change === 'single-host') fireEvent.click(screen.getByRole('checkbox', { name: 'Single-host detection (단일 호스트 탐지)' }));
   else if (change === 'weights') fireEvent.change(screen.getAllByRole('spinbutton', { name: / 가중치$/ })[0], { target: { value: '0.25' } });
   else fireEvent.click(screen.getByRole('button', { name: '대형 서비스 노이즈 줄이기' }));
   fireEvent.submit(form);
@@ -136,7 +137,7 @@ function clickCallback(button: HTMLElement): () => void {
   return (button as unknown as Record<string, { onClick: () => void }>)[key].onClick;
 }
 
-it.each(['module', 'file', 'form', 'weights', 'unmount'])('captured explicit retry cannot dispatch after %s retirement', async change => {
+it.each(['module', 'file', 'form', 'single-host', 'weights', 'unmount'])('captured explicit retry cannot dispatch after %s retirement', async change => {
   const post = vi.spyOn(api, 'post').mockResolvedValue({ id: 'A' });
   const put = vi.spyOn(api, 'uploadWithProgress').mockRejectedValue(new Error('Owned capture interruption'));
   const { form, unmount } = await uploadForm('c2');
@@ -148,6 +149,11 @@ it.each(['module', 'file', 'form', 'weights', 'unmount'])('captured explicit ret
     fireEvent.change(screen.getByLabelText('Analysis module'), { target: { value: 'c2' } });
   } else if (change === 'file') fireEvent.change(screen.getByLabelText('Capture file'), { target: { files: [new File(['pcap'], 'owned.pcap')] } });
   else if (change === 'form') fireEvent.change(screen.getByLabelText('Analysis name'), { target: { value: 'Changed' } });
+  else if (change === 'single-host') {
+    const checkbox = screen.getByRole('checkbox', { name: 'Single-host detection (단일 호스트 탐지)' });
+    fireEvent.click(checkbox);
+    fireEvent.click(checkbox);
+  }
   else if (change === 'weights') fireEvent.click(screen.getByRole('button', { name: '대형 서비스 노이즈 줄이기' }));
   else unmount();
   await act(async () => { captured(); });

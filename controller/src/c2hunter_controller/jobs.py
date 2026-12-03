@@ -275,6 +275,7 @@ def evaluate_candidates(
         evidence,
         allowlist=entries,
         minimum_samples=int(job["analysis"]["periodicity_min_samples"]),
+        single_host_detection_enabled=parameters.get("single_host_detection_enabled") is True,
         traffic_profiles=context.candidate_traffic_profiles(),
         high_volume_bytes_threshold=int(
             parameters.get("high_volume_bytes_threshold", 50 * 1024 * 1024)
