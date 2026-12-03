@@ -3386,6 +3386,12 @@ def create_app(
         # Explicit maps have already passed AnalysisParameters normalization.
         if inherit_detector_weights:
             intent["analysis"]["detector_weights"] = None
+        # Preserve pre-option DDoS identities without changing the saved analysis settings.
+        if (
+            payload.analysis.module == "ddos_attack"
+            and payload.analysis.single_host_detection_enabled is False
+        ):
+            intent["analysis"].pop("single_host_detection_enabled")
         return intent
 
     def request_binding(route: str, intent: dict[str, Any]) -> str:
@@ -3716,6 +3722,7 @@ def create_app(
         minimum_candidate_score: int = Query(default=0, ge=0, le=100),
         max_candidates: int = Query(default=100, ge=1, le=10000),
         minimum_distinct_clients: int = Query(default=3, ge=2, le=100000),
+        single_host_detection_enabled: bool = Query(default=False),
         periodicity_min_samples: int = Query(default=5, ge=3, le=100000),
         detector_weights: str | None = Query(default=None, max_length=2000),
         ml_anomaly_enabled: bool = Query(default=False),
@@ -3832,6 +3839,7 @@ def create_app(
             "minimum_candidate_score": minimum_candidate_score,
             "max_candidates": max_candidates,
             "minimum_distinct_clients": minimum_distinct_clients,
+            "single_host_detection_enabled": single_host_detection_enabled,
             "periodicity_min_samples": periodicity_min_samples,
             "detector_weights": normalized_detector_weights,
             "ml_anomaly_enabled": ml_anomaly_enabled,
@@ -4873,12 +4881,17 @@ def create_app(
     @app.post("/api/v1/analysis-jobs/{job_id}/reanalyze", status_code=201)
     def reanalyze(job_id: str, payload: ReanalysisRequest, http_request: Request) -> dict[str, Any]:
         inherit_reference = "ddos_normal_reference" not in payload.model_fields_set
+        intent_payload = payload.model_dump(mode="json")
+        # Only omission has the old identity; explicit overrides must still conflict
+        # before early replay can bypass the non-C2 source-module admission guard.
+        if payload.single_host_detection_enabled is None:
+            intent_payload.pop("single_host_detection_enabled")
         binding = request_binding(
             "reanalyze",
             {
                 "parent_job_id": job_id,
                 "inherit_reference": inherit_reference,
-                "payload": payload.model_dump(mode="json"),
+                "payload": intent_payload,
             },
         )
         replay = replay_request(
@@ -4915,6 +4928,14 @@ def create_app(
             ) from exc
         parameters = dict(source["analysis"])
         module = parameters.get("module", "c2")
+        if module != "c2" and payload.single_host_detection_enabled is not None:
+            raise ApiError(
+                422,
+                "INVALID_DDOS_REANALYSIS_PARAMETER"
+                if module == "ddos_attack"
+                else "INVALID_C2_REANALYSIS_PARAMETER",
+                "단일 호스트 탐지는 C2 분석 재실행에서만 사용할 수 있습니다",
+            )
         ddos_fields = (
             "ddos_bucket_seconds",
             "ddos_min_duration_seconds",
@@ -4955,7 +4976,12 @@ def create_app(
                     "INVALID_C2_REANALYSIS_PARAMETER",
                     "DDoS threshold는 DDoS 분석 재실행에서만 사용할 수 있습니다",
                 )
-            for field in ("minimum_candidate_score", "minimum_distinct_clients", "max_candidates"):
+            for field in (
+                "minimum_candidate_score",
+                "minimum_distinct_clients",
+                "max_candidates",
+                "single_host_detection_enabled",
+            ):
                 value = getattr(payload, field)
                 if value is not None:
                     parameters[field] = value

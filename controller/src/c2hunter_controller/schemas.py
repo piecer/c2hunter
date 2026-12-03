@@ -6,10 +6,10 @@ import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from ipaddress import ip_address, ip_network
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from c2hunter_analysis.scoring import DEFAULT_DETECTOR_WEIGHTS, MAX_DETECTOR_WEIGHT
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, field_validator, model_validator
 
 from .ddos_signature_schema import Reference, SignatureEvaluation, SignatureReportContext
 from .network_ai import NetworkFailureDiagnostic, NetworkInterpretation
@@ -305,6 +305,7 @@ class AnalysisParameters(BaseModel):
     module: Literal["c2", "network_anomaly", "ddos_attack"] = "c2"
     profile: str = Field(default="ddos_botnet", min_length=1, max_length=100)
     minimum_distinct_clients: int = Field(default=3, ge=2, le=100000)
+    single_host_detection_enabled: bool = Field(default=False, strict=True)
     minimum_candidate_score: int = Field(default=0, ge=0, le=100)
     max_candidates: int = Field(default=100, ge=1, le=10000, strict=True)
     command_correlation_window_seconds: int = Field(default=10, ge=1, le=30)
@@ -1905,6 +1906,10 @@ class ReanalysisRequest(BaseModel):
     minimum_candidate_score: int | None = Field(default=None, ge=0, le=100)
     max_candidates: int | None = Field(default=None, ge=1, le=10000, strict=True)
     minimum_distinct_clients: int | None = Field(default=None, ge=2)
+    # None is the internal omission sentinel, not an admitted JSON value/default.
+    single_host_detection_enabled: Annotated[bool | None, WithJsonSchema({"type": "boolean"})] = (
+        Field(default_factory=lambda: None, strict=True)
+    )
     detector_weights: dict[str, float] | None = None
     ddos_min_source_count: int | None = Field(default=None, ge=2, le=100000, strict=True)
     ddos_min_packet_count: int | None = Field(default=None, ge=1, le=2**63 - 1, strict=True)
@@ -1935,6 +1940,14 @@ class ReanalysisRequest(BaseModel):
         default=None, ge=1, le=65535, strict=True
     )
     ddos_overlap_window_seconds: int | None = Field(default=None, ge=1, le=300, strict=True)
+
+    @field_validator("single_host_detection_enabled")
+    @classmethod
+    def nonnull_single_host_detection(cls, value: bool | None) -> bool:
+        # The omitted default means inherit; an explicitly supplied null is not a boolean.
+        if value is None:
+            raise ValueError("single_host_detection_enabled must not be null")
+        return value
 
     @field_validator("detector_weights", mode="before")
     @classmethod

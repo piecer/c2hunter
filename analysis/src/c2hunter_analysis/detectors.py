@@ -24,6 +24,7 @@ from .tcp_sessions import (
 
 TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION = "1.2.0"
 DIRECTIONAL_BEACON_DETECTOR_VERSION = "1.3.0"
+SINGLE_HOST_BEACON_DETECTOR_VERSION = "1.4.0"
 _DIRECTIONAL_BEACON_DETECTORS = frozenset({"periodic_beacon", "single_host_composite_beacon"})
 _TCP_CONTROL_SUPPRESSION_DETECTORS = frozenset(
     {
@@ -89,7 +90,9 @@ def _base_evidence(
     warnings: tuple[str, ...] = (),
 ) -> Evidence:
     timestamps = [flow.timestamp for _, flow in rows]
-    if detector in _DIRECTIONAL_BEACON_DETECTORS:
+    if detector == "single_host_composite_beacon":
+        version = SINGLE_HOST_BEACON_DETECTOR_VERSION
+    elif detector in _DIRECTIONAL_BEACON_DETECTORS:
         version = DIRECTIONAL_BEACON_DETECTOR_VERSION
     elif detector in _TCP_CONTROL_SUPPRESSION_DETECTORS:
         version = TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION
@@ -457,12 +460,13 @@ class PeriodicBeaconDetector:
 @dataclass(frozen=True)
 class SingleHostCompositeBeaconDetector:
     name: str = "single_host_composite_beacon"
-    version: str = DIRECTIONAL_BEACON_DETECTOR_VERSION
+    version: str = SINGLE_HOST_BEACON_DETECTOR_VERSION
 
     def analyze(self, context: AnalysisContext) -> list[Evidence]:
+        host_mode = context.parameters.get("single_host_detection_enabled") is True
         result: list[Evidence] = []
         for candidate, rows in _groups(context).items():
-            if len({host for host, _ in rows}) != 1:
+            if not host_mode and len({host for host, _ in rows}) != 1:
                 continue
             # Strongest cadence first, then sample support, then stable stream identity.
             # Emit only the first shape-qualified stream, not one bonus per stream.
@@ -484,7 +488,7 @@ class SingleHostCompositeBeaconDetector:
                 )
                 if (payload_stability < 0.60 and size_cv > 0.20) or average_packets > 10:
                     continue
-                metrics = {
+                metrics: dict[str, object] = {
                     "sample_count": len(selected),
                     "event_count": stream.event_count,
                     "period_seconds": round(stream.period, 6),
@@ -494,6 +498,12 @@ class SingleHostCompositeBeaconDetector:
                     "average_packets": average_packets,
                     "distinct_sensors": len({flow.sensor_id for _, flow in selected}),
                 }
+                if host_mode:
+                    metrics.update(
+                        detection_scope="HOST",
+                        internal_host=stream.key[0],
+                        service_port=stream.key[3] if stream.key[3] >= 0 else None,
+                    )
                 result.append(
                     _base_evidence(
                         candidate,
@@ -504,6 +514,9 @@ class SingleHostCompositeBeaconDetector:
                         metrics,
                         "단일 내부 호스트의 저용량 주기 통신과 안정된 Payload/크기 패턴",
                         confidence=0.7,
+                        warnings=("single_host_hunting_mode", "benign_periodic_traffic_possible")
+                        if host_mode
+                        else (),
                     )
                 )
                 break

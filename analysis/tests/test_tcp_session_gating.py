@@ -218,9 +218,9 @@ def test_control_suppression_versions_every_affected_detector() -> None:
     }
     versions = {detector.name: detector.version for detector in DEFAULT_DETECTORS}
 
-    directional_beacons = {"periodic_beacon", "single_host_composite_beacon"}
+    beacon_versions = {"periodic_beacon": "1.3.0", "single_host_composite_beacon": "1.4.0"}
     assert {name: versions[name] for name in affected} == {
-        name: "1.3.0" if name in directional_beacons else TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION
+        name: beacon_versions.get(name, TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION)
         for name in affected
     }
     assert versions["analyst_payload_signature"] == "1.0.0"

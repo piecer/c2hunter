@@ -63,6 +63,7 @@ def score_candidates(
     *,
     allowlist: Sequence[AllowlistEntry] = (),
     minimum_samples: int = 1,
+    single_host_detection_enabled: bool = False,
     traffic_profiles: Mapping[str, Mapping[str, int | float]] | None = None,
     high_volume_bytes_threshold: int = 50 * 1024 * 1024,
     high_volume_packet_threshold: int = 100_000,
@@ -123,10 +124,18 @@ def score_candidates(
             for item in scoring_items
         )
         if scoring_items and len(scoring_hosts) == 1 and not exact_analyst_match:
-            points = (
-                -10 if any(item.type == "SINGLE_HOST_BEACON" for item in scoring_items) else -20
-            )
-            adjustments.append(ScoreAdjustment("SINGLE_HOST", points, "단일 내부 호스트 관찰"))
+            composite_beacon = any(item.type == "SINGLE_HOST_BEACON" for item in scoring_items)
+            if single_host_detection_enabled is True and composite_beacon:
+                adjustments.append(
+                    ScoreAdjustment(
+                        "SINGLE_HOST_HUNTING_MODE",
+                        0,
+                        "단일 호스트 기준 탐지: 복합 비콘 조건을 통과하여 단일 호스트 감점 제외",
+                    )
+                )
+            else:
+                points = -10 if composite_beacon else -20
+                adjustments.append(ScoreAdjustment("SINGLE_HOST", points, "단일 내부 호스트 관찰"))
         sample_count = max(
             (int(item.metrics.get("sample_count", minimum_samples)) for item in scoring_items),
             default=0,

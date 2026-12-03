@@ -37,6 +37,7 @@ const knownAnalysisKeys = new Set([
   'max_candidates',
   'minimum_candidate_score',
   'minimum_distinct_clients',
+  'single_host_detection_enabled',
   'periodicity_min_samples',
   'ml_anomaly_enabled',
   'ml_anomaly_allow_standalone',
@@ -113,6 +114,8 @@ export default function AnalysisConfiguration({ analysis = {}, capture = {}, det
   const mlEnabled = analysis.ml_anomaly_enabled;
   const limit = analysis.max_candidates;
   const candidateLimit = <SummaryItem label="Max candidates (최대 후보 수)">{typeof limit === 'number' && Number.isInteger(limit) && limit >= 1 && limit <= 10000 ? limit.toLocaleString() : 'Not recorded (기록 없음)'}</SummaryItem>;
+  const singleHostEnabled = analysis.single_host_detection_enabled;
+  const singleHostDetection = <SummaryItem label="Single-host detection (단일 호스트 탐지)">{typeof singleHostEnabled === 'boolean' ? <span className={`config-state ${singleHostEnabled ? 'enabled' : 'disabled'}`}>{singleHostEnabled ? 'Enabled (활성)' : 'Disabled (비활성)'}</span> : 'Not recorded (기록 없음)'}</SummaryItem>;
 
   return <section className="configuration-layout" aria-label="분석 구성">
     <section className="panel capture-settings" aria-label="분석 범위">
@@ -127,6 +130,7 @@ export default function AnalysisConfiguration({ analysis = {}, capture = {}, det
       {Object.keys(analysis).length ? <>
         <div className="config-summary-grid">
           {candidateLimit}
+          {singleHostDetection}
           <SummaryItem label="분석 프로필">{profile ? <code>{String(profile)}</code> : '기본 프로필'}</SummaryItem>
           <SummaryItem label="최소 후보 점수" tone="primary">{typeof score === 'number' ? `${score.toLocaleString()}점 이상` : '서버 기본값'}</SummaryItem>
           <SummaryItem label="최소 내부 호스트">{typeof clients === 'number' ? `${clients.toLocaleString()}개` : '서버 기본값'}</SummaryItem>
@@ -147,7 +151,7 @@ export default function AnalysisConfiguration({ analysis = {}, capture = {}, det
         </section>}
 
         {Object.keys(unknownAnalysis).length > 0 && <section className="advanced-settings"><h3>추가 정책</h3><StructuredFields data={unknownAnalysis}/></section>}
-      </> : <><div className="config-summary-grid">{candidateLimit}</div><div className="empty-state compact"><strong>기록된 탐지 설정이 없습니다</strong><span>이 분석은 Controller 기본 탐지 정책을 사용합니다.</span></div></>}
+      </> : <><div className="config-summary-grid">{candidateLimit}{singleHostDetection}</div><div className="empty-state compact"><strong>기록된 탐지 설정이 없습니다</strong><span>이 분석은 Controller 기본 탐지 정책을 사용합니다.</span></div></>}
     </section>}
 
     <details className="raw-config-details">
