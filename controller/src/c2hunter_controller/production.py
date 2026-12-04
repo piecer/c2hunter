@@ -4250,7 +4250,9 @@ ORDER BY source_kind,source_id
     def list_groups(self) -> list[dict[str, Any]]:
         return self._list("group")
 
-    def create_job(self, job: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    def create_job(
+        self, job: dict[str, Any], *, before_create: Callable[[], object] | None = None
+    ) -> tuple[dict[str, Any], bool]:
         validate_job_guidance(job)
         metadata = {
             key: value
@@ -4276,6 +4278,8 @@ ORDER BY source_kind,source_id
                 if existing is None:
                     raise RuntimeError("idempotency ledger references missing job")
                 return existing, False
+            if before_create is not None:
+                before_create()
             cursor.execute(
                 "INSERT INTO controller_objects(kind,id,data) VALUES('job',%s,%s::jsonb)",
                 (job["id"], self._json(metadata)),
