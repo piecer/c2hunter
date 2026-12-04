@@ -390,6 +390,7 @@ def _validate_job_guidance(job: dict[str, Any]) -> dict[str, Any] | None:
         return None
     if (
         job.get("source_type") != "PCAP_UPLOAD"
+        or not isinstance(job.get("analysis"), dict)
         or job.get("analysis", {}).get("module") != "ddos_attack"
     ):
         raise ValueError("guidance is offline PCAP DDoS only")
@@ -429,6 +430,7 @@ def project_job_guidance(job: dict[str, Any], *, compact: bool = False) -> dict[
         projected["pcap_attack_guidance"] = guide
     if guide is not None or (
         job.get("source_type") == "PCAP_UPLOAD"
+        and isinstance(job.get("analysis"), dict)
         and job.get("analysis", {}).get("module") == "ddos_attack"
     ):
         projected["pcap_attack_guidance_summary"] = guidance_summary(job)

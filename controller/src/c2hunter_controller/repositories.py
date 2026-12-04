@@ -795,7 +795,9 @@ class Repository(Protocol):
     def list_sensors(self) -> list[dict[str, Any]]: ...
     def create_group(self, group: dict[str, Any]) -> dict[str, Any]: ...
     def list_groups(self) -> list[dict[str, Any]]: ...
-    def create_job(self, job: dict[str, Any]) -> tuple[dict[str, Any], bool]: ...
+    def create_job(
+        self, job: dict[str, Any], *, before_create: Callable[[], object] | None = None
+    ) -> tuple[dict[str, Any], bool]: ...
     def save_job(self, job: dict[str, Any]) -> dict[str, Any]: ...
     def save_job_metadata(self, job: dict[str, Any]) -> dict[str, Any]: ...
     def transition_job_terminal(self, job: dict[str, Any]) -> bool: ...
@@ -3069,12 +3071,16 @@ class MemoryRepository(
     def list_groups(self) -> list[dict[str, Any]]:
         return deepcopy(list(self.groups.values()))
 
-    def create_job(self, job: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    def create_job(
+        self, job: dict[str, Any], *, before_create: Callable[[], object] | None = None
+    ) -> tuple[dict[str, Any], bool]:
         validate_job_guidance(job)
         with self._lock:
             existing_id = self.idempotency_keys.get(job["idempotency_key"])
             if existing_id:
                 return deepcopy(self.jobs[existing_id]), False
+            if before_create is not None:
+                before_create()
             self.jobs[job["id"]] = deepcopy(job)
             self.idempotency_keys[job["idempotency_key"]] = job["id"]
             return deepcopy(job), True
@@ -5710,7 +5716,9 @@ class SQLiteRepository(
     def list_groups(self) -> list[dict[str, Any]]:
         return self._list("group")
 
-    def create_job(self, job: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    def create_job(
+        self, job: dict[str, Any], *, before_create: Callable[[], object] | None = None
+    ) -> tuple[dict[str, Any], bool]:
         validate_job_guidance(job)
         with self._lock, self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
@@ -5722,6 +5730,8 @@ class SQLiteRepository(
                 if existing is None:
                     raise RuntimeError("idempotency ledger references missing job")
                 return existing, False
+            if before_create is not None:
+                before_create()
             self._save_job_parts(job)
             self.connection.execute(
                 "INSERT INTO idempotency(key,job_id) VALUES(?,?)",

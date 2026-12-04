@@ -10,6 +10,7 @@ from typing import Annotated, Any, Literal
 
 from c2hunter_analysis.scoring import DEFAULT_DETECTOR_WEIGHTS, MAX_DETECTOR_WEIGHT
 from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from .ddos_signature_schema import Reference, SignatureEvaluation, SignatureReportContext
 from .network_ai import NetworkFailureDiagnostic, NetworkInterpretation
@@ -1899,8 +1900,63 @@ class CancelRequest(BaseModel):
     reason: str = Field(default="operator requested", min_length=1, max_length=1000)
 
 
+def reanalysis_token_within_limit(value: str, maximum: int) -> bool:
+    """Match the Web consumer's UTF-16 token bounds, including normalized expansion."""
+    return (
+        0 < len(value.encode("utf-16-le", errors="surrogatepass")) <= maximum * 2
+        and value.strip() == value
+    )
+
+
+class ReanalysisFlowFilter(BaseModel):
+    """Strict, bounded admission for the existing flow-review group semantics."""
+
+    model_config = ConfigDict(extra="forbid")
+    candidate_ip: str | None = Field(default=None, min_length=1, max_length=128, strict=True)
+    protocol: str | None = Field(default=None, min_length=1, max_length=32, strict=True)
+    port: int | None = Field(default=None, ge=0, le=65535, strict=True)
+    source_port: int | None = Field(default=None, ge=0, le=65535, strict=True)
+    destination_port: int | None = Field(default=None, ge=0, le=65535, strict=True)
+    direction: Direction | None = None
+    has_payload: bool | None = Field(default=None, strict=True)
+
+    @model_validator(mode="after")
+    def normalize_and_require_condition(self) -> ReanalysisFlowFilter:
+        if self.candidate_ip is not None:
+            self.candidate_ip = str(ip_network(self.candidate_ip, strict=False))
+            if not reanalysis_token_within_limit(self.candidate_ip, 128):
+                raise ValueError("normalized endpoint must fit 128 UTF-16 units")
+        if self.protocol is not None:
+            self.protocol = self.protocol.strip().upper() or None
+            if self.protocol is not None and not reanalysis_token_within_limit(self.protocol, 32):
+                raise ValueError("normalized protocol must fit 32 UTF-16 units")
+        if not self.model_dump(exclude_none=True):
+            raise ValueError("flow filter must contain an active condition")
+        return self
+
+
+class ReanalysisTrafficSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    include_filters: list[ReanalysisFlowFilter] = Field(default_factory=list, max_length=20)
+    exclude_filters: list[ReanalysisFlowFilter] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="before")
+    @classmethod
+    def bound_raw_groups(cls, value: Any) -> Any:
+        # Check BOTH raw lists before hydrating even the first group.
+        if isinstance(value, dict):
+            for name in ("include_filters", "exclude_filters"):
+                if name in value and (not isinstance(value[name], list) or len(value[name]) > 20):
+                    raise ValueError("traffic selection requires lists of at most 20 groups")
+        return value
+
+
 class ReanalysisRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    # Optional, but not nullable. The unvalidated internal default denotes inheritance.
+    traffic_selection: ReanalysisTrafficSelection | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
     ddos_normal_reference: DDoSNormalReference | None = None
     idempotency_key: str = Field(min_length=1, max_length=200)
     minimum_candidate_score: int | None = Field(default=None, ge=0, le=100)
@@ -1947,6 +2003,15 @@ class ReanalysisRequest(BaseModel):
         # The omitted default means inherit; an explicitly supplied null is not a boolean.
         if value is None:
             raise ValueError("single_host_detection_enabled must not be null")
+        return value
+
+    @field_validator("traffic_selection")
+    @classmethod
+    def nonnull_traffic_selection(
+        cls, value: ReanalysisTrafficSelection | None
+    ) -> ReanalysisTrafficSelection:
+        if value is None:
+            raise ValueError("traffic_selection must not be null")
         return value
 
     @field_validator("detector_weights", mode="before")

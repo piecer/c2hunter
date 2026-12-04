@@ -1,0 +1,6 @@
+.traffic-selection-scope,.traffic-reanalysis-actions{min-width:0;overflow-wrap:anywhere}
+.traffic-selection-scope h3,.traffic-reanalysis-actions h3{margin-top:0}
+.traffic-selection-scope .record-id a{white-space:normal;overflow-wrap:anywhere}
+.traffic-reanalysis-actions{padding:1rem 0;border-bottom:1px solid var(--border);margin-bottom:1rem}
+.traffic-reanalysis-actions .row-actions{flex-wrap:wrap}
+@media(max-width:600px){.traffic-reanalysis-actions .row-actions{align-items:stretch;flex-direction:column}.traffic-reanalysis-actions button{white-space:normal}}
