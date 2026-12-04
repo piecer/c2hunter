@@ -14,10 +14,17 @@ def test_analysis_reserves_before_publication_and_inline_terminal(tmp_path: Path
     original = repo.create_job
     seen = []
 
-    def checked(job):
-        assert store.job_audit_status("analysis", job["id"]) == "pending"
-        seen.append(job["id"])
-        return original(job)
+    def checked(job, *, before_create=None):
+        assert before_create is not None
+
+        def admitted():
+            assert repo.get_job(job["id"]) is None
+            before_create()
+            assert store.job_audit_status("analysis", job["id"]) == "pending"
+            assert repo.get_job(job["id"]) is None
+            seen.append(job["id"])
+
+        return original(job, before_create=admitted)
 
     monkeypatch.setattr(repo, "create_job", checked)
     with TestClient(app, base_url=ORIGIN) as client:
@@ -35,7 +42,8 @@ def test_analysis_reserves_before_publication_and_inline_terminal(tmp_path: Path
         assert {event["actor_id"] for event in events} == {identity}
         replay = client.post("/api/v1/analysis-jobs", json=payload(flows=synthetic_flows()))
         assert replay.json()["id"] == job_id
-    assert seen
+        assert len(client.get("/api/v1/admin/audit?action=job.lifecycle").json()["items"]) == 2
+    assert seen == [job_id]
 
 
 def test_reservation_outage_has_no_domain_publication(tmp_path: Path, monkeypatch):

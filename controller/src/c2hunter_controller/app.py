@@ -136,6 +136,7 @@ from .pcap_stream import (
 )
 from .production import MinioBlobStore, PostgresRepository
 from .queueing import ControllerQueue, MemoryControllerQueue, RedisControllerQueue
+from .reanalysis_selection import prepare_reanalysis_traffic
 from .repositories import (
     ArtifactMissingError,
     ArtifactStorageError,
@@ -254,6 +255,7 @@ def _public_job(job: dict[str, Any]) -> dict[str, Any]:
             "ddos_reference_snapshot",
             "ddos_reference_binding",
             "ddos_request_binding",
+            "reanalysis_request_binding",
         }
     }
     processing = public.get("processing")
@@ -2347,7 +2349,9 @@ def create_app(
     def reserve_analysis(job: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         context = current_job_audit()
         if context is not None:
-            context.reserve("analysis", str(job["id"]))
+            return repo.create_job(
+                job, before_create=lambda: context.reserve("analysis", str(job["id"]))
+            )
         return repo.create_job(job)
 
     def export_owner_visible(metadata: dict[str, Any], request: Request) -> bool:
@@ -3405,7 +3409,23 @@ def create_app(
         selection: Any,
         *,
         inherit_reference: bool = False,
+        reanalysis_binding: str | None = None,
+        explicit_traffic_selection: bool = False,
     ) -> None:
+        if explicit_traffic_selection and saved.get("reanalysis_request_binding") is None:
+            raise ApiError(
+                409,
+                "REANALYSIS_REQUEST_IDEMPOTENCY_CONFLICT",
+                "A legacy request cannot adopt traffic selection",
+            )
+        if saved.get("reanalysis_request_binding") is not None:
+            if saved["reanalysis_request_binding"] != reanalysis_binding:
+                raise ApiError(
+                    409,
+                    "REANALYSIS_REQUEST_IDEMPOTENCY_CONFLICT",
+                    "The reanalysis request intent differs",
+                )
+            return
         from c2hunter_analysis.ddos_signatures import load_reference
 
         previous = load_reference(saved)
@@ -3428,13 +3448,30 @@ def create_app(
             )
 
     def replay_request(
-        key: str | None, binding: str | None, selection: Any, *, inherit_reference: bool = False
+        key: str | None,
+        binding: str | None,
+        selection: Any,
+        *,
+        inherit_reference: bool = False,
+        reanalysis_binding: str | None = None,
+        explicit_traffic_selection: bool = False,
     ) -> dict[str, Any] | None:
-        if key is None or binding is None:
+        if key is None:
             return None
         saved = repo.get_job_by_idempotency(key)
-        if saved is not None and saved.get("ddos_request_binding") is not None:
-            check_request_replay(saved, binding, selection, inherit_reference=inherit_reference)
+        if saved is not None and (
+            saved.get("reanalysis_request_binding") is not None
+            or explicit_traffic_selection
+            or (binding is not None and saved.get("ddos_request_binding") is not None)
+        ):
+            check_request_replay(
+                saved,
+                binding,
+                selection,
+                inherit_reference=inherit_reference,
+                reanalysis_binding=reanalysis_binding,
+                explicit_traffic_selection=explicit_traffic_selection,
+            )
             return _public_job(saved)
         return None
 
@@ -3521,8 +3558,8 @@ def create_app(
         requested_job["allowlist"] = allowlist_snapshot()
         job, created = reserve_analysis(requested_job)
         if not created:
-            check_reference_replay(job, reference_snapshot)
             check_request_replay(job, binding, payload.ddos_normal_reference)
+            check_reference_replay(job, reference_snapshot)
             return _public_job(job)
         if payload.flow_records:
             job = execute_analysis(job)
@@ -3586,8 +3623,8 @@ def create_app(
         }
         saved, created = reserve_analysis(job)
         if not created:
-            check_reference_replay(saved, reference_snapshot)
             check_request_replay(saved, binding, payload.ddos_normal_reference)
+            check_reference_replay(saved, reference_snapshot)
         return _public_job(saved)
 
     @app.put("/api/v1/pcap-analysis-jobs/{job_id}/capture", status_code=202)
@@ -3968,8 +4005,8 @@ def create_app(
         attach_network_coverage_context(job)
         job, created = await run_in_threadpool(reserve_analysis, job)
         if not created:
-            check_reference_replay(job, reference_snapshot)
             check_request_replay(job, binding, selection)
+            check_reference_replay(job, reference_snapshot)
             return _public_job(job)
         try:
             repo.save_job_capture(job["id"], uploaded_bytes)
@@ -4881,7 +4918,15 @@ def create_app(
     @app.post("/api/v1/analysis-jobs/{job_id}/reanalyze", status_code=201)
     def reanalyze(job_id: str, payload: ReanalysisRequest, http_request: Request) -> dict[str, Any]:
         inherit_reference = "ddos_normal_reference" not in payload.model_fields_set
+        inherit_traffic = "traffic_selection" not in payload.model_fields_set
         intent_payload = payload.model_dump(mode="json")
+        if inherit_traffic:
+            # Preserve legacy DDoS hashes by removing ONLY the new omitted sentinel.
+            intent_payload.pop("traffic_selection")
+        elif payload.traffic_selection is not None:
+            intent_payload["traffic_selection"] = payload.traffic_selection.model_dump(
+                mode="json", exclude_none=True
+            )
         # Only omission has the old identity; explicit overrides must still conflict
         # before early replay can bypass the non-C2 source-module admission guard.
         if payload.single_host_detection_enabled is None:
@@ -4894,11 +4939,22 @@ def create_app(
                 "payload": intent_payload,
             },
         )
+        reanalysis_binding = request_binding(
+            "reanalyze",
+            {
+                "parent_job_id": job_id,
+                "inherit_reference": inherit_reference,
+                "inherit_traffic_selection": inherit_traffic,
+                "payload": intent_payload,
+            },
+        )
         replay = replay_request(
             payload.idempotency_key,
             binding,
             payload.ddos_normal_reference,
             inherit_reference=inherit_reference,
+            reanalysis_binding=reanalysis_binding,
+            explicit_traffic_selection=not inherit_traffic,
         )
         if replay is not None:
             return replay
@@ -4928,6 +4984,12 @@ def create_app(
             ) from exc
         parameters = dict(source["analysis"])
         module = parameters.get("module", "c2")
+        if module != "c2" and not inherit_traffic:
+            raise ApiError(
+                422,
+                "INVALID_REANALYSIS_TRAFFIC_SELECTION",
+                "Traffic selection is available only for C2",
+            )
         if module != "c2" and payload.single_host_detection_enabled is not None:
             raise ApiError(
                 422,
@@ -4998,6 +5060,9 @@ def create_app(
             reference_snapshot = selected_ddos_reference(
                 payload.ddos_normal_reference, http_request, source
             )
+        flow_records, selection_metadata = prepare_reanalysis_traffic(
+            source, payload.traffic_selection, repo.get_job
+        )
         request = AnalysisJobCreate.model_validate(
             {
                 "name": f"{source['name']}-reanalyze",
@@ -5009,10 +5074,14 @@ def create_app(
                 "capture": capture_parameters,
                 "analysis": parameters,
                 "internal_networks": source["internal_networks"],
-                "flow_records": source["flow_records"],
+                "flow_records": flow_records,
             }
         )
         reanalysis_job = build_job(request, parent_job_id=job_id, dataset_id=source["dataset_id"])
+        if selection_metadata is not None:
+            reanalysis_job["traffic_selection"] = selection_metadata
+        if module == "c2":
+            reanalysis_job["reanalysis_request_binding"] = reanalysis_binding
         if module == "ddos_attack":
             reanalysis_job["ddos_request_binding"] = binding
         bind_ddos_reference(reanalysis_job, reference_snapshot)
@@ -5042,10 +5111,15 @@ def create_app(
         attach_network_coverage_context(reanalysis_job)
         job, created = reserve_analysis(reanalysis_job)
         if not created:
-            check_reference_replay(job, reference_snapshot)
             check_request_replay(
-                job, binding, payload.ddos_normal_reference, inherit_reference=inherit_reference
+                job,
+                binding,
+                payload.ddos_normal_reference,
+                inherit_reference=inherit_reference,
+                reanalysis_binding=reanalysis_binding,
+                explicit_traffic_selection=not inherit_traffic,
             )
+            check_reference_replay(job, reference_snapshot)
             return _public_job(job)
         if not config.inline_flow_records_enabled:
             for state, reason in (

@@ -30,6 +30,69 @@ Allowlist와 점수 정책을 적용한 뒤 `(-score, candidate_ip)` 순으로 �
 정상적으로 완료된 분석을 실행 실패로 바꾸지는 않는다. 원본 flow와 관측 증거는 유지한다.
 이 옵션은 탐지 계산량 전체나 별도 AI/BEHAVIOR 검토 풀을 제한하는 옵션이 아니다.
 
+### C2 재분석 입력 선택 / reanalysis traffic selection
+
+`POST /api/v1/analysis-jobs/{job_id}/reanalyze`의 선택적 `traffic_selection`은
+**보존된 C2 raw Flow/packet 기록에서 새 detector 입력을 선택**한다. Flow 표의 현재
+페이지나 표시용 projection을 분석하지 않으며, PCAP 재수집·임의 BPF 실행이 아니다.
+DDoS/network 분석 및 공유 `analysis` 설정에는 이 옵션을 추가하지 않는다.
+
+```json
+{
+  "idempotency_key": "new-reanalysis-request",
+  "traffic_selection": {
+    "include_filters": [{"candidate_ip": "10.0.0.0/24", "protocol": "TCP", "port": 443}],
+    "exclude_filters": [{"candidate_ip": "10.0.0.9"}]
+  }
+}
+```
+
+- 기존 Flow review와 같은 endpoint IP/IPv4·IPv6 CIDR, protocol, service `port`,
+  `source_port`, `destination_port`, `direction`, `has_payload` 조건을 사용한다.
+  그룹 내부는 AND, include 그룹 사이는 OR이며 exclude 일치는 항상 우선한다.
+  Endpoint는 양쪽 주소를 검사하고 service port는 요청·응답 방향을 모두 유지한다.
+- Include/exclude는 각각 최대 20개 그룹이다. 원시 목록 크기를 모든 member 검증 전에
+  제한한다. Port는 JSON 정수, payload 조건은 JSON boolean이어야 한다.
+  빈/알 수 없는 그룹과 명시적 `null`은 거절한다. 저장 criteria에는 정규화된 활성 필드만 둔다.
+- 생략하면 부모의 입력과 선택 metadata를 그대로 상속한다. 한 번도 선택하지 않은
+  legacy 부모의 생략 동작은 변경하지 않는다. 명시적 criteria는 이미 좁혀진 부모가 아니라
+  metadata의 **원래 전체 보존 작업 한 개**를 대상으로 교체한다. `{}` 또는 두 빈 목록은
+  그 전체 보존 입력으로 복원한다. 캡처 당시 누락된 traffic까지 복원하지는 않는다.
+- 선택된 부모의 상속은 원본 root가 삭제돼도 부모의 자체 raw snapshot으로 가능하다.
+  교체/복원에는 동일 dataset/C2 module의 미선택 원본 작업이 남아 있어야 한다.
+  조상 chain을 탐색하거나 필터된 부모를 전체 입력으로 취급하지 않는다.
+- Public/stored `traffic_selection`은 `version: reanalysis-traffic-selection-v1`,
+  `source_job_id`, `source_dataset_id`, `include_filters`, `exclude_filters`,
+  `source_flow_count`, `selected_flow_count`, `source_packet_count`, `selected_packet_count`만
+  포함한다. Flow 수는 선택된 raw 기록 수, packet 수는 그 기록의 관측 packet 합계다.
+  선택 count는 원본 count를 넘지 않으며, 상속 시 부모의 실제 raw 수/packet 합계와
+  엄격한 정수 metadata를 검증한다. 잘못된 metadata는 legacy로 fallback하지 않는다.
+  새 scope의 네 count는 Web과 같은 JSON-safe 정수 상한 **9,007,199,254,740,991**을
+  지키며 source job/dataset ID는 각각 최대 512 UTF-16 단위다. 정규화된 endpoint와
+  protocol도 Web과 같은 각각 128/32 UTF-16 단위 상한을 적용한다.
+  상한을 넘는 source/saved scope는
+  할당 전에 `REANALYSIS_SELECTION_SOURCE_UNAVAILABLE`로 거절하고 반올림·clamp하지 않는다.
+  이 제한으로 기존 Flow/capture admission이나 미선택 생략 동작을 변경하지 않는다.
+- 부모는 변경하지 않는다. `dataset_id`는 원래 provenance이고, **자식 job ID가 선택된
+  raw 기록을 소유**한다. TCP/TLS/payload/packet evidence를 유지하며 worker/inline 모두
+  같은 snapshot을 소비한다. Capture BPF, cap/drop/skip/partial 경고와 원래 source coverage는
+  별도로 보존한다. 입력을 좁혀도 coverage가 완전해지거나 single-host 탐지가 자동 활성화되지 않는다.
+
+선택 source는 `COMPLETED` 또는 `PARTIALLY_COMPLETED`여야 한다. 미완료 source는
+409 `REANALYSIS_SELECTION_SOURCE_NOT_FINAL`, 원본 누락·불일치·손상은
+409 `REANALYSIS_SELECTION_SOURCE_UNAVAILABLE`, 일치하는 raw 기록이 없으면
+422 `REANALYSIS_NO_MATCHING_TRAFFIC`으로 **할당/예약/queue 전에** 거절한다.
+비-C2 명시적 선택은 422 `INVALID_REANALYSIS_TRAFFIC_SELECTION`이다.
+
+새 C2 재분석은 선택 생략도 포함해 route/parent/정규화된 요청과 inherit-versus-replace
+의도를 private `reanalysis_request_binding`으로 묶는다. 동일 retry는 source가 삭제돼도
+기존 winner를 먼저 반환하고, filter/override/parent/route가 달라지면
+409 `REANALYSIS_REQUEST_IDEMPOTENCY_CONFLICT`이다. 모든 생성 route의 early replay와
+예약 race loser에 같은 검사를 적용한다. 기존 unbound 요청은 수정하지 않으며 새 명시적
+선택으로 legacy winner를 채택할 수 없다. DDoS의 기존 생략 요청 hash는 유지한다.
+인증 lifecycle 예약은 repository winner lock/transaction 안의 `before_create` callback에서만
+수행하므로 idempotency loser에는 별도 auth job link/lifecycle event가 생기지 않는다.
+
 ## 2. 전처리
 
 1. **범위 제한**: job/dataset/time/sensor/protocol 조건으로 streaming query한다.
