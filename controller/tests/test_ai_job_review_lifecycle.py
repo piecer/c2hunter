@@ -6,10 +6,12 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
+from c2hunter_controller import ai_investigation_gateway as gateway_module
 from c2hunter_controller import ai_investigation_store as custody
 from c2hunter_controller import ai_job_investigation as broker
 from c2hunter_controller.ai_investigation import InvestigationService
@@ -124,29 +126,101 @@ def test_original_monotonic_deadline_at_final_publication(repo, monkeypatch, bou
             assert saved.status == "COMPLETED" and outcome.acknowledge_exit
 
 
-@pytest.mark.parametrize("fault", ["rollback", "ambiguous", "late_commit", "on_time_commit"])
-def test_actual_sqlite_final_transaction(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize("fault", ["rollback", "ambiguous", "on_time_commit"])
+@pytest.mark.parametrize("delay_seconds", [0, 2.25])
+def test_actual_sqlite_final_transaction(tmp_path, monkeypatch, fault, delay_seconds):
+    # Storage semantics must survive scheduling beyond the old two-second setup budget.
+    exercise_sqlite_final_transaction(tmp_path, monkeypatch, fault, delay_seconds)
+
+
+@pytest.mark.parametrize("fault", ["before_commit_expiry", "after_commit_expiry"])
+def test_sqlite_final_publication_deadline_equality(tmp_path, monkeypatch, fault):
+    native_monotonic = time.monotonic
+    clock = SimpleNamespace(value=None)
+    with monkeypatch.context() as scoped:
+        # Replace only this module reference, never the shared time/asyncio clock.
+        scoped.setattr(
+            custody,
+            "time",
+            SimpleNamespace(
+                monotonic=lambda: native_monotonic() if clock.value is None else clock.value
+            ),
+        )
+        exercise_sqlite_final_transaction(tmp_path, monkeypatch, fault, 0, clock)
+        assert broker.time is time and gateway_module.time is time
+        assert time.monotonic is native_monotonic
+    assert custody.time is time
+
+
+def sqlite_durable_state(repo, run_id):
+    # Observe native durable state before reopening/migrating or cleaning up the writer.
+    with sqlite3.connect("file:" + repo._path + "?mode=ro", uri=True) as reader:
+        return json.loads(
+            reader.execute(
+                "SELECT data FROM objects WHERE kind=? AND id=?",
+                ("ai_job_investigation_state_v1", run_id),
+            ).fetchone()[0]
+        )
+
+
+def exercise_sqlite_final_transaction(tmp_path, monkeypatch, fault, delay_seconds, clock=None):
     repo = SQLiteRepository(tmp_path / "transaction.db")
-    repo.save_job(job([flow(domain="updates.example.test")]))
-    custody.initialize_investigation_store(repo)
-    initialize_job_investigation_store(repo)
     connection = repo.connection
-    fired = []
-    with scripted(monkeypatch, adaptive) as (gateway, calls):
-        svc = service_for(repo, gateway)
-        run, _ = svc.admit("alice", "job", request_for())
-        claim = svc.store.claim("worker")
-        deadline = time.monotonic() + 2
-        if fault == "rollback":
-            connection.create_function("fault_fired", 0, lambda: fired.append("trigger") or 1)
-            connection.executescript(
-                "CREATE TEMP TRIGGER fail_final BEFORE UPDATE ON objects "
-                "WHEN NEW.kind='ai_job_investigation_state_v1' "
-                "AND json_extract(NEW.data,'$.status')='COMPLETED' "
-                "BEGIN SELECT fault_fired(); "
-                "SELECT RAISE(ABORT,'independent final refusal'); END;"
+    try:
+        repo.save_job(job([flow(domain="updates.example.test")]))
+        custody.initialize_investigation_store(repo)
+        initialize_job_investigation_store(repo)
+        with scripted(monkeypatch, adaptive) as (gateway, calls):
+            svc = service_for(repo, gateway)
+            run, _ = svc.admit("alice", "job", request_for())
+            claim = svc.store.claim("worker")
+            # Same budget as the ordinary owner; real deadline tests remain separate.
+            deadline = time.monotonic() + 300
+            events, fences = [], []
+            counts = dict.fromkeys(
+                ("write_entered", "delay_returned", "commit_entered", "commit_returned", "fault"),
+                0,
             )
-        else:
+
+            def record(phase):
+                counts[phase] += 1
+                if len(events) < 8:
+                    events.append(dict(phase=phase, at=time.monotonic()))
+
+            original_write = svc.store._write
+            original_fence = svc.store._publication_fence
+
+            def delayed_write(tx, kind_, identifier, value):
+                final = (
+                    kind_ == "ai_job_investigation_state_v1" and value.get("status") == "COMPLETED"
+                )
+                if final:
+                    record("write_entered")
+                    if delay_seconds:
+                        time.sleep(delay_seconds)
+                    record("delay_returned")
+                result = original_write(tx, kind_, identifier, value)
+                if final and fault == "before_commit_expiry" and clock is not None:
+                    clock.value = deadline
+                return result
+
+            def fence(current, deadline_monotonic):
+                # Selection has its own fences: count only final-result publication.
+                if counts["write_entered"] and len(fences) < 3:
+                    fences.append(dict(now=custody.time.monotonic(), deadline=deadline_monotonic))
+                return original_fence(current, deadline_monotonic)
+
+            monkeypatch.setattr(svc.store, "_write", delayed_write)
+            monkeypatch.setattr(svc.store, "_publication_fence", fence)
+            if fault == "rollback":
+                connection.create_function("fault_fired", 0, lambda: record("fault") or 1)
+                connection.executescript(
+                    "CREATE TEMP TRIGGER fail_final BEFORE UPDATE ON objects "
+                    "WHEN NEW.kind='ai_job_investigation_state_v1' "
+                    "AND json_extract(NEW.data,'$.status')='COMPLETED' "
+                    "BEGIN SELECT fault_fired(); "
+                    "SELECT RAISE(ABORT,'independent final refusal'); END;"
+                )
 
             class Connection:
                 def __getattr__(self, name):
@@ -157,85 +231,99 @@ def test_actual_sqlite_final_transaction(tmp_path, monkeypatch, fault):
                         "SELECT data FROM objects WHERE kind=? AND id=?",
                         ("ai_job_investigation_state_v1", run.id),
                     ).fetchone()
-                    final = row and json.loads(row[0])["status"] == "COMPLETED" and not fired
+                    final = row and json.loads(row[0])["status"] == "COMPLETED"
                     if final:
-                        assert time.monotonic() < deadline
-                        fired.append(fault)
-                        if fault == "late_commit":
-                            time.sleep(max(0, deadline - time.monotonic()) + 0.03)
+                        record("commit_entered")
                     connection.commit()
-                    if final and fault == "ambiguous":
-                        raise sqlite3.OperationalError("commit reply lost")
+                    if final:
+                        record("commit_returned")
+                        if fault == "after_commit_expiry" and clock is not None:
+                            clock.value = deadline
+                        elif fault == "ambiguous" and counts["fault"] == 0:
+                            record("fault")
+                            raise sqlite3.OperationalError("commit reply lost")
 
             repo.connection = Connection()
-        try:
             outcome = svc.execute_claim(claim, deadline_monotonic=deadline)
-            with sqlite3.connect("file:" + repo._path + "?mode=ro", uri=True) as reader:
-                durable = json.loads(
-                    reader.execute(
-                        "SELECT data FROM objects WHERE kind=? AND id=?",
-                        ("ai_job_investigation_state_v1", run.id),
-                    ).fetchone()[0]
-                )
-            OBSERVATIONS["sqlite:" + fault] = dict(
+            durable = sqlite_durable_state(repo, run.id)
+            diagnostic = dict(
                 status=durable["status"],
                 slot=durable["slot"],
                 outcome=outcome.code,
                 ack=outcome.acknowledge_exit,
-                fired=fired,
+                counts=dict(counts),
+                events=list(events),
+                fences=list(fences),
                 calls=len(calls),
-                deadline=deadline,
-                exit_time=time.monotonic(),
+                deadline_remaining=deadline - custody.time.monotonic(),
                 in_transaction=connection.in_transaction,
             )
-            assert len(fired) == 1 and len(calls) == 3 and not connection.in_transaction
-            if fault == "rollback":
+            OBSERVATIONS[f"sqlite:{fault}:{delay_seconds}"] = diagnostic
+            print("SQLite final publication: " + json.dumps(diagnostic, sort_keys=True))
+            # Assertions here cannot be translated into a product storage exception.
+            assert counts["write_entered"] == counts["delay_returned"] == 1
+            assert events[1]["at"] - events[0]["at"] >= delay_seconds
+            assert len(calls) == 3 and not connection.in_transaction
+            assert durable["slot"] == "HELD"
+            assert counts["fault"] == (fault in {"rollback", "ambiguous"})
+            committed = fault not in {"rollback", "before_commit_expiry"}
+            assert counts["commit_entered"] == counts["commit_returned"] == committed
+            assert (
+                len(fences)
+                == {
+                    "rollback": 0,
+                    "ambiguous": 1,
+                    "on_time_commit": 2,
+                    "before_commit_expiry": 1,
+                    "after_commit_expiry": 2,
+                }[fault]
+            )
+            assert all(f["deadline"] == deadline for f in fences)
+            if fault == "before_commit_expiry":
+                assert fences[0]["now"] == deadline
+            elif fault == "after_commit_expiry":
+                assert fences[0]["now"] < deadline == fences[1]["now"]
+            else:
+                assert all(f["now"] < deadline for f in fences)
+            if not committed:
                 assert durable["status"] == "VALIDATING" and "result" not in durable
-                assert not outcome.acknowledge_exit and outcome.code == "STORAGE_UNAVAILABLE"
+                assert not outcome.acknowledge_exit
+                assert outcome.code == (
+                    "STORAGE_UNAVAILABLE" if fault == "rollback" else "STALE_CLAIM"
+                )
                 assert svc.store.get("alice", "job", run.id)["status"] == "VALIDATING"
-            elif fault == "ambiguous":
+                reused = svc.store.heartbeat(outcome.claim)
+                assert reused["status"] == "VALIDATING" and not connection.in_transaction
+            elif fault in {"ambiguous", "after_commit_expiry"}:
+                # A committed row does not authorize ACK after an unknown/late return.
                 assert durable["status"] == "COMPLETED" and durable["slot"] == "HELD"
                 assert not outcome.acknowledge_exit and outcome.code == "STORAGE_OUTCOME_UNKNOWN"
-                with pytest.raises(custody.InvestigationOutcomeUnknown):
-                    custody.InvestigationRunStore(repo).page("alice", "job")
-                reopened = SQLiteRepository(repo._path)
-                try:
-                    restored = service_for(reopened, None)
-                    replay, created = restored.admit("alice", "job", request_for())
-                    assert not created and replay.status == "COMPLETED" and len(calls) == 3
-                finally:
-                    reopened.close()
-            elif fault == "late_commit":
-                # User-approved ACK/quarantine boundary, NOT the old durable-row guarantee.
-                assert durable["status"] == "COMPLETED" and durable["slot"] == "HELD"
-                assert not outcome.acknowledge_exit and outcome.code == "STORAGE_OUTCOME_UNKNOWN"
-                assert time.monotonic() > deadline
                 with pytest.raises(custody.InvestigationOutcomeUnknown):
                     svc.get("alice", "job", run.id)
                 with pytest.raises(custody.InvestigationOutcomeUnknown):
                     svc.admit("alice", "job", request_for())
                 with pytest.raises(custody.InvestigationOutcomeUnknown):
                     svc.store.claim("no-automatic-retry")
-                reopened = SQLiteRepository(repo._path)
-                try:
-                    restored = service_for(reopened, None)
-                    replay, created = restored.admit("alice", "job", request_for())
-                    assert not created and replay.status == "COMPLETED"
-                    assert restored.store.claim("no-inference-replay") is None
-                    held = json.loads(
-                        reopened.connection.execute(
-                            "SELECT data FROM objects WHERE kind=? AND id=?",
-                            ("ai_job_investigation_state_v1", run.id),
-                        ).fetchone()[0]
-                    )
-                    assert held["slot"] == "HELD" and len(calls) == 3
-                finally:
-                    reopened.close()
+                with pytest.raises(custody.InvestigationOutcomeUnknown):
+                    custody.InvestigationRunStore(repo).page("alice", "job")
+                # These errors must come from quarantine, not another injected failure.
+                assert counts == diagnostic["counts"]
             else:
                 assert durable["status"] == "COMPLETED" and outcome.acknowledge_exit
-        finally:
-            repo.connection = connection
-            repo.close()
+                assert outcome.code is None
+            reopened = SQLiteRepository(repo._path)
+            try:
+                restored = service_for(reopened, None)
+                replay, created = restored.admit("alice", "job", request_for())
+                assert not created and replay.id == run.id and replay.status == durable["status"]
+                assert restored.store.claim("no-inference-replay") is None
+                assert sqlite_durable_state(reopened, run.id)["slot"] == "HELD"
+                assert len(calls) == 3
+            finally:
+                reopened.close()
+    finally:
+        repo.connection = connection
+        repo.close()
 
 
 @pytest.mark.parametrize("disappeared", [False, True])
