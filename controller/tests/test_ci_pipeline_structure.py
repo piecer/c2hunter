@@ -38,6 +38,7 @@ def test_coverage_is_factored_without_reordering_or_changing_commands() -> None:
         "\t$(PYTEST) -q analysis/tests --cov=c2hunter_analysis "
         "--cov-report=term --cov-fail-under=86",
         "\t$(PYTEST) -q analysis/tests --cov=c2hunter_analysis.detectors "
+        "--cov=c2hunter_analysis.detector_beacons --cov=c2hunter_analysis._detector_common "
         "--cov-report=term --cov-fail-under=90",
     ]
     sensor = recipe("test-coverage-sensor")
