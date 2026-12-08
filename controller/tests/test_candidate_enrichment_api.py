@@ -1264,7 +1264,7 @@ def test_automatic_enrichment_after_shutdown_is_skipped_without_raising() -> Non
     repository.save_job({"id": "job-shutdown", "status": "COMPLETED"})
     repository.save_candidates("job-shutdown", [candidate])
 
-    app.router.on_shutdown[-1]()
+    app.state.lifecycle.results.stop()
     app.state.schedule_candidate_enrichment("job-shutdown", [candidate])
 
     stored = repository.list_candidate_ti_lookups("candidate-shutdown")[-1]
@@ -1304,7 +1304,7 @@ def test_shutdown_cancels_enrichment_that_has_not_started() -> None:
     app.state.schedule_candidate_enrichment("job-shutdown", candidates)
     assert threat_intel.started.wait(timeout=1)
 
-    shutdown = threading.Thread(target=app.router.on_shutdown[-1])
+    shutdown = threading.Thread(target=app.state.lifecycle.results.stop)
     shutdown.start()
     deadline = time.monotonic() + 1
     while True:

@@ -65,11 +65,7 @@ def test_failed_application_startup_publishes_truthful_drain(tmp_path, monkeypat
                 runtime.start()
             assert len(actual) == 1
             release.set()
-            shutdown = next(
-                handler
-                for handler in app.router.on_shutdown
-                if handler.__name__ == "stop_investigation_runtime"
-            )
+            shutdown = app.state.lifecycle.investigation.stop
             asyncio.run(shutdown())
             assert app.state.investigation_drained is True
             assert not actual[0].is_alive() and actual[0] in joined
@@ -161,12 +157,8 @@ def test_primary_start_error_survives_secondary_cleanup_failure(
         )
         runtime = app.state.investigation_runtime
         stop_latch = runtime._stop
-        startup = next(
-            h for h in app.router.on_startup if h.__name__ == "start_investigation_runtime"
-        )
-        shutdown = next(
-            h for h in app.router.on_shutdown if h.__name__ == "stop_investigation_runtime"
-        )
+        startup = app.state.lifecycle.investigation.start
+        shutdown = app.state.lifecycle.investigation.stop
         real_run, real_close = runtime._run, runtime.close
 
         def parked():
@@ -205,7 +197,7 @@ def test_primary_start_error_survives_secondary_cleanup_failure(
                     faults.append("drain-log")
                     raise secondary
 
-        logger = logging.getLogger("c2hunter_controller.app")
+        logger = logging.getLogger("c2hunter_controller.app_lifespan")
         sink = FailingDrainHandler()
         monkeypatch.setattr(runtime, "_run", parked)
         monkeypatch.setattr(runtime, "close", close)

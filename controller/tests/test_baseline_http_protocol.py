@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
@@ -40,10 +42,17 @@ def test_only_eight_repository_operations() -> None:
             calls.append(name)
             return getattr(repo, name)
 
-    app = FastAPI()
     transport = BaselineTransport()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await transport.shutdown()
+
+    app = FastAPI(lifespan=lifespan)
     app.include_router(baseline_router(ProtocolOnly(), transport, BaselineAdmission()))
-    app.router.add_event_handler("shutdown", transport.shutdown)
 
     @app.middleware("http")
     async def trusted_fixture(request: Request, call_next: Any) -> Any:

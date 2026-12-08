@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
-import inspect
 import subprocess
 import sys
 import threading
@@ -25,7 +24,7 @@ def app_module():
 
 
 def stop_hook(app):
-    return next(h for h in app.router.on_shutdown if h.__name__ == "stop_result_consumer")
+    return app.state.lifecycle.results.stop
 
 
 def update_settings(client, **changes):
@@ -140,8 +139,8 @@ def test_app_characterization_late_factory_wait_pending_and_capacity_only_settin
         assert len(waits) == 1 and len(waits[0]) == 1
         assert saved[-1]["status"] == "COMPLETED"
         assert saved[-1]["id"] == "pending-id"
-        assert [h.__name__ for h in app.router.on_startup][-1] == "start_result_consumer"
-        assert [h.__name__ for h in app.router.on_shutdown][-1] == "stop_result_consumer"
+        assert app.router.on_startup == []
+        assert app.router.on_shutdown == []
     finally:
         release.set()
         stop_hook(app)()
@@ -533,13 +532,13 @@ def test_worker_repositories_are_thread_local_and_close_only_after_all_pools_dra
 def test_app_uses_owner_without_changing_shared_shutdown_order(monkeypatch):
     app = app_module().create_app(Settings(environment="test"), MemoryRepository())
     handler = stop_hook(app)
-    values = inspect.getclosurevars(handler).nonlocals
+    results = app.state.lifecycle.results
     calls = []
     try:
         module = importlib.import_module("c2hunter_controller.candidate_enrichment_runtime")
-        owner = values.get("enrichment_runtime")
+        owner = results.enrichment
         assert isinstance(owner, module.CandidateEnrichmentRuntime)
-        assert "enrichment_executor" not in values  # No stale compatibility alias.
+        assert not hasattr(results, "enrichment_executor")  # No stale compatibility alias.
 
         def observe(obj, method, label):
             original = getattr(obj, method)
@@ -551,16 +550,15 @@ def test_app_uses_owner_without_changing_shared_shutdown_order(monkeypatch):
             monkeypatch.setattr(obj, method, call)
 
         observe(owner, "stop", "fence/cancel")
-        observe(values["external_request_gate"], "cancel", "gate")
-        observe(values["result_stop"], "set", "consumer-stop")
+        observe(results.request_gate, "cancel", "gate")
+        observe(results.stop_requested, "set", "consumer-stop")
         observe(owner, "drain", "drain/close")
 
         class Consumer:
             def join(self):
                 calls.append("consumer-join")
 
-        cells = dict(zip(handler.__code__.co_freevars, handler.__closure__, strict=True))
-        cells["result_consumer_thread"].cell_contents = Consumer()
+        results.consumer_thread = Consumer()
         handler()
         assert calls == ["fence/cancel", "gate", "consumer-stop", "consumer-join", "drain/close"]
     finally:
