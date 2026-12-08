@@ -1,0 +1,378 @@
+"""Fixed-clock dashboard read models, with no application or storage boot."""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import subprocess
+import sys
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any
+
+import pytest
+
+MODULE = "c2hunter_controller.dashboard_read"
+NOW = datetime(2026, 8, 13, 12, 30, tzinfo=UTC)
+
+
+@pytest.fixture
+def read_model() -> ModuleType:
+    return importlib.import_module(MODULE)
+
+
+def repository(
+    sensors: list[dict[str, Any]],
+    jobs: list[dict[str, Any]],
+    candidates: dict[str, list[dict[str, Any]]],
+    decisions: list[dict[str, Any]] | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        list_sensors=lambda: sensors,
+        list_jobs=lambda: jobs,
+        list_candidate_sets=lambda: candidates,
+        list_candidate_decisions=lambda cid: decisions or [],
+        list_candidate_actions=lambda cid: [],
+        list_candidate_ti_lookups=lambda cid: [],
+        list_candidate_misp_actions=lambda cid: [],
+    )
+
+
+def empty_snapshot() -> dict[str, Any]:
+    return {
+        "generated_at": NOW.isoformat(),
+        "fleet": {"total": 0, "online": 0, "offline": 0, "degraded": 0, "dropped_packets": 0},
+        "analyses": {
+            "total": 0,
+            "active": 0,
+            "by_status": {
+                status: 0
+                for status in (
+                    "WAITING_FOR_SENSOR",
+                    "CAPTURING",
+                    "UPLOADING",
+                    "INGESTING",
+                    "ANALYZING",
+                )
+            },
+            "completed_24h": 0,
+            "failed_24h": 0,
+            "partially_completed_24h": 0,
+        },
+        "candidates": {
+            "total": 0,
+            "communication_status": 0,
+            "critical": 0,
+            "high": 0,
+            "medium": 0,
+            "low": 0,
+            "new_24h": 0,
+            "needs_review": 0,
+            "in_review": 0,
+            "action_required": 0,
+            "action_in_progress": 0,
+            "action_completed": 0,
+            "false_positive": 0,
+            "done": 0,
+        },
+        "candidate_trend": [
+            {"hour": (NOW.replace(minute=0) - timedelta(hours=offset)).isoformat(), "count": 0}
+            for offset in range(23, -1, -1)
+        ],
+        "priority_candidates": [],
+        "recent_analyses": [],
+        "sensor_quality": [],
+        "attention": [],
+    }
+
+
+def test_dashboard_read_import_does_not_initialize_app_or_repository() -> None:
+    assert importlib.util.find_spec(MODULE) is not None, "dashboard read-model seam is missing"
+    root = Path(__file__).resolve().parents[2]
+    script = f"""
+import importlib.abc
+import sys
+sys.path[:0] = {[str(root / "controller/src"), str(root / "analysis/src")]!r}
+class DenyRuntime(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in {{'c2hunter_controller.app', 'c2hunter_controller.repositories',
+                         'c2hunter_controller.production'}}:
+            raise AssertionError('read model imported runtime: ' + fullname)
+sys.meta_path.insert(0, DenyRuntime())
+import {MODULE}
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
+
+
+def test_empty_dashboard_complete_value(read_model: ModuleType) -> None:
+    assert read_model._dashboard_snapshot(repository([], [], {}), NOW) == empty_snapshot()
+
+
+def test_fixed_dashboard_expiry_missing_zero_suppression_and_windows(
+    read_model: ModuleType,
+) -> None:
+    sensors = [
+        {"sensor_id": "fresh", "status": "online", "last_heartbeat_at": "2026-08-13T12:29:30Z"},
+        {
+            "sensor_id": "stale",
+            "derived_status": "ONLINE",
+            "received_packets": "90",
+            "dropped_packets": 10,
+            "last_heartbeat_at": "2026-08-13T12:29:29Z",
+        },
+        {"sensor_id": "degraded", "status": "DEGRADED", "last_heartbeat_at": "invalid"},
+        {"sensor_id": "unknown", "received_packets": 0, "dropped_packets": None},
+    ]
+    jobs = [
+        {
+            "id": "complete",
+            "status": "COMPLETED",
+            "created_at": "4",
+            "completed_at": "2026-08-12T12:30:00Z",
+            "candidate_count": 0,
+            "packet_count": 0,
+        },
+        {"id": "failed", "status": "FAILED", "created_at": "3", "completed_at": "invalid"},
+        {
+            "id": "partial",
+            "status": "PARTIALLY_COMPLETED",
+            "created_at": "2",
+            "completed_at": "2026-08-13T12:00:00Z",
+            "error": "one sensor missing",
+        },
+        {"id": "active", "status": "ANALYZING", "created_at": "1"},
+    ]
+    candidates = {
+        "complete": [
+            {
+                "id": "critical",
+                "candidate_ip": "203.0.113.1",
+                "severity": "CRITICAL",
+                "score": 90,
+                "first_seen": "2026-08-13T11:59:00Z",
+                "last_seen": "2026-08-13T12:00:00Z",
+                "evidence": [{"type": "BEACON"}],
+            },
+            {
+                "id": "false",
+                "candidate_ip": "203.0.113.2",
+                "severity": "HIGH",
+                "first_seen": "2026-08-12T12:30:00Z",
+            },
+            {"id": "missing", "candidate_ip": "203.0.113.3"},
+            {"id": "excluded", "candidate_ip": "203.0.113.4", "excluded": True},
+            {
+                "id": "status",
+                "candidate_ip": "203.0.113.5",
+                "candidate_kind": "COMMUNICATION_STATUS",
+                "severity": "CRITICAL",
+                "first_seen": "2026-08-13T12:00:00Z",
+            },
+        ],
+        "unknown-job": [{"id": "orphan", "candidate_ip": "203.0.113.6"}],
+    }
+    decisions = [
+        {
+            "id": "v",
+            "candidate_id": "false",
+            "verdict": "FALSE_POSITIVE",
+            "confidence": "HIGH",
+            "note": "reviewed",
+            "created_by": "analyst",
+            "created_at": "2026-08-13T12:00:00+00:00",
+        }
+    ]
+    before = deepcopy((sensors, jobs, candidates, decisions))
+    expected = empty_snapshot()
+    expected["fleet"] = {
+        "total": 4,
+        "online": 1,
+        "offline": 1,
+        "degraded": 1,
+        "dropped_packets": 10,
+    }
+    expected["analyses"].update(total=4, active=1, completed_24h=1, partially_completed_24h=1)
+    expected["analyses"]["by_status"]["ANALYZING"] = 1
+    expected["candidates"].update(
+        total=3,
+        communication_status=1,
+        critical=1,
+        high=1,
+        low=1,
+        new_24h=2,
+        needs_review=2,
+        false_positive=1,
+        done=1,
+    )
+    expected["candidate_trend"][-2]["count"] = 1
+    expected["priority_candidates"] = [
+        {
+            "id": "critical",
+            "job_id": "complete",
+            "candidate_ip": "203.0.113.1",
+            "candidate_kind": "C2",
+            "score": 90,
+            "severity": "CRITICAL",
+            "last_seen": "2026-08-13T12:00:00Z",
+            "evidence_count": 1,
+            "workflow_status": "NEEDS_REVIEW",
+        },
+        {
+            "id": "missing",
+            "job_id": "complete",
+            "candidate_ip": "203.0.113.3",
+            "candidate_kind": "C2",
+            "score": 0,
+            "severity": "LOW",
+            "last_seen": None,
+            "evidence_count": 0,
+            "workflow_status": "NEEDS_REVIEW",
+        },
+    ]
+    expected["recent_analyses"] = [
+        {
+            "id": "complete",
+            "name": None,
+            "status": "COMPLETED",
+            "created_at": "4",
+            "candidate_count": 0,
+            "packet_count": 0,
+            "flow_count": None,
+        },
+        {
+            "id": "failed",
+            "name": None,
+            "status": "FAILED",
+            "created_at": "3",
+            "candidate_count": None,
+            "packet_count": None,
+            "flow_count": None,
+        },
+        {
+            "id": "partial",
+            "name": None,
+            "status": "PARTIALLY_COMPLETED",
+            "created_at": "2",
+            "candidate_count": None,
+            "packet_count": None,
+            "flow_count": None,
+        },
+        {
+            "id": "active",
+            "name": None,
+            "status": "ANALYZING",
+            "created_at": "1",
+            "candidate_count": None,
+            "packet_count": None,
+            "flow_count": None,
+        },
+    ]
+    expected["sensor_quality"] = [
+        {
+            "sensor_id": "stale",
+            "name": "stale",
+            "status": "OFFLINE",
+            "received_packets": 90,
+            "dropped_packets": 10,
+            "drop_rate_percent": 10.0,
+            "last_heartbeat_at": "2026-08-13T12:29:29Z",
+            "last_error": None,
+        },
+        {
+            "sensor_id": "degraded",
+            "name": "degraded",
+            "status": "DEGRADED",
+            "received_packets": 0,
+            "dropped_packets": 0,
+            "drop_rate_percent": 0.0,
+            "last_heartbeat_at": "invalid",
+            "last_error": None,
+        },
+        {
+            "sensor_id": "fresh",
+            "name": "fresh",
+            "status": "ONLINE",
+            "received_packets": 0,
+            "dropped_packets": 0,
+            "drop_rate_percent": 0.0,
+            "last_heartbeat_at": "2026-08-13T12:29:30Z",
+            "last_error": None,
+        },
+        {
+            "sensor_id": "unknown",
+            "name": "unknown",
+            "status": "UNKNOWN",
+            "received_packets": 0,
+            "dropped_packets": 0,
+            "drop_rate_percent": 0.0,
+            "last_heartbeat_at": None,
+            "last_error": None,
+        },
+    ]
+    expected["attention"] = [
+        {
+            "kind": "OFFLINE_SENSOR",
+            "severity": "HIGH",
+            "title": "stale 오프라인",
+            "detail": "마지막 heartbeat: 2026-08-13T12:29:29Z",
+            "href": "/sensors/stale",
+        },
+        {
+            "kind": "DEGRADED_SENSOR",
+            "severity": "MEDIUM",
+            "title": "degraded 성능 저하",
+            "detail": "마지막 heartbeat: invalid",
+            "href": "/sensors/degraded",
+        },
+        {
+            "kind": "FAILED_ANALYSIS",
+            "severity": "HIGH",
+            "title": "failed 분석 실패",
+            "detail": "분석 로그를 확인하세요",
+            "href": "/analyses/failed",
+        },
+        {
+            "kind": "PARTIALLY_COMPLETED_ANALYSIS",
+            "severity": "MEDIUM",
+            "title": "partial 부분 완료",
+            "detail": "one sensor missing",
+            "href": "/analyses/partial",
+        },
+        {
+            "kind": "CRITICAL_CANDIDATE",
+            "severity": "CRITICAL",
+            "title": "203.0.113.1 조사 필요",
+            "detail": "점수 90 · CRITICAL",
+            "href": "/candidates/critical",
+        },
+    ]
+    assert (
+        read_model._dashboard_snapshot(repository(sensors, jobs, candidates, decisions), NOW)
+        == expected
+    )
+    assert (sensors, jobs, candidates, decisions) == before
+    # Timeout is strict 'greater than'; changing it changes the two boundary sensors only.
+    assert read_model._dashboard_snapshot(repository(sensors, [], {}), NOW, 31)["fleet"] == {
+        "total": 4,
+        "online": 2,
+        "offline": 0,
+        "degraded": 1,
+        "dropped_packets": 10,
+    }
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, None),
+        ("", None),
+        ("invalid", None),
+        ("2026-08-13T12:30:00", NOW),
+        ("2026-08-13T12:30:00Z", NOW),
+        ("2026-08-13T21:30:00+09:00", NOW),
+    ],
+)
+def test_utc_datetime_normalization(read_model: ModuleType, value: Any, expected: Any) -> None:
+    assert read_model._utc_datetime(value) == expected

@@ -20,7 +20,6 @@ from time import perf_counter, sleep
 from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
 
-from c2hunter_analysis.candidate_selection import candidate_limit
 from c2hunter_analysis.network_coverage import (
     attach_network_coverage_context,
     network_coverage_context,
@@ -73,8 +72,71 @@ from .auth_job_runtime import wire_job_audit
 from .auth_models import AuthError
 from .auth_runtime import build_auth_store
 from .auth_store import AuthStore
+from .c2_result_admission import admit_c2_result
+from .candidate_read import (
+    _VALID_CANDIDATE_CONFIDENCES as _VALID_CANDIDATE_CONFIDENCES,
+)
+from .candidate_read import (
+    _VALID_CANDIDATE_VERDICTS as _VALID_CANDIDATE_VERDICTS,
+)
+from .candidate_read import (
+    _candidate_action_status as _candidate_action_status,
+)
+from .candidate_read import (
+    _candidate_list_projection as _candidate_list_projection,
+)
+from .candidate_read import (
+    _candidate_ti_assessment as _candidate_ti_assessment,
+)
+from .candidate_read import (
+    _candidate_ti_priority as _candidate_ti_priority,
+)
+from .candidate_read import (
+    _candidate_verdict as _candidate_verdict,
+)
+from .candidate_read import (
+    _candidate_workflow_counts as _candidate_workflow_counts,
+)
+from .candidate_read import (
+    _candidate_workflow_index as _candidate_workflow_index,
+)
+from .candidate_read import (
+    _candidate_workflow_index_from_records as _candidate_workflow_index_from_records,
+)
+from .candidate_read import (
+    _candidate_workflow_status as _candidate_workflow_status,
+)
+from .candidate_read import (
+    _collapse_candidate_occurrences as _collapse_candidate_occurrences,
+)
+from .candidate_read import (
+    _filter_candidate_ti as _filter_candidate_ti,
+)
+from .candidate_read import (
+    _find_candidate as _find_candidate,
+)
+from .candidate_read import (
+    _integer as _integer,
+)
+from .candidate_read import (
+    _public_candidate as _public_candidate,
+)
+from .candidate_read import (
+    _sort_candidate_list as _sort_candidate_list,
+)
+from .candidate_read import (
+    _string_list as _string_list,
+)
+from .candidate_read import (
+    _valid_candidate_decision as _valid_candidate_decision,
+)
+from .candidate_read import (
+    _with_candidate_workflow as _with_candidate_workflow,
+)
 from .capture_limits import allocate_sensor_limit, limit_flow_records
 from .config import Settings
+from .dashboard_read import _dashboard_snapshot as _dashboard_snapshot
+from .dashboard_read import _utc_datetime as _utc_datetime
 from .detection_guidance import build_detection_guidance
 from .detector_weight_presets_api import detector_weight_preset_router
 from .flow_review import (
@@ -99,7 +161,6 @@ from .jobs import (
     StateMachine,
     build_job,
     calculate,
-    summarize_candidate_traffic,
 )
 from .logging import install_access_log_redaction
 from .operations_api import operations_router
@@ -311,627 +372,9 @@ def _ddos_summary(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _string_list(value: Any) -> list[str]:
-    if not isinstance(value, list | tuple | set):
-        return []
-    return sorted({str(item) for item in value if item is not None and str(item)})
-
-
-def _public_candidate(
-    candidate: dict[str, Any], job: dict[str, Any], *, include_traffic: bool = False
-) -> dict[str, Any]:
-    """Expose a stable candidate contract plus bounded traffic-derived context."""
-    hosts = _string_list(candidate.get("hosts") or candidate.get("internal_hosts"))
-    sensors = _string_list(candidate.get("sensors") or candidate.get("sensor_ids"))
-    raw_evidence = candidate.get("evidence")
-    evidence: list[dict[str, Any]] = (
-        [item for item in raw_evidence if isinstance(item, dict)]
-        if isinstance(raw_evidence, list | tuple)
-        else []
-    )
-    raw_adjustments = candidate.get("adjustments")
-    adjustments: list[dict[str, Any]] = (
-        [item for item in raw_adjustments if isinstance(item, dict)]
-        if isinstance(raw_adjustments, list | tuple)
-        else []
-    )
-    traffic: dict[str, Any] = {
-        "protocols": candidate.get("protocols") or [],
-        "ports": candidate.get("ports") or [],
-        "domains": candidate.get("domains") or [],
-        "flow_count": int(candidate.get("flow_count", 0) or 0),
-        "packet_count": int(candidate.get("packet_count", 0) or 0),
-        "byte_count": int(candidate.get("byte_count", 0) or 0),
-        "traffic_buckets": candidate.get("traffic_buckets") or [],
-        "traffic_series": candidate.get("traffic_series") or [],
-    }
-    if include_traffic and not traffic["traffic_buckets"]:
-        raw_records = job.get("flow_records")
-        records: list[dict[str, Any]] = (
-            [item for item in raw_records if isinstance(item, dict)]
-            if isinstance(raw_records, list)
-            else []
-        )
-        traffic.update(
-            summarize_candidate_traffic(records, {str(candidate.get("candidate_ip", ""))}).get(
-                str(candidate.get("candidate_ip", "")), {}
-            )
-        )
-    related_targets = (
-        set(_string_list(candidate.get("related_attack_targets")))
-        | set(_string_list(traffic.get("related_attack_targets")))
-        | {
-            str(metrics["attack_target"])
-            for item in evidence
-            if isinstance(item, dict)
-            and isinstance((metrics := item.get("metrics")), dict)
-            and metrics.get("attack_target")
-        }
-    )
-    return {
-        **candidate,
-        "job_id": job["id"],
-        "hosts": hosts,
-        "internal_hosts": hosts,
-        "distinct_internal_hosts": len(hosts),
-        "sensors": sensors,
-        "sensor_ids": sensors,
-        "evidence": evidence,
-        "evidence_count": len(evidence),
-        "adjustments": adjustments,
-        **traffic,
-        "related_attack_targets": sorted(related_targets),
-        "workflow_status": _candidate_workflow_status(candidate),
-        "action_status": _candidate_action_status(candidate),
-    }
-
-
-def _integer(value: object) -> int:
-    if not isinstance(value, str | int | float | bool):
-        return 0
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _candidate_ti_assessment(candidate: dict[str, Any]) -> dict[str, Any]:
-    lookup = candidate.get("threat_intelligence")
-    if not isinstance(lookup, dict):
-        return {
-            "status": "NOT_CHECKED",
-            "signal": "UNKNOWN",
-            "configured_providers": 0,
-            "successful_providers": 0,
-            "positive_providers": 0,
-            "virustotal_malicious": 0,
-            "virustotal_suspicious": 0,
-            "abuse_confidence_score": 0,
-            "misp_event_count": 0,
-            "fetched_at": None,
-        }
-    providers = lookup.get("providers")
-    provider_map = providers if isinstance(providers, dict) else {}
-    configured_provider_map = {
-        name: provider
-        for name, provider in provider_map.items()
-        if isinstance(provider, dict)
-        and str(provider.get("status", "")).upper() != "NOT_CONFIGURED"
-    }
-    summary = lookup.get("summary")
-    summary_map = summary if isinstance(summary, dict) else {}
-    raw_vt = provider_map.get("virustotal")
-    vt = raw_vt if isinstance(raw_vt, dict) else {}
-    raw_abuse = provider_map.get("abuseipdb")
-    abuse = raw_abuse if isinstance(raw_abuse, dict) else {}
-    raw_misp = provider_map.get("misp")
-    misp = raw_misp if isinstance(raw_misp, dict) else {}
-    malicious = _integer(vt.get("malicious", summary_map.get("malicious")))
-    suspicious = _integer(vt.get("suspicious", summary_map.get("suspicious")))
-    abuse_score = _integer(
-        abuse.get("abuse_confidence_score", summary_map.get("abuse_confidence_score"))
-    )
-    misp_events = _integer(misp.get("event_count", summary_map.get("misp_event_count")))
-    positive_providers = sum((malicious + suspicious > 0, abuse_score > 0, misp_events > 0))
-    status = str(lookup.get("status") or "FAILED").upper()
-    signal = "POSITIVE" if positive_providers else "NO_SIGNAL"
-    if not configured_provider_map:
-        signal = "UNKNOWN"
-    elif status in {"PENDING", "PARTIAL", "FAILED"}:
-        signal = "INCOMPLETE"
-    return {
-        "status": status,
-        "signal": signal,
-        "configured_providers": len(configured_provider_map),
-        "successful_providers": sum(
-            isinstance(provider, dict) and str(provider.get("status", "")).upper() == "OK"
-            for provider in configured_provider_map.values()
-        ),
-        "positive_providers": positive_providers,
-        "virustotal_malicious": malicious,
-        "virustotal_suspicious": suspicious,
-        "abuse_confidence_score": abuse_score,
-        "misp_event_count": misp_events,
-        "fetched_at": lookup.get("fetched_at"),
-    }
-
-
-def _candidate_list_projection(candidate: dict[str, Any]) -> dict[str, Any]:
-    result = dict(candidate)
-    result["ti_assessment"] = _candidate_ti_assessment(candidate)
-    return result
-
-
-def _collapse_candidate_occurrences(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    grouped: dict[str, tuple[dict[str, Any], int]] = {}
-    for item in items:
-        candidate_id = str(item.get("id", ""))
-        candidate_ip = str(item.get("candidate_ip") or "")
-        group_key = candidate_ip or f"candidate:{candidate_id}"
-        existing = grouped.get(group_key)
-        count = 1 if existing is None else existing[1] + 1
-        if existing is None or (str(item.get("last_seen", "")), candidate_id) > (
-            str(existing[0].get("last_seen", "")),
-            str(existing[0].get("id", "")),
-        ):
-            grouped[group_key] = (item, count)
-        else:
-            grouped[group_key] = (existing[0], count)
-    collapsed: list[dict[str, Any]] = []
-    for item, count in grouped.values():
-        projected = dict(item)
-        projected["occurrence_count"] = count
-        projected["duplicate_count"] = count - 1
-        collapsed.append(projected)
-    return collapsed
-
-
-def _candidate_ti_priority(candidate: dict[str, Any]) -> tuple[int, int, int, int, float, str]:
-    assessment = candidate["ti_assessment"]
-    return (
-        int(assessment["misp_event_count"] > 0),
-        int(assessment["positive_providers"]),
-        int(assessment["virustotal_malicious"]) + int(assessment["virustotal_suspicious"]),
-        int(assessment["abuse_confidence_score"]),
-        float(candidate.get("score", 0) or 0),
-        str(candidate.get("last_seen", "")),
-    )
-
-
-def _filter_candidate_ti(
-    items: list[dict[str, Any]], ti_filter: str | None
-) -> list[dict[str, Any]]:
-    if ti_filter == "POSITIVE":
-        return [item for item in items if item["ti_assessment"]["positive_providers"] > 0]
-    if ti_filter == "MISP_MATCH":
-        return [item for item in items if item["ti_assessment"]["misp_event_count"] > 0]
-    if ti_filter == "INCOMPLETE":
-        return [item for item in items if item["ti_assessment"]["signal"] == "INCOMPLETE"]
-    return items
-
-
-def _sort_candidate_list(items: list[dict[str, Any]], sort: str) -> None:
-    descending = sort.startswith("-")
-    field = sort.removeprefix("-")
-    if field == "ti_priority":
-        items.sort(key=lambda item: str(item.get("id", "")))
-        items.sort(key=_candidate_ti_priority, reverse=descending)
-        return
-    if field not in {"score", "candidate_ip", "first_seen", "last_seen", "severity"}:
-        raise ApiError(422, "INVALID_SORT", "허용되지 않은 정렬 필드")
-    if field == "score":
-        items.sort(key=lambda item: float(item.get(field, 0) or 0), reverse=descending)
-    else:
-        items.sort(key=lambda item: str(item.get(field, "")), reverse=descending)
-
-
-def _find_candidate(
-    repo: Repository, candidate_id: str
-) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    workflow = _candidate_workflow_index(repo, candidate_id)
-    found = repo.get_candidate(candidate_id)
-    if found is None:
-        return None
-    job_id, candidate = found
-    job = repo.get_job_summary(job_id)
-    if job is None:
-        return None
-    return job, _with_candidate_workflow(candidate, workflow)
-
-
-_VALID_CANDIDATE_VERDICTS = {"CONFIRMED_C2", "FALSE_POSITIVE", "UNDER_REVIEW"}
-_VALID_CANDIDATE_CONFIDENCES = {"CONFIRMED", "HIGH", "MEDIUM", "LOW"}
-
-
-def _valid_candidate_decision(decision: object) -> bool:
-    if not isinstance(decision, dict):
-        return False
-    required_string_fields = (
-        "id",
-        "candidate_id",
-        "verdict",
-        "confidence",
-        "note",
-        "created_by",
-        "created_at",
-    )
-    if not all(
-        isinstance(decision.get(field), str) and bool(decision.get(field))
-        for field in required_string_fields
-    ):
-        return False
-    try:
-        created_at = datetime.fromisoformat(decision["created_at"])
-    except ValueError:
-        return False
-    return (
-        decision["verdict"] in _VALID_CANDIDATE_VERDICTS
-        and decision["confidence"] in _VALID_CANDIDATE_CONFIDENCES
-        and created_at.utcoffset() is not None
-    )
-
-
-def _candidate_workflow_index(
-    repo: Repository, candidate_id: str | None = None
-) -> dict[str, dict[str, Any]]:
-    return _candidate_workflow_index_from_records(
-        {
-            "decisions": repo.list_candidate_decisions(candidate_id),
-            "actions": repo.list_candidate_actions(candidate_id),
-            "lookups": repo.list_candidate_ti_lookups(candidate_id),
-            "misp_actions": repo.list_candidate_misp_actions(candidate_id),
-        }
-    )
-
-
-def _candidate_workflow_index_from_records(
-    records: dict[str, list[dict[str, Any]]],
-) -> dict[str, dict[str, Any]]:
-    workflow: dict[str, dict[str, Any]] = {}
-    decisions: list[dict[str, Any]] = []
-    for decision in records["decisions"]:
-        if not _valid_candidate_decision(decision):
-            logger.warning(
-                "Ignoring malformed candidate decision id=%r candidate_id=%r",
-                decision.get("id") if isinstance(decision, dict) else None,
-                decision.get("candidate_id") if isinstance(decision, dict) else None,
-            )
-            continue
-        decisions.append(decision)
-    decisions.sort(key=lambda item: item["created_at"])
-    for decision in decisions:
-        entry = workflow.setdefault(str(decision["candidate_id"]), {})
-        entry.setdefault("verdict_history", []).append(decision)
-        entry["current_verdict"] = decision
-    candidate_actions = sorted(records["actions"], key=lambda item: str(item["created_at"]))
-    for action in candidate_actions:
-        entry = workflow.setdefault(str(action["candidate_id"]), {})
-        entry.setdefault("action_history", []).append(action)
-        current_verdict = entry.get("current_verdict")
-        if isinstance(current_verdict, dict) and action.get("verdict_id") == current_verdict.get(
-            "id"
-        ):
-            entry["current_action"] = action
-    lookups = sorted(records["lookups"], key=lambda item: str(item["fetched_at"]))
-    for lookup in lookups:
-        workflow.setdefault(str(lookup["candidate_id"]), {})["threat_intelligence"] = lookup
-    actions = sorted(records["misp_actions"], key=lambda item: str(item["created_at"]))
-    for action in actions:
-        entry = workflow.setdefault(str(action["candidate_id"]), {})
-        entry.setdefault("misp_exports", []).append(action)
-    return workflow
-
-
-def _with_candidate_workflow(
-    candidate: dict[str, Any], workflow: dict[str, dict[str, Any]]
-) -> dict[str, Any]:
-    return {**candidate, **workflow.get(str(candidate["id"]), {})}
-
-
-def _candidate_verdict(candidate: dict[str, Any]) -> str:
-    current = candidate.get("current_verdict")
-    return str(current.get("verdict")) if isinstance(current, dict) else "UNREVIEWED"
-
-
-def _candidate_workflow_status(candidate: dict[str, Any]) -> str:
-    verdict = _candidate_verdict(candidate)
-    if verdict == "CONFIRMED_C2":
-        return {
-            "IN_PROGRESS": "ACTION_IN_PROGRESS",
-            "COMPLETED": "ACTION_COMPLETED",
-        }.get(_candidate_action_status(candidate), "ACTION_REQUIRED")
-    return {
-        "UNREVIEWED": "NEEDS_REVIEW",
-        "UNDER_REVIEW": "IN_REVIEW",
-        "FALSE_POSITIVE": "FALSE_POSITIVE",
-    }[verdict]
-
-
-def _candidate_action_status(candidate: dict[str, Any]) -> str:
-    current = candidate.get("current_action")
-    if isinstance(current, dict):
-        return str(current.get("status") or "PENDING")
-    return "PENDING" if _candidate_verdict(candidate) == "CONFIRMED_C2" else "NOT_REQUIRED"
-
-
-def _candidate_workflow_counts(candidates: list[dict[str, Any]]) -> dict[str, int]:
-    statuses = [_candidate_workflow_status(candidate) for candidate in candidates]
-    return {
-        "needs_review": statuses.count("NEEDS_REVIEW"),
-        "in_review": statuses.count("IN_REVIEW"),
-        "action_required": statuses.count("ACTION_REQUIRED"),
-        "action_in_progress": statuses.count("ACTION_IN_PROGRESS"),
-        "action_completed": statuses.count("ACTION_COMPLETED"),
-        "false_positive": statuses.count("FALSE_POSITIVE"),
-        "done": statuses.count("ACTION_COMPLETED") + statuses.count("FALSE_POSITIVE"),
-    }
-
-
 def _request_actor(request: Request) -> str:
     principal = getattr(request.state, "principal", None)
     return str(getattr(principal, "subject", "system"))
-
-
-def _utc_datetime(value: Any) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
-
-
-def _dashboard_snapshot(
-    repo: Repository,
-    now: datetime | None = None,
-    heartbeat_timeout_seconds: int = 30,
-) -> dict[str, Any]:
-    generated_at = (now or datetime.now(UTC)).astimezone(UTC)
-    window_start = generated_at - timedelta(hours=24)
-    sensors = repo.list_sensors()
-    jobs = repo.list_jobs()
-    jobs_by_id = {str(job["id"]): job for job in jobs}
-    workflow = _candidate_workflow_index(repo)
-    candidates = [
-        _public_candidate(_with_candidate_workflow(candidate, workflow), job)
-        for job_id, candidate_set in repo.list_candidate_sets().items()
-        if (job := jobs_by_id.get(job_id)) is not None
-        for candidate in candidate_set
-        if not candidate.get("excluded", False)
-    ]
-    threat_candidates = [
-        candidate
-        for candidate in candidates
-        if candidate.get("candidate_kind", "C2") != "COMMUNICATION_STATUS"
-    ]
-    communication_status_candidates = [
-        candidate
-        for candidate in candidates
-        if candidate.get("candidate_kind") == "COMMUNICATION_STATUS"
-    ]
-
-    active_statuses = {
-        "WAITING_FOR_SENSOR",
-        "CAPTURING",
-        "UPLOADING",
-        "INGESTING",
-        "ANALYZING",
-    }
-    sensor_status_by_id: dict[str, str] = {}
-    for sensor in sensors:
-        status = str(sensor.get("derived_status") or sensor.get("status") or "UNKNOWN").upper()
-        last_heartbeat = _utc_datetime(sensor.get("last_heartbeat_at"))
-        if last_heartbeat is not None and generated_at - last_heartbeat > timedelta(
-            seconds=heartbeat_timeout_seconds
-        ):
-            status = "OFFLINE"
-        sensor_status_by_id[str(sensor["sensor_id"])] = status
-    sensor_statuses = list(sensor_status_by_id.values())
-
-    sensor_quality = []
-    for sensor in sensors:
-        received_packets = int(sensor.get("received_packets", 0) or 0)
-        dropped_packets = int(sensor.get("dropped_packets", 0) or 0)
-        reported_packets = received_packets + dropped_packets
-        sensor_quality.append(
-            {
-                "sensor_id": sensor["sensor_id"],
-                "name": sensor.get("name") or sensor["sensor_id"],
-                "status": sensor_status_by_id[str(sensor["sensor_id"])],
-                "received_packets": received_packets,
-                "dropped_packets": dropped_packets,
-                "drop_rate_percent": round(
-                    dropped_packets / reported_packets * 100 if reported_packets else 0.0,
-                    2,
-                ),
-                "last_heartbeat_at": sensor.get("last_heartbeat_at"),
-                "last_error": sensor.get("last_error"),
-            }
-        )
-    sensor_quality.sort(
-        key=lambda sensor: (
-            {"OFFLINE": 0, "DEGRADED": 1}.get(str(sensor["status"]), 2),
-            -float(sensor["drop_rate_percent"]),
-            str(sensor["name"]),
-        )
-    )
-    severity_counts = {
-        severity: sum(
-            str(candidate.get("severity", "LOW")).upper() == severity
-            for candidate in threat_candidates
-        )
-        for severity in ("CRITICAL", "HIGH", "MEDIUM", "LOW")
-    }
-
-    hour_start = generated_at.replace(minute=0, second=0, microsecond=0)
-    trend_hours = [hour_start - timedelta(hours=offset) for offset in range(23, -1, -1)]
-    trend_counts = {hour: 0 for hour in trend_hours}
-    for candidate in threat_candidates:
-        first_seen = _utc_datetime(candidate.get("first_seen"))
-        if first_seen is None or first_seen < trend_hours[0] or first_seen > generated_at:
-            continue
-        bucket = first_seen.replace(minute=0, second=0, microsecond=0)
-        if bucket in trend_counts:
-            trend_counts[bucket] += 1
-
-    workflow_counts = _candidate_workflow_counts(threat_candidates)
-    priority_candidates = sorted(
-        (
-            candidate
-            for candidate in threat_candidates
-            if _candidate_workflow_status(candidate)
-            in {"NEEDS_REVIEW", "IN_REVIEW", "ACTION_REQUIRED", "ACTION_IN_PROGRESS"}
-        ),
-        key=lambda candidate: str(candidate.get("last_seen", "")),
-        reverse=True,
-    )[:5]
-    recent_analyses = sorted(
-        jobs,
-        key=lambda job: str(job.get("created_at", "")),
-        reverse=True,
-    )[:5]
-
-    sensor_attention: list[dict[str, Any]] = []
-    analysis_attention: list[dict[str, Any]] = []
-    candidate_attention: list[dict[str, Any]] = []
-    for sensor in sensors:
-        status = sensor_status_by_id[str(sensor["sensor_id"])]
-        if status not in {"OFFLINE", "DEGRADED"}:
-            continue
-        status_label = "오프라인" if status == "OFFLINE" else "성능 저하"
-        sensor_attention.append(
-            {
-                "kind": f"{status}_SENSOR",
-                "severity": "HIGH" if status == "OFFLINE" else "MEDIUM",
-                "title": f"{sensor.get('name') or sensor['sensor_id']} {status_label}",
-                "detail": f"마지막 heartbeat: {sensor.get('last_heartbeat_at') or '확인되지 않음'}",
-                "href": f"/sensors/{sensor['sensor_id']}",
-            }
-        )
-    for job in recent_analyses:
-        status = str(job.get("status"))
-        if status not in {"FAILED", "PARTIALLY_COMPLETED"}:
-            continue
-        partial = status == "PARTIALLY_COMPLETED"
-        status_label = "부분 완료" if partial else "분석 실패"
-        analysis_attention.append(
-            {
-                "kind": "PARTIALLY_COMPLETED_ANALYSIS" if partial else "FAILED_ANALYSIS",
-                "severity": "MEDIUM" if partial else "HIGH",
-                "title": f"{job.get('name') or job['id']} {status_label}",
-                "detail": str(job.get("error") or "분석 로그를 확인하세요"),
-                "href": f"/analyses/{job['id']}",
-            }
-        )
-    for candidate in priority_candidates:
-        if candidate.get("severity") != "CRITICAL":
-            continue
-        candidate_attention.append(
-            {
-                "kind": "CRITICAL_CANDIDATE",
-                "severity": "CRITICAL",
-                "title": f"{candidate['candidate_ip']} 조사 필요",
-                "detail": f"점수 {candidate.get('score', 0)} · CRITICAL",
-                "href": f"/candidates/{candidate['id']}",
-            }
-        )
-
-    attention = (
-        sensor_attention[:3]
-        + analysis_attention[:3]
-        + candidate_attention[:2]
-        + sensor_attention[3:]
-        + analysis_attention[3:]
-        + candidate_attention[2:]
-    )[:8]
-
-    return {
-        "generated_at": generated_at.isoformat(),
-        "fleet": {
-            "total": len(sensors),
-            "online": sensor_statuses.count("ONLINE"),
-            "offline": sensor_statuses.count("OFFLINE"),
-            "degraded": sensor_statuses.count("DEGRADED"),
-            "dropped_packets": sum(
-                int(sensor.get("dropped_packets", 0) or 0) for sensor in sensors
-            ),
-        },
-        "analyses": {
-            "total": len(jobs),
-            "active": sum(str(job.get("status")) in active_statuses for job in jobs),
-            "by_status": {
-                status: sum(job.get("status") == status for job in jobs)
-                for status in active_statuses
-            },
-            "completed_24h": sum(
-                job.get("status") == "COMPLETED"
-                and (_utc_datetime(job.get("completed_at")) or datetime.min.replace(tzinfo=UTC))
-                >= window_start
-                for job in jobs
-            ),
-            "failed_24h": sum(
-                job.get("status") == "FAILED"
-                and (_utc_datetime(job.get("completed_at")) or datetime.min.replace(tzinfo=UTC))
-                >= window_start
-                for job in jobs
-            ),
-            "partially_completed_24h": sum(
-                job.get("status") == "PARTIALLY_COMPLETED"
-                and (_utc_datetime(job.get("completed_at")) or datetime.min.replace(tzinfo=UTC))
-                >= window_start
-                for job in jobs
-            ),
-        },
-        "candidates": {
-            "total": len(threat_candidates),
-            "communication_status": len(communication_status_candidates),
-            "critical": severity_counts["CRITICAL"],
-            "high": severity_counts["HIGH"],
-            "medium": severity_counts["MEDIUM"],
-            "low": severity_counts["LOW"],
-            "new_24h": sum(
-                (_utc_datetime(candidate.get("first_seen")) or datetime.min.replace(tzinfo=UTC))
-                >= window_start
-                for candidate in threat_candidates
-            ),
-            **workflow_counts,
-        },
-        "candidate_trend": [
-            {"hour": hour.isoformat(), "count": trend_counts[hour]} for hour in trend_hours
-        ],
-        "priority_candidates": [
-            {
-                "id": candidate["id"],
-                "job_id": candidate["job_id"],
-                "candidate_ip": candidate["candidate_ip"],
-                "candidate_kind": candidate.get("candidate_kind", "C2"),
-                "score": candidate.get("score", 0),
-                "severity": candidate.get("severity", "LOW"),
-                "last_seen": candidate.get("last_seen"),
-                "evidence_count": candidate.get("evidence_count", 0),
-                "workflow_status": _candidate_workflow_status(candidate),
-            }
-            for candidate in priority_candidates
-        ],
-        "recent_analyses": [
-            {
-                key: job.get(key)
-                for key in (
-                    "id",
-                    "name",
-                    "status",
-                    "created_at",
-                    "candidate_count",
-                    "packet_count",
-                    "flow_count",
-                )
-            }
-            for job in recent_analyses
-        ],
-        "sensor_quality": sensor_quality,
-        "attention": attention[:8],
-    }
 
 
 def _token_hash(token: str) -> str:
@@ -2981,71 +2424,6 @@ def create_app(
             return
         module = job.get("analysis", {}).get("module", "c2")
 
-        def durable_c2_candidates() -> list[dict[str, Any]]:
-            parameters = job.get("analysis", {})
-            limit = candidate_limit(parameters)
-            minimum_score = int(parameters.get("minimum_candidate_score", 0))
-            worker_result = result.get("result", {})
-            raw_candidates = worker_result.get("candidates", [])
-            if not isinstance(raw_candidates, list) or any(
-                not isinstance(candidate, dict) for candidate in raw_candidates
-            ):
-                raise ValueError("invalid C2 candidates")
-            eligible = sorted(
-                (
-                    dict(candidate)
-                    for candidate in raw_candidates
-                    if candidate.get("score", 0) >= minimum_score
-                    or candidate.get("candidate_kind") == "COMMUNICATION_STATUS"
-                ),
-                key=lambda candidate: (
-                    -candidate.get("score", 0),
-                    candidate.get("candidate_ip", ""),
-                ),
-            )
-            selected = eligible[:limit]
-            eligible_count = len(eligible)
-            if "candidate_selection" in worker_result:
-                metadata = worker_result["candidate_selection"]
-                fields = {"limit", "eligible_count", "selected_count", "omitted_count", "truncated"}
-                if not isinstance(metadata, dict) or set(metadata) != fields:
-                    raise ValueError("invalid candidate selection fields")
-                for field in fields - {"truncated"}:
-                    if type(metadata[field]) is not int or metadata[field] < 0:
-                        raise ValueError("invalid candidate selection count")
-                worker_limit = candidate_limit({"max_candidates": metadata["limit"]})
-                if (
-                    type(metadata["truncated"]) is not bool
-                    or metadata["selected_count"] != len(raw_candidates)
-                    or len(eligible) != len(raw_candidates)
-                    or metadata["selected_count"] != min(worker_limit, metadata["eligible_count"])
-                    or metadata["omitted_count"]
-                    != metadata["eligible_count"] - metadata["selected_count"]
-                    or metadata["truncated"] != (metadata["omitted_count"] > 0)
-                    or len(selected) != min(limit, metadata["eligible_count"])
-                ):
-                    raise ValueError("inconsistent candidate selection metadata")
-                # A new worker already omitted eligible rows. Preserve their count
-                # while applying the saved job's authoritative cap once more.
-                eligible_count = metadata["eligible_count"]
-            omitted = eligible_count - len(selected)
-            job["candidate_selection"] = {
-                "limit": limit,
-                "eligible_count": eligible_count,
-                "selected_count": len(selected),
-                "omitted_count": omitted,
-                "truncated": omitted > 0,
-            }
-            durable: list[dict[str, Any]] = []
-            for index, raw_candidate in enumerate(selected):
-                candidate = dict(raw_candidate)
-                candidate.setdefault(
-                    "id",
-                    str(uuid.uuid5(uuid.NAMESPACE_URL, f"c2hunter:{job['id']}:candidate:{index}")),
-                )
-                durable.append(candidate)
-            return durable
-
         if JobState(job["status"]) in {
             JobState.COMPLETED,
             JobState.PARTIALLY_COMPLETED,
@@ -3111,7 +2489,9 @@ def create_app(
                 candidates = []
             elif module == "c2":
                 try:
-                    candidates = durable_c2_candidates()
+                    candidates, job["candidate_selection"] = admit_c2_result(
+                        job.get("analysis", {}), result.get("result", {}), job["id"]
+                    )
                 except (TypeError, ValueError):
                     job["error_code"] = "INVALID_C2_RESULT"
                     job["error"] = "worker returned an invalid C2 candidate selection"
