@@ -58,6 +58,148 @@ def severity_for(score: int) -> str:
     return "LOW"
 
 
+def _weighted_score(
+    scoring_items: Sequence[Evidence], detector_weights: Mapping[str, float] | None
+) -> tuple[float, list[ScoreAdjustment]]:
+    """Keep the capped baseline and ordered, unrounded weight audit separate."""
+    by_type: dict[str, float] = defaultdict(float)
+    weighted_by_type: dict[str, float] = defaultdict(float)
+    weights_by_type: dict[str, dict[str, float]] = defaultdict(dict)
+    for item in scoring_items:
+        contribution = max(0, item.contribution)
+        weight = max(
+            0.0,
+            min(MAX_DETECTOR_WEIGHT, float((detector_weights or {}).get(item.detector, 1.0))),
+        )
+        by_type[item.type] += contribution
+        weighted_by_type[item.type] += contribution * weight
+        weights_by_type[item.type][item.detector] = weight
+    score = sum(min(CAPS.get(kind, 0), value) for kind, value in by_type.items())
+    adjustments: list[ScoreAdjustment] = []
+    for kind in sorted(by_type):
+        cap = CAPS.get(kind, 0)
+        baseline = min(cap, by_type[kind])
+        weight_ratio = weighted_by_type[kind] / by_type[kind] if by_type[kind] else 1.0
+        weighted = min(cap * MAX_DETECTOR_WEIGHT, baseline * weight_ratio)
+        points = weighted - baseline
+        if not points:
+            continue
+        configured = ", ".join(
+            f"{name} x{weight:g}" for name, weight in sorted(weights_by_type[kind].items())
+        )
+        adjustments.append(
+            ScoreAdjustment(
+                f"DETECTOR_WEIGHT_{kind}",
+                points,
+                f"실행별 탐지 가중치 적용: {configured}",
+            )
+        )
+    return score, adjustments
+
+
+def _context_adjustments(
+    scoring_items: Sequence[Evidence],
+    *,
+    minimum_samples: int,
+    single_host_detection_enabled: bool,
+    exact_analyst_match: bool,
+) -> list[ScoreAdjustment]:
+    """Apply host/sample exemptions before infrastructure policy penalties."""
+    scoring_hosts = {host for item in scoring_items for host in item.hosts}
+    adjustments: list[ScoreAdjustment] = []
+    if scoring_items and len(scoring_hosts) == 1 and not exact_analyst_match:
+        composite_beacon = any(item.type == "SINGLE_HOST_BEACON" for item in scoring_items)
+        if single_host_detection_enabled is True and composite_beacon:
+            adjustments.append(
+                ScoreAdjustment(
+                    "SINGLE_HOST_HUNTING_MODE",
+                    0,
+                    "단일 호스트 기준 탐지: 복합 비콘 조건을 통과하여 단일 호스트 감점 제외",
+                )
+            )
+        else:
+            points = -10 if composite_beacon else -20
+            adjustments.append(ScoreAdjustment("SINGLE_HOST", points, "단일 내부 호스트 관찰"))
+    sample_count = max(
+        (int(item.metrics.get("sample_count", minimum_samples)) for item in scoring_items),
+        default=0,
+    )
+    if scoring_items and sample_count < minimum_samples and not exact_analyst_match:
+        adjustments.append(ScoreAdjustment("LOW_SAMPLE", -20, "분석 표본 부족"))
+    if any(item.metrics.get("public_dns_ntp") for item in scoring_items):
+        adjustments.append(ScoreAdjustment("PUBLIC_DNS_NTP", -30, "공용 DNS/NTP 정책 일치"))
+    if any(item.metrics.get("cdn_cloud") for item in scoring_items):
+        adjustments.append(ScoreAdjustment("CDN_CLOUD", -20, "CDN/cloud 정책 일치"))
+    return adjustments
+
+
+def _apply_volume_adjustments(
+    score: float,
+    adjustments: list[ScoreAdjustment],
+    *,
+    scoring_items: Sequence[Evidence],
+    exact_analyst_match: bool,
+    profile: Mapping[str, int | float],
+    high_volume_bytes_threshold: int,
+    high_volume_packet_threshold: int,
+    high_volume_penalty: int,
+    high_volume_tcp_session_bytes_threshold: int,
+    high_volume_tcp_session_packet_threshold: int,
+    high_volume_tcp_session_score_cap: int,
+) -> None:
+    """Append endpoint policy, then cap against the complete unrounded audit.
+
+    Retain the original score + sum(all adjustments) evaluation order: folding
+    prior points into a subtotal can change fractional floating-point results.
+    """
+    total_bytes = max(0, int(profile.get("total_bytes", 0) or 0))
+    total_packets = max(0, int(profile.get("total_packets", 0) or 0))
+    volume_reasons = []
+    if high_volume_bytes_threshold > 0 and total_bytes >= high_volume_bytes_threshold:
+        volume_reasons.append(f"bytes {total_bytes:,} >= {high_volume_bytes_threshold:,}")
+    if high_volume_packet_threshold > 0 and total_packets >= high_volume_packet_threshold:
+        volume_reasons.append(f"packets {total_packets:,} >= {high_volume_packet_threshold:,}")
+    if scoring_items and volume_reasons and high_volume_penalty > 0 and not exact_analyst_match:
+        adjustments.append(
+            ScoreAdjustment(
+                "HIGH_VOLUME",
+                -abs(int(high_volume_penalty)),
+                "대용량 endpoint 통신: " + ", ".join(volume_reasons),
+            )
+        )
+    max_tcp_session_bytes = max(0, int(profile.get("max_tcp_session_bytes", 0) or 0))
+    max_tcp_session_packets = max(0, int(profile.get("max_tcp_session_packets", 0) or 0))
+    tcp_session_reasons = []
+    if (
+        high_volume_tcp_session_bytes_threshold > 0
+        and max_tcp_session_bytes >= high_volume_tcp_session_bytes_threshold
+    ):
+        tcp_session_reasons.append(
+            f"bytes {max_tcp_session_bytes:,} >= {high_volume_tcp_session_bytes_threshold:,}"
+        )
+    if (
+        high_volume_tcp_session_packet_threshold > 0
+        and max_tcp_session_packets >= high_volume_tcp_session_packet_threshold
+    ):
+        tcp_session_reasons.append(
+            f"packets {max_tcp_session_packets:,} >= {high_volume_tcp_session_packet_threshold:,}"
+        )
+    adjusted_score = score + sum(item.points for item in adjustments)
+    if (
+        scoring_items
+        and tcp_session_reasons
+        and not exact_analyst_match
+        and adjusted_score > high_volume_tcp_session_score_cap
+    ):
+        adjustments.append(
+            ScoreAdjustment(
+                "HIGH_VOLUME_TCP_SESSION",
+                high_volume_tcp_session_score_cap - adjusted_score,
+                "대용량 TCP 세션으로 proxy/relay 가능성 우선: " + ", ".join(tcp_session_reasons),
+            )
+        )
+
+
 def score_candidates(
     evidence: Iterable[Evidence],
     *,
@@ -84,117 +226,35 @@ def score_candidates(
         allowlist_items = scoring_items or items
         if any(entry.matches(candidate_ip, allowlist_items, instant) for entry in allowlist):
             continue
-        by_type: dict[str, float] = defaultdict(float)
-        weighted_by_type: dict[str, float] = defaultdict(float)
-        weights_by_type: dict[str, dict[str, float]] = defaultdict(dict)
-        for item in scoring_items:
-            contribution = max(0, item.contribution)
-            weight = max(
-                0.0,
-                min(MAX_DETECTOR_WEIGHT, float((detector_weights or {}).get(item.detector, 1.0))),
-            )
-            by_type[item.type] += contribution
-            weighted_by_type[item.type] += contribution * weight
-            weights_by_type[item.type][item.detector] = weight
-        score = sum(min(CAPS.get(kind, 0), value) for kind, value in by_type.items())
+        score, adjustments = _weighted_score(scoring_items, detector_weights)
         hosts = sorted({host for item in items for host in item.hosts})
         sensors = sorted({sensor for item in items for sensor in item.sensors})
-        scoring_hosts = {host for item in scoring_items for host in item.hosts}
-        adjustments: list[ScoreAdjustment] = []
-        for kind in sorted(by_type):
-            cap = CAPS.get(kind, 0)
-            baseline = min(cap, by_type[kind])
-            weight_ratio = weighted_by_type[kind] / by_type[kind] if by_type[kind] else 1.0
-            weighted = min(cap * MAX_DETECTOR_WEIGHT, baseline * weight_ratio)
-            points = weighted - baseline
-            if not points:
-                continue
-            configured = ", ".join(
-                f"{name} x{weight:g}" for name, weight in sorted(weights_by_type[kind].items())
-            )
-            adjustments.append(
-                ScoreAdjustment(
-                    f"DETECTOR_WEIGHT_{kind}",
-                    points,
-                    f"실행별 탐지 가중치 적용: {configured}",
-                )
-            )
         exact_analyst_match = any(
             item.type == "ANALYST_PAYLOAD_SIGNATURE" and item.metrics.get("match_mode") == "EXACT"
             for item in scoring_items
         )
-        if scoring_items and len(scoring_hosts) == 1 and not exact_analyst_match:
-            composite_beacon = any(item.type == "SINGLE_HOST_BEACON" for item in scoring_items)
-            if single_host_detection_enabled is True and composite_beacon:
-                adjustments.append(
-                    ScoreAdjustment(
-                        "SINGLE_HOST_HUNTING_MODE",
-                        0,
-                        "단일 호스트 기준 탐지: 복합 비콘 조건을 통과하여 단일 호스트 감점 제외",
-                    )
-                )
-            else:
-                points = -10 if composite_beacon else -20
-                adjustments.append(ScoreAdjustment("SINGLE_HOST", points, "단일 내부 호스트 관찰"))
-        sample_count = max(
-            (int(item.metrics.get("sample_count", minimum_samples)) for item in scoring_items),
-            default=0,
+        adjustments.extend(
+            _context_adjustments(
+                scoring_items,
+                minimum_samples=minimum_samples,
+                single_host_detection_enabled=single_host_detection_enabled,
+                exact_analyst_match=exact_analyst_match,
+            )
         )
-        if scoring_items and sample_count < minimum_samples and not exact_analyst_match:
-            adjustments.append(ScoreAdjustment("LOW_SAMPLE", -20, "분석 표본 부족"))
-        if any(item.metrics.get("public_dns_ntp") for item in scoring_items):
-            adjustments.append(ScoreAdjustment("PUBLIC_DNS_NTP", -30, "공용 DNS/NTP 정책 일치"))
-        if any(item.metrics.get("cdn_cloud") for item in scoring_items):
-            adjustments.append(ScoreAdjustment("CDN_CLOUD", -20, "CDN/cloud 정책 일치"))
         profile = (traffic_profiles or {}).get(candidate_ip, {})
-        total_bytes = max(0, int(profile.get("total_bytes", 0) or 0))
-        total_packets = max(0, int(profile.get("total_packets", 0) or 0))
-        volume_reasons = []
-        if high_volume_bytes_threshold > 0 and total_bytes >= high_volume_bytes_threshold:
-            volume_reasons.append(f"bytes {total_bytes:,} >= {high_volume_bytes_threshold:,}")
-        if high_volume_packet_threshold > 0 and total_packets >= high_volume_packet_threshold:
-            volume_reasons.append(f"packets {total_packets:,} >= {high_volume_packet_threshold:,}")
-        if scoring_items and volume_reasons and high_volume_penalty > 0 and not exact_analyst_match:
-            adjustments.append(
-                ScoreAdjustment(
-                    "HIGH_VOLUME",
-                    -abs(int(high_volume_penalty)),
-                    "대용량 endpoint 통신: " + ", ".join(volume_reasons),
-                )
-            )
-        max_tcp_session_bytes = max(0, int(profile.get("max_tcp_session_bytes", 0) or 0))
-        max_tcp_session_packets = max(0, int(profile.get("max_tcp_session_packets", 0) or 0))
-        tcp_session_reasons = []
-        if (
-            high_volume_tcp_session_bytes_threshold > 0
-            and max_tcp_session_bytes >= high_volume_tcp_session_bytes_threshold
-        ):
-            tcp_session_reasons.append(
-                f"bytes {max_tcp_session_bytes:,} >= {high_volume_tcp_session_bytes_threshold:,}"
-            )
-        if (
-            high_volume_tcp_session_packet_threshold > 0
-            and max_tcp_session_packets >= high_volume_tcp_session_packet_threshold
-        ):
-            tcp_session_reasons.append(
-                "packets "
-                f"{max_tcp_session_packets:,} >= {high_volume_tcp_session_packet_threshold:,}"
-            )
-        adjusted_score = score + sum(item.points for item in adjustments)
-        if (
-            scoring_items
-            and tcp_session_reasons
-            and not exact_analyst_match
-            and adjusted_score > high_volume_tcp_session_score_cap
-        ):
-            adjustments.append(
-                ScoreAdjustment(
-                    "HIGH_VOLUME_TCP_SESSION",
-                    high_volume_tcp_session_score_cap - adjusted_score,
-                    "대용량 TCP 세션으로 proxy/relay 가능성 우선: "
-                    + ", ".join(tcp_session_reasons),
-                )
-            )
+        _apply_volume_adjustments(
+            score,
+            adjustments,
+            scoring_items=scoring_items,
+            exact_analyst_match=exact_analyst_match,
+            profile=profile,
+            high_volume_bytes_threshold=high_volume_bytes_threshold,
+            high_volume_packet_threshold=high_volume_packet_threshold,
+            high_volume_penalty=high_volume_penalty,
+            high_volume_tcp_session_bytes_threshold=high_volume_tcp_session_bytes_threshold,
+            high_volume_tcp_session_packet_threshold=high_volume_tcp_session_packet_threshold,
+            high_volume_tcp_session_score_cap=high_volume_tcp_session_score_cap,
+        )
         final = max(0, min(100, round(score + sum(item.points for item in adjustments))))
         times = [time for item in items for time in (item.first_seen, item.last_seen) if time]
         candidate_kind = "COMMUNICATION_STATUS" if not scoring_items else "C2"

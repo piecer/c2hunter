@@ -47,6 +47,7 @@ down:
 
 lint:
 	$(VENV)/bin/python tools/check_tracked_elf.py
+	$(VENV)/bin/python tools/check_analysis_structure.py
 	@test -z "$$(gofmt -l sensor)" || { gofmt -l sensor; exit 1; }
 	cd sensor && go vet ./...
 	$(RUFF) check controller analysis tools
@@ -122,7 +123,7 @@ test-coverage-controller:
 
 test-coverage-analysis:
 	$(PYTEST) -q analysis/tests --cov=c2hunter_analysis --cov-report=term --cov-fail-under=86
-	$(PYTEST) -q analysis/tests --cov=c2hunter_analysis.detectors --cov-report=term --cov-fail-under=90
+	$(PYTEST) -q analysis/tests --cov=c2hunter_analysis.detectors --cov=c2hunter_analysis.detector_beacons --cov=c2hunter_analysis._detector_common --cov-report=term --cov-fail-under=90
 
 test-coverage-sensor:
 	cd sensor && go test -coverprofile=/tmp/c2hunter-sensor-coverage.out ./...
