@@ -32,6 +32,7 @@ from c2hunter_analysis.pcap_postings import (
 )
 
 from . import _baseline_storage as baseline_storage
+from . import _detector_preset_storage as detector_preset_storage
 from . import historical_ai as historical_dto
 from . import historical_ai_sql as historical_sql
 from . import historical_ai_storage as historical_runs
@@ -4629,46 +4630,31 @@ class MemoryRepository(
 
     def save_detector_weight_preset(self, preset: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            if preset.get("is_default"):
-                for item in self.detector_weight_presets.values():
-                    item["is_default"] = False
-            self.detector_weight_presets[preset["id"]] = deepcopy(preset)
-            return deepcopy(preset)
+            return detector_preset_storage.memory_save(self, preset)
 
     def get_detector_weight_preset(self, preset_id: str) -> dict[str, Any] | None:
         with self._lock:
-            preset = self.detector_weight_presets.get(preset_id)
-            return deepcopy(preset) if preset is not None else None
+            return detector_preset_storage.memory_get(self, preset_id)
 
     def update_detector_weight_preset(
         self, preset_id: str, updates: dict[str, Any], *, set_as_default: bool = False
     ) -> dict[str, Any] | None:
         with self._lock:
-            preset = self.detector_weight_presets.get(preset_id)
-            if preset is None:
-                return None
-            preset.update(deepcopy(updates))
-            if set_as_default:
-                for item in self.detector_weight_presets.values():
-                    item["is_default"] = item["id"] == preset_id
-            return deepcopy(preset)
+            return detector_preset_storage.memory_update(
+                self, preset_id, updates, set_as_default=set_as_default
+            )
 
     def list_detector_weight_presets(self) -> list[dict[str, Any]]:
         with self._lock:
-            return deepcopy(list(self.detector_weight_presets.values()))
+            return detector_preset_storage.memory_list(self)
 
     def delete_detector_weight_preset(self, preset_id: str) -> bool:
         with self._lock:
-            return self.detector_weight_presets.pop(preset_id, None) is not None
+            return detector_preset_storage.memory_delete(self, preset_id)
 
     def set_default_detector_weight_preset(self, preset_id: str) -> dict[str, Any] | None:
         with self._lock:
-            selected = self.detector_weight_presets.get(preset_id)
-            if selected is None:
-                return None
-            for preset in self.detector_weight_presets.values():
-                preset["is_default"] = preset["id"] == preset_id
-            return deepcopy(selected)
+            return detector_preset_storage.memory_set_default(self, preset_id)
 
 
 class SQLiteRepository(
@@ -7774,29 +7760,7 @@ class SQLiteRepository(
 
     def save_detector_weight_preset(self, preset: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            try:
-                if preset.get("is_default"):
-                    rows = self.connection.execute(
-                        "SELECT id,data FROM objects WHERE kind='detector_weight_preset'"
-                    ).fetchall()
-                    for object_id, raw in rows:
-                        item = json.loads(raw)
-                        item["is_default"] = False
-                        self.connection.execute(
-                            "UPDATE objects SET data=? "
-                            "WHERE kind='detector_weight_preset' AND id=?",
-                            (self._serialize(item), object_id),
-                        )
-                self.connection.execute(
-                    "INSERT INTO objects(kind,id,data) VALUES(?,?,?) "
-                    "ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data",
-                    ("detector_weight_preset", preset["id"], self._serialize(preset)),
-                )
-                self.connection.commit()
-            except Exception:
-                self.connection.rollback()
-                raise
-            return deepcopy(preset)
+            return detector_preset_storage.sqlite_save(self, preset)
 
     def get_detector_weight_preset(self, preset_id: str) -> dict[str, Any] | None:
         return self._get("detector_weight_preset", preset_id)
@@ -7805,36 +7769,9 @@ class SQLiteRepository(
         self, preset_id: str, updates: dict[str, Any], *, set_as_default: bool = False
     ) -> dict[str, Any] | None:
         with self._lock:
-            try:
-                preset = self.get_detector_weight_preset(preset_id)
-                if preset is None:
-                    return None
-                preset.update(updates)
-                if set_as_default:
-                    rows = self.connection.execute(
-                        "SELECT id,data FROM objects WHERE kind='detector_weight_preset'"
-                    ).fetchall()
-                    for object_id, raw in rows:
-                        item = json.loads(raw)
-                        item["is_default"] = object_id == preset_id
-                        if object_id == preset_id:
-                            item.update(updates)
-                            preset = item
-                        self.connection.execute(
-                            "UPDATE objects SET data=? "
-                            "WHERE kind='detector_weight_preset' AND id=?",
-                            (self._serialize(item), object_id),
-                        )
-                else:
-                    self.connection.execute(
-                        "UPDATE objects SET data=? WHERE kind='detector_weight_preset' AND id=?",
-                        (self._serialize(preset), preset_id),
-                    )
-                self.connection.commit()
-                return deepcopy(preset)
-            except Exception:
-                self.connection.rollback()
-                raise
+            return detector_preset_storage.sqlite_update(
+                self, preset_id, updates, set_as_default=set_as_default
+            )
 
     def list_detector_weight_presets(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -7842,27 +7779,8 @@ class SQLiteRepository(
 
     def delete_detector_weight_preset(self, preset_id: str) -> bool:
         with self._lock:
-            cursor = self.connection.execute(
-                "DELETE FROM objects WHERE kind='detector_weight_preset' AND id=?", (preset_id,)
-            )
-            self.connection.commit()
-            return cursor.rowcount > 0
+            return detector_preset_storage.sqlite_delete(self, preset_id)
 
     def set_default_detector_weight_preset(self, preset_id: str) -> dict[str, Any] | None:
         with self._lock:
-            try:
-                selected = self.get_detector_weight_preset(preset_id)
-                if selected is None:
-                    return None
-                presets = self.list_detector_weight_presets()
-                for preset in presets:
-                    preset["is_default"] = preset["id"] == preset_id
-                    self.connection.execute(
-                        "UPDATE objects SET data=? WHERE kind='detector_weight_preset' AND id=?",
-                        (self._serialize(preset), preset["id"]),
-                    )
-                self.connection.commit()
-                return next(preset for preset in presets if preset["id"] == preset_id)
-            except Exception:
-                self.connection.rollback()
-                raise
+            return detector_preset_storage.sqlite_set_default(self, preset_id)
