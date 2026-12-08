@@ -1,0 +1,162 @@
+# 유지보수 가이드
+
+이 문서는 개발자가 기능 변경 위치와 회귀시험을 찾기 위한 코드 지도다. 배포 구조는
+[architecture.md](architecture.md), 기능별 HTTP 계약은 해당 API 문서가 권위다.
+대규모 파일 분할 자체가 목표가 아니라, 서로 다른 변경 이유와 부작용의 소유자를 분리한다.
+
+## 변경 위치
+
+| 변경하려는 책임 | 소유 모듈 | 여기에 넣지 않는 것 |
+|---|---|---|
+| HTTP 조립, route, 인증 연결, 결과 publication | `controller/src/c2hunter_controller/app.py` | 새로운 후보 표현/점수 계산 규칙 |
+| 후보 public projection, TI 요약, workflow 결합/정렬 | `controller/src/c2hunter_controller/candidate_read.py` | HTTP route, provider 호출, 결과 저장/ACK |
+| dashboard 시각·집계·bounded 표현 | `controller/src/c2hunter_controller/dashboard_read.py` | 앱 초기화, 새 capture/analysis 실행 |
+| worker C2 후보 cap/metadata 검증/안정 ID | `controller/src/c2hunter_controller/c2_result_admission.py` | repository write, job 전환, queue ACK |
+| 분석용 도메인 값/프로토콜 | `analysis/src/c2hunter_analysis/domain.py` | FastAPI/Pydantic/저장소 구현 |
+| detector registry와 공통 실행 순서 | `analysis/src/c2hunter_analysis/detectors.py` | 추출된 beacon family의 재구현 |
+| evidence 생성/그룹·역할 helper | `analysis/src/c2hunter_analysis/_detector_common.py` | registry 역참조, transport |
+| packet/directional/단일-host beacon | `analysis/src/c2hunter_analysis/detector_beacons.py` | 최종 candidate 점수/저장 |
+| 가중치·정책 감점·volume cap·최종 정렬 | `analysis/src/c2hunter_analysis/scoring.py` | detector 실행, HTTP/schema 의존성 |
+| Web route/provider 조립과 기존 미분리 화면 | `web/src/App.tsx` | 분석 이력의 query/mutation 재구현 |
+| 분석 이력 화면/URL codec/결과 요약 | `web/src/AnalysisHistory.tsx` | 독립 QueryClient, 직접 fetch/XHR |
+| 공유 Job 타입/종료 상태 | `web/src/analysis.ts` | React 컴포넌트, API 요청 |
+| 목록 envelope, 기존 formatting, query 표시 | `web/src/listData.ts`, `viewFormatting.ts`, `AsyncState.tsx` | 페이지 업무 규칙, 인증 상태 |
+| Web transport/인증 epoch | `web/src/api.ts`, `authentication.ts` | 개별 화면 표현 |
+
+## 의존성 방향
+
+```text
+Controller app
+  ├─ candidate_read / dashboard_read
+  └─ c2_result_admission → analysis.candidate_selection
+
+Analysis detector registry
+  ├─ detector_beacons → _detector_common → domain / tcp_sessions
+  └─ other detectors
+Analysis scoring → domain
+
+Web App → AnalysisHistory
+               ├─ api / authentication / existing navigation hooks
+               ├─ analysis (domain types)
+               └─ AsyncState / listData / viewFormatting
+```
+
+- Analysis는 표준 라이브러리와 `c2hunter_analysis`만 import한다. Controller의 schema를
+  재사용하려고 Analysis에 Pydantic/Controller 의존성을 추가하지 않는다.
+- 추출한 detector 구현은 registry facade를 역수입하지 않는다. 공개 import 경로는
+  `c2hunter_analysis.detectors`의 명시적 re-export로 유지한다.
+- read model과 Web leaf는 composition root(`app.py`/`App.tsx`)를 역수입하지 않는다.
+- 재사용이 필요하다는 이유만으로 모든 것을 `utils.py`에 넣지 않는다. 도메인 책임이
+  명확한 모듈에 두고, 작은 독립 책임이 실제로 여러 곳에서 쓰일 때만 공유한다.
+- 저장소 read adapter의 추출은 SQL 최적화나 snapshot/transaction 보장을 새로 제공하지
+  않는다. 기존 조회 비용과 일관성 계약은 별도로 평가해야 한다.
+
+## 반드시 유지할 계약
+
+### C2 결과와 scoring
+
+- worker의 `candidate_selection`에는 정확한 필드/타입/count 관계가 있다. Python의
+  `bool`이 `int`의 하위 타입이라는 이유로 count에 허용하지 않는다.
+- worker가 이미 생략한 후보 수를 수신한 후보 길이로 덮어쓰지 않는다. 최종 cap은 저장된
+  job 설정이 권위다.
+- 안정 ID는 기존 UUID5 namespace와 `c2hunter:{job_id}:candidate:{index}` 규칙을 따른다.
+  필터링/정렬/선택 이후 index를 정하며 기존 ID의 `setdefault` 의미를 보존한다.
+- admission은 후보와 selection metadata를 반환한다. 호출자가 기존 publication 경계에서
+  job에 반영하며, durable write/CAS 이후에만 기존 enrichment/ACK 경로가 진행된다.
+- operational evidence는 결과의 관측/시각/host/sensor 사실로 남지만 C2 점수와 감점의
+  독립 근거로 사용하지 않는다.
+- detector weight 소수값을 중간에서 반올림하지 않는다. adjustment 순서·설명과 최종
+  TCP-session cap의 적용 위치는 출력 계약이다.
+- exact analyst signature가 우회하는 감점의 범위를 확대하지 않는다.
+- 단일-host 모드, aggressive outbound TCP-control suppression, evidence version/metrics/
+  warnings, detector registry 순서는 유지보수 리팩터링에서 변경하지 않는다.
+
+### Web 이력과 비동기 작업
+
+- 적용된 목록 상태는 URL, 입력 중 draft는 화면 상태, pending edit/delete는 해당 페이지
+  인스턴스가 소유한다. URL signature를 React `key`로 사용해 페이지를 재생성하지 않는다.
+- query key는 `['analysis-history', navigation.signature]`, 서버 page size는 50이다.
+- ID는 기존 `encodeURIComponent`로 전달한다. 독립 화면에서도 같은 API client를 쓴다.
+- `useListReturn`의 focus/scroll 복원과 App의 인증 epoch 기반 Shell 경계를 유지한다.
+- 관찰되지 않은 count는 0이 아니다. C2/Network/DDoS summary의 구분, coverage 경고,
+  DDoS list에서 알 수 없는 detail 한도를 유지한다.
+- 순수 이동에서는 CSS/labels/DOM 순서와 권한별 기능 노출을 함께 바꾸지 않는다.
+
+## 테스트 선택
+
+빠른 수정 루프에서는 관련 파일을 먼저 실행한다. 아래 선택은 최종 전체 gate의 대체가 아니다.
+
+Go 연동 시험은 offline producer 검증을 위해 `GOTOOLCHAIN=local`을 사용한다.
+`go version`과 `(cd sensor && go env GOVERSION)`이 다르면 모듈 빌드 성공만으로
+시험 환경이 준비된 것이 아니다. `sensor/go.mod`가 요구하는 버전의 실제 Go 실행 파일을
+검증 프로세스의 PATH에서 선택하고 `GOTOOLCHAIN=local go version`으로 확인한다.
+자동 다운로드를 허용하거나 go.mod/시험 기준을 낮추는 것으로 이 차이를 숨기지 않는다.
+
+```sh
+# Controller leaf와 기존 HTTP/publication 경계
+.venv/bin/pytest -q \
+  controller/tests/test_candidate_read.py \
+  controller/tests/test_dashboard_read.py \
+  controller/tests/test_c2_result_admission.py \
+  controller/tests/test_dashboard_api.py \
+  controller/tests/test_candidate_cap_publication.py \
+  controller/tests/test_result_publication.py
+
+# Analysis family/정책
+.venv/bin/pytest -q analysis/tests
+
+# Web 독립 페이지와 실제 App의 navigation 경계
+npm --prefix web run test:unit -- \
+  tests/AnalysisHistoryPage.test.tsx \
+  tests/AnalysisHistoryArchitecture.test.ts \
+  tests/ResultNavigation.test.tsx \
+  tests/Stage5HistoryInput.test.tsx \
+  tests/Stage5HistoryProducer.test.tsx
+
+# 구조 검사 자체의 합성 positive/negative controls와 CI recipe
+.venv/bin/pytest -q \
+  controller/tests/test_analysis_structure.py \
+  controller/tests/test_ci_pipeline_structure.py
+```
+
+최종 통합 전 `make test`, `make lint`, `make build`를 실행한다. detector 파일을 옮겼다면
+`make test-coverage-analysis`도 실행한다. 전체 analysis 86%, 기존 detector 구현 전체 합산
+90% 기준을 유지한다. 새 module을 만들었는데 기존 facade만 coverage 대상으로 남겨서는 안 된다.
+Web route 추출은 `npm --prefix web run test:e2e -- e2e/view-navigation.spec.ts`로 실제 브라우저의
+목록 복귀/키보드 focus/scroll까지 확인한다. 테스트용 preview 성공과 운영 GUI/LIVE sensor
+배포 검증은 다른 결과다. `make build`는 container image까지 만들지만 서비스를 재시작하지 않는다.
+
+## 자동 구조 검사
+
+`make lint`가 `tools/check_analysis_structure.py`를 실행한다.
+
+- 스캔 범위는 `analysis/src/c2hunter_analysis`의 Python source뿐이다. 새 미추적 구현도
+  검사하므로 commit/stage 여부에 따라 gate에서 빠지지 않는다.
+- application module을 import하지 않고 AST만 읽는다.
+- 외부 dependency, 미해결 내부 module, runtime 정적 import graph의 cycle,
+  beacon/common → registry 역참조, invalid source/empty inventory를 실패로 처리한다.
+- 일반적인 module-level `typing.TYPE_CHECKING` 및 alias/negation을 구분한다.
+  타입 전용 내부 back-reference는 cycle에서 제외하지만 금지된 외부 의존성은 여전히 거부한다.
+  typing alias import는 모듈 최상위에 두고, 하위 package는 명시적 `__init__.py`를 둔다.
+  함수 지역 typing alias의 scope 해석과 implicit namespace package는 지원 범위가 아니다.
+- 디렉터리 열거/읽기 실패나 symlink는 불완전한 검사로 보고 실패시킨다. 성공한 일부
+  파일만으로 전체 구조 검사를 통과했다고 판단하지 않는다.
+- 검사 비용 제한은 디렉터리 항목 4,096개, source 256개, 파일당 1 MiB다. 이 한계는 품질 점수가 아니며, 정상 구조가
+  이를 초과하게 되면 이유와 실제 스캔 비용을 검토해 변경한다. threshold를 몰래 낮추거나
+  일괄 ignore를 추가하지 않는다.
+- 정적 import graph 검사다. `importlib`/`__import__`, custom script 실행, 모든 Python
+  동적 export/name binding을 해석하는 보안 도구가 아니다. 타입 검사는 mypy가 보완한다.
+
+## 안전한 다음 리팩터링
+
+1. 기존 호출자와 side effect를 추적한다. 가장 큰 파일이라는 이유만으로 나누지 않는다.
+2. 원본의 observable behavior를 characterization으로 고정하고, 새 경계/회귀의 RED를 확인한다.
+3. 한 책임씩 옮긴다. 타입/정렬/기본값/오류 mapping을 동시에 정리하지 않는다.
+4. 원래 import/monkeypatch seam이 필요한 실제 호출자가 있는지 확인한다. 단순히 이름만
+   re-export하고 테스트가 더 이상 실제 실행을 패치하지 않는 상태를 만들지 않는다.
+5. 기능별 시험, 계약/fixture 소비자, coverage 대상까지 함께 이동한다.
+6. 독립 리뷰와 최종 canonical gate를 실행한다. 실행하지 않은 운영 경로를 통과했다고 쓰지 않는다.
+
+남은 큰 과제는 repository/transaction 경계 분리, controller/worker 입력 구성 중복 제거,
+enrichment executor 수명 관리, FlowReview의 retained-owner 단위 분리다. 각각 동시성·호환성
+계약이 필요하므로 현재 구조 개선과 섞지 않는다.
