@@ -12,6 +12,10 @@
 | 후보 public projection, TI 요약, workflow 결합/정렬 | `controller/src/c2hunter_controller/candidate_read.py` | HTTP route, provider 호출, 결과 저장/ACK |
 | dashboard 시각·집계·bounded 표현 | `controller/src/c2hunter_controller/dashboard_read.py` | 앱 초기화, 새 capture/analysis 실행 |
 | worker C2 후보 cap/metadata 검증/안정 ID | `controller/src/c2hunter_controller/c2_result_admission.py` | repository write, job 전환, queue ACK |
+| C2 flow/context/scoring 옵션 공통 구성 | `analysis/src/c2hunter_analysis/c2_input.py` | adapter별 필수 키/기본값, detector 실행, 출력 직렬화 |
+| Controller/Worker C2 진입점 | `controller/src/c2hunter_controller/jobs.py`, `sensor/worker/src/c2hunter_worker/analysis.py` | 공통 flow 변환/옵션 계산의 복제 |
+| Enrichment pool/future/capacity/background repository 소유 | `controller/src/c2hunter_controller/candidate_enrichment_runtime.py` | provider 정책, management 등록, primary repository 종료 |
+| Detector weight preset 저장 도메인 | `controller/src/c2hunter_controller/_detector_preset_storage.py` | schema 변경, generic CRUD, 다른 도메인의 transaction 소유 |
 | 분석용 도메인 값/프로토콜 | `analysis/src/c2hunter_analysis/domain.py` | FastAPI/Pydantic/저장소 구현 |
 | detector registry와 공통 실행 순서 | `analysis/src/c2hunter_analysis/detectors.py` | 추출된 beacon family의 재구현 |
 | evidence 생성/그룹·역할 helper | `analysis/src/c2hunter_analysis/_detector_common.py` | registry 역참조, transport |
@@ -19,6 +23,8 @@
 | 가중치·정책 감점·volume cap·최종 정렬 | `analysis/src/c2hunter_analysis/scoring.py` | detector 실행, HTTP/schema 의존성 |
 | Web route/provider 조립과 기존 미분리 화면 | `web/src/App.tsx` | 분석 이력의 query/mutation 재구현 |
 | 분석 이력 화면/URL codec/결과 요약 | `web/src/AnalysisHistory.tsx` | 독립 QueryClient, 직접 fetch/XHR |
+| 후보 상세 route와 해당 AI/enrichment/evidence 표시 | `web/src/CandidateDetail.tsx` | App/provider 조립, 새 인증 소유자 |
+| Job/candidate flow 검토와 retained operation owner | `web/src/FlowReview.tsx` | presentation history를 operation owner로 대체, 새 transport |
 | 공유 Job 타입/종료 상태 | `web/src/analysis.ts` | React 컴포넌트, API 요청 |
 | 목록 envelope, 기존 formatting, query 표시 | `web/src/listData.ts`, `viewFormatting.ts`, `AsyncState.tsx` | 페이지 업무 규칙, 인증 상태 |
 | Web transport/인증 epoch | `web/src/api.ts`, `authentication.ts` | 개별 화면 표현 |
@@ -29,6 +35,9 @@
 Controller app
   ├─ candidate_read / dashboard_read
   └─ c2_result_admission → analysis.candidate_selection
+Controller jobs / Worker analysis → analysis.c2_input → analysis.domain
+Controller app → candidate_enrichment_runtime
+Repository facades → _detector_preset_storage
 
 Analysis detector registry
   ├─ detector_beacons → _detector_common → domain / tcp_sessions
@@ -39,6 +48,8 @@ Web App → AnalysisHistory
                ├─ api / authentication / existing navigation hooks
                ├─ analysis (domain types)
                └─ AsyncState / listData / viewFormatting
+Web App → CandidateDetail → FlowReview
+Web App → FlowReview.JobFlowReviewPanel
 ```
 
 - Analysis는 표준 라이브러리와 `c2hunter_analysis`만 import한다. Controller의 schema를
@@ -70,6 +81,26 @@ Web App → AnalysisHistory
 - exact analyst signature가 우회하는 감점의 범위를 확대하지 않는다.
 - 단일-host 모드, aggressive outbound TCP-control suppression, evidence version/metrics/
   warnings, detector registry 순서는 유지보수 리팩터링에서 변경하지 않는다.
+- Controller는 일부 입력 키와 `periodicity_min_samples`를 필수로 요구하지만 Worker는
+  선택 키에 기본값을 적용한다. 이 차이를 공통 helper의 임의 기본값으로 없애지 않는다.
+  C2 preparation의 now/문자열 timestamp parser는 adapter에서 전달하며, detector registry와
+  scoring 호출은 기존 진입점에 남긴다. custom detector와 scoring은 같은 context.parameters를 본다.
+
+### 자원과 트랜잭션 소유권
+
+- Enrichment의 active/retired pool과 semaphore 세대, futures, background repository는
+  runtime owner가 관리한다. app는 정책 선택과 provider 처리를 유지한다. old future는
+  자신이 얻은 semaphore를 반환하며, borrowed primary repository는 닫지 않는다.
+- 종료는 admission fence/cancel, 기존 shared request gate/result consumer 정지, pools drain,
+  worker repository close의 기존 순서를 따른다. callback 등록/cancel과 drain을 소유권 lock
+  안으로 옮기지 않는다. 이는 임의 provider를 강제 중단하거나 bounded shutdown을 보장하지 않는다.
+- 소스 검토상 기존 pool capture와 submit 사이에 reconfigure가 끼어들 수 있으며, submit 실패의
+  permit/pending 복구 정책은 이번 추출에서 바꾸지 않았다. 종료 시 첫 repository close 오류가
+  뒤의 close를 중단하는 동작도 남아 있다. 두 항목은 별도 실패 정책이 필요한 잔여 범위이며,
+  이 작업에서 실제 운영 장애로 재현되거나 해결된 것으로 계산하지 않는다.
+- preset facade는 기존 lock/connection capture 경계를 유지한다. storage helper로 옮겼다는
+  이유로 SQLite에 새 BEGIN/commit을 넣거나 PostgreSQL nested audit에 commit을 부여하지 않는다.
+  `_serialize`, `_json`, `_audit`, get/list는 기존 call-time lookup을 유지한다.
 
 ### Web 이력과 비동기 작업
 
@@ -81,6 +112,9 @@ Web App → AnalysisHistory
 - 관찰되지 않은 count는 0이 아니다. C2/Network/DDoS summary의 구분, coverage 경고,
   DDoS list에서 알 수 없는 detail 한도를 유지한다.
 - 순수 이동에서는 CSS/labels/DOM 순서와 권한별 기능 노출을 함께 바꾸지 않는다.
+- 후보 flow의 8개 retained operation owner와 50개 presentation history는 서로 다른 수명이다.
+  닫기/숨기기는 unmount가 아니며, old token의 권한은 route ABA나 새 목록 응답으로 부활하지 않는다.
+  layout cleanup, synchronous pending/pinned admission과 named-session export의 취소 정책을 유지한다.
 
 ## 테스트 선택
 
@@ -105,6 +139,18 @@ Go 연동 시험은 offline producer 검증을 위해 `GOTOOLCHAIN=local`을 사
 # Analysis family/정책
 .venv/bin/pytest -q analysis/tests
 
+# 두 C2 adapter의 strict/default/clock/오류 계약
+.venv/bin/pytest -q controller/tests/test_c2_adapter_preparation.py
+
+# Enrichment owner와 preset 저장 도메인
+.venv/bin/pytest -q \
+  controller/tests/test_candidate_enrichment_runtime.py \
+  controller/tests/test_detector_preset_storage.py
+
+# 운영 DB가 아닌 명시적으로 준비한 private PostgreSQL에서만 실행
+# C2H_TEST_OWNED_POSTGRES_DSN="$OWNED_DSN" .venv/bin/pytest -q \
+#   controller/tests/test_detector_preset_postgres.py
+
 # Web 독립 페이지와 실제 App의 navigation 경계
 npm --prefix web run test:unit -- \
   tests/AnalysisHistoryPage.test.tsx \
@@ -112,6 +158,15 @@ npm --prefix web run test:unit -- \
   tests/ResultNavigation.test.tsx \
   tests/Stage5HistoryInput.test.tsx \
   tests/Stage5HistoryProducer.test.tsx
+
+# 독립 flow/detail 컴포넌트와 실제 App의 소유권/탐색 회귀
+npm --prefix web run test:unit -- \
+  tests/Phase2FlowReviewOwners.test.tsx \
+  tests/Phase2CandidateDetailPage.test.tsx \
+  tests/FlowReviewArchitecture.test.ts \
+  tests/CandidateDetailArchitecture.test.ts \
+  tests/FlowOwnerLifetime.test.tsx \
+  tests/CandidateDetailNavigation.test.tsx
 
 # 구조 검사 자체의 합성 positive/negative controls와 CI recipe
 .venv/bin/pytest -q \
@@ -157,6 +212,8 @@ Web route 추출은 `npm --prefix web run test:e2e -- e2e/view-navigation.spec.t
 5. 기능별 시험, 계약/fixture 소비자, coverage 대상까지 함께 이동한다.
 6. 독립 리뷰와 최종 canonical gate를 실행한다. 실행하지 않은 운영 경로를 통과했다고 쓰지 않는다.
 
-남은 큰 과제는 repository/transaction 경계 분리, controller/worker 입력 구성 중복 제거,
-enrichment executor 수명 관리, FlowReview의 retained-owner 단위 분리다. 각각 동시성·호환성
-계약이 필요하므로 현재 구조 개선과 섞지 않는다.
+2차 구체화 범위와 검증 항목은
+[2차 실행 계획](../.hermes/plans/2026-12-08_135811-maintainability-phase2.md)에 기록한다.
+저장 도메인 분리는 detector preset부터 적용한다. 나머지 repository 도메인,
+전체 lifespan registry 재작성, retired generation의 전역 capacity/실패 recovery 정책은
+별도 계약이 필요한 후속 과제다. 소유권 추출을 기존의 모든 동시성 문제 해결로 표현하지 않는다.
