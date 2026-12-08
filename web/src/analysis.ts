@@ -1,3 +1,5 @@
+import type { SelectionSummary } from './C2DiscoverySelection';
+import type { BaselineSummary } from './HistoricalReferenceDetails';
 import type { NetworkAnomalyReport } from './NetworkAnomalyPanel';
 import type { DDoSAttackReport } from './DDoSAttackPanel';
 
@@ -39,3 +41,9 @@ export type Job = {
 };
 
 export const terminalStatuses = new Set(['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'CANCELLED']);
+
+export type DetectorWeights = Record<string, number>;
+
+export const directions = ['INBOUND', 'OUTBOUND', 'BIDIRECTIONAL', 'UNKNOWN'];
+
+export type AIRun = { id: string; analysis_job_id: string; status: string; progress_percent?: number; candidate_count: number; created_at: string; error_code?: string; error_message?: string; discovery_mode?: 'legacy' | 'shadow'; selection_summary?: SelectionSummary; baseline_mode?: 'off' | 'historical'; baseline_summary?: BaselineSummary };

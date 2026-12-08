@@ -1,0 +1,393 @@
+import { Fragment, type FormEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link, useNavigate } from 'react-router-dom';
+import { api, ApiError } from './api';
+import type { Job, DetectorWeights } from './analysis';
+import type { Candidate, ScoreAdjustment } from './candidate';
+import type { PayloadSignature } from './payloadSignature';
+import type { InvestigationSelection } from './AIInvestigationPanel';
+import type { useCandidateDetailSelection } from './useCandidateDetailSelection';
+import AsyncState from './AsyncState';
+import { items, type Page } from './listData';
+import { fmt, formatBytes, formatValue, pcapDownloadNotice } from './viewFormatting';
+import { captureAuthentication, currentAuthentication } from './authentication';
+import { useReportLanguage } from './reportLanguageContext';
+import TrafficReanalysisActions from './TrafficReanalysisActions';
+import { readTrafficSelection } from './reanalysisTrafficSelection';
+import { adjustmentLabel, detectorLabel, evidenceLabel, metricLabel } from './detectionLabels';
+import MetricValue from './MetricValue';
+import { idempotencyKey } from './idempotencyKey';
+import { directions } from './analysis';
+import RoleControl from './RoleControl';
+import { runPcapExportLifecycle } from './pcapExportLifecycle';
+
+type FlowLabel = { id: string; verdict: 'C2' | 'BENIGN'; confidence: 'CONFIRMED' | 'HIGH' | 'MEDIUM'; note: string; created_by?: string; created_at: string };
+
+type FlowRecordReview = { flow_id: string; job_id: string; sensor_id?: string; timestamp: string; source_ip: string; destination_ip: string; source_port?: number; destination_port?: number; internal_ip?: string; external_ip?: string; service_port?: number; protocol: string; direction: string; packet_count?: number; total_bytes?: number; payload_hash?: string; payload_prefix_hash?: string; payload_length?: number; payload_entropy?: number; payload_printable_ratio?: number; payload_simhash?: string; payload_feature_version?: string; has_payload: boolean; current_label?: FlowLabel | null };
+
+type PayloadPreview = { flow_id: string; payload_hex: string; payload_ascii: string; sample_bytes: number; payload_length?: number; truncated: boolean; payload_hash?: string };
+
+type DetectionCondition = { evidence_type: string; detector: string; contribution: number; weighted_contribution: number; description: string; metrics: Record<string, unknown> };
+
+type DetectionRecommendation = { id?: string; kind: string; detector?: string; current_value?: number; recommended_value?: number; projected_score: number; score_gain: number; rationale: string; risk: string; risk_note: string; reanalysis?: { minimum_candidate_score: number; detector_weights: DetectorWeights } };
+
+type DetectionGuidance = { flow_id: string; candidate_ip: string; initially_detected: boolean; suppressed_by_policy: boolean; current_score: number; minimum_candidate_score: number; score_gap: number; conditions: DetectionCondition[]; adjustments: ScoreAdjustment[]; recommendations: DetectionRecommendation[]; recommended_reanalysis?: { minimum_candidate_score: number; detector_weights: DetectorWeights } | null; warnings: string[] };
+
+type FlowFilterDraft = { candidateIp: string; direction: string; protocol: string; port: string; sourcePort: string; destinationPort: string; payloadOnly: boolean };
+
+type FlowFilterSet = { include: FlowFilterDraft[]; exclude: FlowFilterDraft[] };
+
+const newFlowFilter = (payloadOnly = false): FlowFilterDraft => ({ candidateIp: '', direction: '', protocol: '', port: '', sourcePort: '', destinationPort: '', payloadOnly });
+
+const defaultFlowFilters = (): FlowFilterSet => ({ include: [newFlowFilter(true)], exclude: [] });
+
+function serializedFlowFilter(filter: FlowFilterDraft) {
+  return Object.fromEntries(Object.entries({ candidate_ip: filter.candidateIp.trim(), direction: filter.direction, protocol: filter.protocol.trim(), port: filter.port ? Number(filter.port) : undefined, source_port: filter.sourcePort ? Number(filter.sourcePort) : undefined, destination_port: filter.destinationPort ? Number(filter.destinationPort) : undefined, has_payload: filter.payloadOnly || undefined }).filter(([, value]) => value !== '' && value !== undefined));
+}
+
+function flowFilterTokens(filter: FlowFilterDraft) {
+  return [
+    filter.candidateIp.trim(),
+    filter.direction,
+    filter.protocol.trim().toUpperCase(),
+    filter.port && `Service :${filter.port}`,
+    filter.sourcePort && `Source :${filter.sourcePort}`,
+    filter.destinationPort && `Destination :${filter.destinationPort}`,
+    filter.payloadOnly && 'Has payload',
+  ].filter(Boolean) as string[];
+}
+
+function FlowFilterGroup({ kind, index, filter, onChange, onRemove }: { kind: 'Filter' | 'Filter out'; index: number; filter: FlowFilterDraft; onChange: (filter: FlowFilterDraft) => void; onRemove: () => void }) {
+  const prefix = `${kind} ${index + 1}`;
+  const tokens = flowFilterTokens(filter);
+  return <fieldset className={`flow-filter-group ${kind === 'Filter out' ? 'exclude' : 'include'}`}><legend className="sr-only">{prefix}</legend><div className="flow-filter-card-heading"><div className="flow-filter-card-title"><span>{kind === 'Filter out' ? 'EXCLUDE' : 'INCLUDE'}</span><strong>{String(index + 1).padStart(2, '0')}</strong></div><div className="flow-filter-tokens" aria-label={`${prefix} summary`}>{tokens.length ? tokens.map(token => <span key={token}>{token}</span>) : <span className="empty">No conditions yet</span>}</div><button type="button" className="flow-filter-remove" aria-label={`Remove ${prefix}`} title={`Remove ${prefix}`} onClick={onRemove}>×</button></div><div className="flow-filter-primary"><label><span>Endpoint IP / CIDR</span><input aria-label={`${prefix} endpoint IP or CIDR`} value={filter.candidateIp} onChange={event => onChange({ ...filter, candidateIp: event.target.value })} placeholder="203.0.113.10 or /24" /></label><label><span>Protocol</span><input aria-label={`${prefix} protocol`} value={filter.protocol} onChange={event => onChange({ ...filter, protocol: event.target.value })} placeholder="TCP, UDP…" /></label><label><span>Service port</span><input aria-label={`${prefix} external service port`} value={filter.port} onChange={event => onChange({ ...filter, port: event.target.value })} type="number" min="0" max="65535" placeholder="Any" /></label><label className="flow-filter-toggle"><input aria-label={`${prefix} payload only`} type="checkbox" checked={filter.payloadOnly} onChange={event => onChange({ ...filter, payloadOnly: event.target.checked })} /><span>Has payload</span></label></div><details className="flow-filter-advanced"><summary><span>Advanced conditions</span><small>Direction · Source port · Destination port</small></summary><div><label><span>Direction</span><select aria-label={`${prefix} direction`} value={filter.direction} onChange={event => onChange({ ...filter, direction: event.target.value })}><option value="">Any direction</option>{directions.map(direction => <option key={direction}>{direction}</option>)}</select></label><label><span>Source port</span><input aria-label={`${prefix} source port`} value={filter.sourcePort} onChange={event => onChange({ ...filter, sourcePort: event.target.value })} type="number" min="0" max="65535" placeholder="Any" /></label><label><span>Destination port</span><input aria-label={`${prefix} destination port`} value={filter.destinationPort} onChange={event => onChange({ ...filter, destinationPort: event.target.value })} type="number" min="0" max="65535" placeholder="Any" /></label></div></details></fieldset>;
+}
+
+export function JobFlowReviewPanel({ job, onInvestigate, visible = true }: { job: Job; visible?: boolean; onInvestigate: (ip: string, side: InvestigationSelection['side']) => void }) {
+  const jobId = job.id;
+  const trafficSelection = readTrafficSelection(job);
+  const language = useReportLanguage();
+  const t = (en: string, ko: string) => language === 'ko' ? ko : en;
+  const [draft, setDraft] = useState<FlowFilterSet>(defaultFlowFilters);
+  const [filters, setFilters] = useState<FlowFilterSet>(defaultFlowFilters);
+  const [page, setPage] = useState(1);
+  const [exporting, setExporting] = useState(false);
+  const [exportNotice, setExportNotice] = useState('');
+  const [exportError, setExportError] = useState('');
+  const exportGeneration = useRef(0);
+  useEffect(() => {
+    exportGeneration.current += 1;
+    setDraft(defaultFlowFilters());
+    setFilters(defaultFlowFilters());
+    setPage(1);
+    setExportNotice('');
+    setExportError('');
+    return () => {
+      // Invalidate every request-local callback. The lifecycle's shared
+      // cancel-once guard then acknowledges and cancels an active export once.
+      exportGeneration.current += 1;
+    };
+  }, [jobId]);
+  const query = useQuery<Page<FlowRecordReview>, Error>({
+    queryKey: ['job-flows', jobId, filters, page],
+    queryFn: () => {
+      const parameters = new URLSearchParams({ page: String(page), page_size: '50' });
+      filters.include.map(serializedFlowFilter).filter(filter => Object.keys(filter).length).forEach(filter => parameters.append('include_filter', JSON.stringify(filter)));
+      filters.exclude.map(serializedFlowFilter).filter(filter => Object.keys(filter).length).forEach(filter => parameters.append('exclude_filter', JSON.stringify(filter)));
+      return api.get(`/analysis-jobs/${encodeURIComponent(jobId)}/flows?${parameters.toString()}`);
+    },
+  });
+  const applyFilters = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setExportNotice('');
+    setExportError('');
+    setPage(1);
+    setFilters({ include: draft.include.map(filter => ({ ...filter })), exclude: draft.exclude.map(filter => ({ ...filter })) });
+  };
+  const resetFilters = () => {
+    setExportNotice('');
+    setExportError('');
+    setDraft(defaultFlowFilters());
+    setFilters(defaultFlowFilters());
+    setPage(1);
+  };
+  const filtersDirty = JSON.stringify(draft) !== JSON.stringify(filters);
+  const downloadFilteredCapture = async () => {
+    const generation = ++exportGeneration.current;
+      const exportAuthority = captureAuthentication();
+    setExporting(true);
+    setExportNotice('');
+    setExportError('');
+    try {
+      const includeFilters = filters.include.map(serializedFlowFilter).filter(filter => Object.keys(filter).length);
+      const excludeFilters = filters.exclude.map(serializedFlowFilter).filter(filter => Object.keys(filter).length);
+      const exported = await runPcapExportLifecycle(
+        { job_id: jobId, include_filters: includeFilters, exclude_filters: excludeFilters },
+        {
+          create: body => api.post('/pcap-exports', body),
+          poll: path => api.get(path),
+          // Named-session work is never cancelled automatically on retirement.
+          cancel: path => exportAuthority.authKind === 'session' || !currentAuthentication(exportAuthority) ? Promise.resolve(undefined) : api.post(path, {}),
+          download: api.download,
+          isCurrent: () => generation === exportGeneration.current && currentAuthentication(exportAuthority),
+          onStatus: value => {
+            if (generation !== exportGeneration.current || !currentAuthentication(exportAuthority)) return;
+            const progress = value.progress?.percent;
+            setExportNotice(`Filtered capture ${value.status.toLowerCase()}${progress === undefined ? '' : ` (${progress}%)`}.`);
+          },
+        },
+      );
+      if (generation !== exportGeneration.current || !currentAuthentication(exportAuthority)) return;
+      setExportNotice(pcapDownloadNotice(exported, 'filtered capture'));
+    } catch (error) {
+      if (generation !== exportGeneration.current || !currentAuthentication(exportAuthority)) return;
+      setExportError(error instanceof Error ? error.message : 'Filtered capture download failed.');
+    } finally {
+      if (generation === exportGeneration.current) setExporting(false);
+    }
+  };
+  return <section className={visible ? "panel compact" : undefined} aria-label={visible ? undefined : "Flow operation status"}><TrafficReanalysisActions job={job} intentOwner={JSON.stringify([draft, filters])} selection={{ include_filters: filters.include.map(serializedFlowFilter).filter(filter => Object.keys(filter).length), exclude_filters: filters.exclude.map(serializedFlowFilter).filter(filter => Object.keys(filter).length) }} visible={visible}/>{visible && <><h2>All analysis flows</h2>{trafficSelection && <><p>{t('This table reviews only this child’s selected traffic; it does not preview the full original source.', '이 표는 자식 작업에서 선택된 트래픽만 검토하며 전체 원본을 미리 보여주지 않습니다.')}</p><p>{t('New criteria replace the selection against the original retained source, not just this child’s rows.', '새 조건은 이 자식 작업의 행이 아니라 보존된 원본 전체에 대해 선택을 대체합니다.')}</p><Link to={`/analyses/${encodeURIComponent(trafficSelection.source_job_id)}`}>{t('Review original traffic to choose replacement criteria', '원본 트래픽에서 대체 조건 검토')}</Link></>}<p className="muted">Build a focused review queue, then remove known noise. Conditions inside each group are combined.</p><form className="flow-filter-builder" onSubmit={applyFilters}><section className="flow-filter-section include"><div className="flow-filter-heading"><div><span className="flow-filter-eyebrow">MATCH ANY GROUP</span><h3>Include flows</h3><p className="muted">Narrow the review queue to relevant traffic. Up to 20 groups.</p></div><button type="button" className="flow-filter-add" aria-label="Add filter" disabled={draft.include.length >= 20} onClick={() => setDraft(current => ({ ...current, include: [...current.include, newFlowFilter()] }))}><span>+</span> Add group</button></div>{draft.include.map((filter, index) => <FlowFilterGroup key={`include-${index}`} kind="Filter" index={index} filter={filter} onChange={updated => setDraft(current => ({ ...current, include: current.include.map((item, itemIndex) => itemIndex === index ? updated : item) }))} onRemove={() => setDraft(current => ({ ...current, include: current.include.filter((_, itemIndex) => itemIndex !== index) }))} />)}{draft.include.length === 0 && <div className="flow-filter-empty"><strong>No include filters</strong><span>All flows will be considered before exclusions.</span></div>}</section><section className="flow-filter-section exclude"><div className="flow-filter-heading"><div><span className="flow-filter-eyebrow">REMOVE ANY MATCH</span><h3>Filter out patterns</h3><p className="muted">Hide known noise, infrastructure, or reviewed traffic. Up to 20 patterns.</p></div><button type="button" className="flow-filter-add exclude" aria-label="Add filter out" disabled={draft.exclude.length >= 20} onClick={() => setDraft(current => ({ ...current, exclude: [...current.exclude, newFlowFilter()] }))}><span>+</span> Add pattern</button></div>{draft.exclude.map((filter, index) => <FlowFilterGroup key={`exclude-${index}`} kind="Filter out" index={index} filter={filter} onChange={updated => setDraft(current => ({ ...current, exclude: current.exclude.map((item, itemIndex) => itemIndex === index ? updated : item) }))} onRemove={() => setDraft(current => ({ ...current, exclude: current.exclude.filter((_, itemIndex) => itemIndex !== index) }))} />)}{draft.exclude.length === 0 && <div className="flow-filter-empty exclude"><strong>No filter-out patterns configured</strong><span>Add trusted IPs, CIDRs, or protocol patterns to remove noise.</span></div>}</section><div className="flow-filter-toolbar"><div><span className={`flow-filter-state ${filtersDirty ? 'dirty' : ''}`}>{filtersDirty ? 'Unapplied changes' : 'Filters applied'}</span><small>{draft.include.length} include · {draft.exclude.length} exclude groups</small></div><div className="actions"><button type="button" className="secondary" onClick={resetFilters}>Reset</button><button disabled={!filtersDirty}>Apply filters</button></div></div></form><div className="flow-export-actions"><div><strong>Filtered packet capture</strong><p className="muted">Exports decoded packets using the last applied filters. Payload-only applies per packet.</p></div><RoleControl minimum="ANALYST"><button type="button" disabled={exporting} onClick={downloadFilteredCapture}>{exporting ? 'Preparing capture…' : 'Download filtered capture'}</button></RoleControl></div></>}{exporting && !visible && !exportNotice && <p role="status">Preparing capture…</p>}{exportNotice && <p role="status" className="success">{exportNotice}</p>}{exportError && <p role="alert" className="error">{exportError}</p>}<AsyncState query={query} empty={data => items(data).length === 0}>{data => <><div className="table-wrap"><table aria-label={visible ? "Analysis flows" : "Flow operation status"}>{visible && <thead><tr><th>Observed</th><th>Direction</th><th>Endpoints</th><th>Protocol</th><th>Volume</th><th>Payload features</th><th>Current label</th><th>Review</th></tr></thead>}<tbody>{items(data).map(flow => <FlowReviewRow key={flow.flow_id} flow={flow} onInvestigate={onInvestigate} visible={visible} />)}</tbody></table></div>{visible && <FlowPagination data={data} page={page} onPage={setPage}/>}</>}</AsyncState></section>;
+}
+
+function FlowPagination({ data, page, onPage }: { data: Page<FlowRecordReview>; page: number; onPage: (page: number) => void }) {
+  const pageSize = data.page_size ?? 50;
+  const total = data.total ?? items(data).length;
+  const current = data.page ?? page;
+  return <div className="pagination"><span>Flows {(current - 1) * pageSize + 1}–{Math.min(current * pageSize, total)} of {total}</span><div className="row-actions"><button type="button" className="secondary" disabled={page <= 1} onClick={() => onPage(Math.max(1, page - 1))}>Previous flows</button><button type="button" className="secondary" disabled={page * pageSize >= total} onClick={() => onPage(page + 1)}>Next flows</button></div></div>;
+}
+
+function useFlowOwnerLifetime() {
+  const lifetime = useRef(false);
+  useLayoutEffect(() => {
+    // StrictMode replays setup; real remounts get a different lifetime ref.
+    lifetime.current = true;
+    // Revoke before destination layout callbacks, not just passive cleanup.
+    return () => { lifetime.current = false; };
+  }, []);
+  return lifetime;
+}
+
+type FlowAuthority = { current: boolean; sourceCurrent?: () => boolean };
+
+function flowAuthorityCurrent(authority?: FlowAuthority) {
+  if (!authority) return true;
+  if (authority.current && authority.sourceCurrent && !authority.sourceCurrent()) authority.current = false;
+  return authority.current;
+}
+
+type RetainedFlowOwner = { key: string; flow: FlowRecordReview; scope: string; page: number; authority: FlowAuthority; retention: { pinned: boolean; pending: boolean } };
+
+export function FlowReviewPanel({ candidate, navigation, visible = true, available = true }: { candidate: Candidate; navigation: ReturnType<typeof useCandidateDetailSelection>; visible?: boolean; available?: boolean }) {
+  const client = useQueryClient();
+  const lifetime = useFlowOwnerLifetime();
+  const page = navigation.page;
+  const [selected, setSelected] = useState<string>();
+  const restoredIntent = useRef('');
+
+  // Retain operation owners independently of the current query page and presentation.
+  const [owners, setOwners] = useState<RetainedFlowOwner[]>([]);
+  const currentOwners = useRef(owners);
+  const updateOwners = useCallback((update: (current: RetainedFlowOwner[]) => RetainedFlowOwner[]) => {
+    const next = update(currentOwners.current);
+    currentOwners.current = next;
+    setOwners(next);
+  }, []);
+  const [capacityNotice, setCapacityNotice] = useState('');
+  const scope = JSON.stringify([candidate.id, candidate.job_id, candidate.candidate_ip]);
+  const retentionChanged = useCallback(() => {
+    updateOwners(current => {
+      const kept = current.filter(owner => owner.key === selected || owner.retention.pinned);
+      current.filter(owner => !kept.includes(owner)).forEach(owner => { owner.authority.current = false; });
+      return kept.length === current.length ? current : kept;
+    });
+  }, [selected, updateOwners]);
+  const releaseOwner = (owner: RetainedFlowOwner) => {
+    if (owner.retention.pending) return;
+    owner.authority.current = false;
+    updateOwners(current => current.filter(item => item !== owner));
+    if (selected === owner.key) { setSelected(undefined); navigation.changeFlow(); }
+    setCapacityNotice('');
+  };
+  const query = useQuery<Page<FlowRecordReview>, Error>({
+    queryKey: ['candidate-flows', candidate.job_id, candidate.candidate_ip, page],
+    queryFn: () => api.get(`/analysis-jobs/${encodeURIComponent(candidate.job_id ?? '')}/flows?candidate_ip=${encodeURIComponent(candidate.candidate_ip)}&page=${page}&page_size=50`),
+    enabled: visible && available && Boolean(candidate.job_id),
+  });
+  const sourceUnavailable = query.error instanceof ApiError && [403, 404, 410].includes(query.error.status);
+  if (navigation.flow && (sourceUnavailable || (query.isSuccess && (!items(query.data).some(flow => flow.flow_id === navigation.flow && flow.job_id === candidate.job_id) || (query.data?.page !== undefined && query.data.page !== page))))) navigation.retireFlowEntry(navigation.entryKey);
+
+  const historyRetired = navigation.flowEntryRetired(navigation.entryKey);
+  const newAuthority = (flow: FlowRecordReview): FlowAuthority => ({ current: true, sourceCurrent: () => {
+    const source = client.getQueryState<Candidate, Error>(['candidate', candidate.id]);
+    const flows = client.getQueryState<Page<FlowRecordReview>, Error>(['candidate-flows', candidate.job_id, candidate.candidate_ip, page]);
+    const retired = (error: Error | null | undefined) => error instanceof ApiError && [403, 404, 410].includes(error.status);
+    return Boolean(lifetime.current && source?.data && source.data.job_id && source.data.evidence === candidate.evidence && JSON.stringify([source.data.id, source.data.job_id, source.data.candidate_ip]) === scope &&
+      !retired(source.error) && flows?.data && (flows.data.page === undefined || flows.data.page === page) && !retired(flows.error) && items(flows.data).some(item => item.flow_id === flow.flow_id && item.job_id === flow.job_id));
+  } });
+  // Revocation is separate from operation lifetime. Never reauthorize a captured callback.
+  for (const owner of owners) {
+    if (!available || !candidate.job_id || owner.scope !== scope || sourceUnavailable || !flowAuthorityCurrent(owner.authority) ||
+        (owner.page === page && query.isSuccess && !items(query.data).some(flow => flow.flow_id === owner.flow.flow_id && flow.job_id === owner.flow.job_id))) {
+      owner.authority.current = false;
+
+    }
+  }
+  const inspect = (flow: FlowRecordReview, explicit = true) => {
+    const nextAuthority = newAuthority(flow);
+    if (!available || sourceUnavailable || !candidate.job_id || flow.job_id !== candidate.job_id || (query.data?.page !== undefined && query.data.page !== page) || !flowAuthorityCurrent(nextAuthority)) return;
+    const key = JSON.stringify([scope, flow.flow_id]);
+    if (!explicit && historyRetired) return;
+    const liveOwners = currentOwners.current;
+    const retained = liveOwners.filter(owner => owner.key === key || owner.retention.pinned);
+    const existing = retained.find(owner => owner.key === key);
+    if (!existing && retained.length >= 8) {
+      setCapacityNotice('Limit: 8 retained flow reviews. Acknowledge a result or explicitly discard an idle draft to release space. Pending work cannot be released.');
+      return;
+    }
+    liveOwners.filter(owner => !retained.includes(owner)).forEach(owner => { owner.authority.current = false; });
+    updateOwners(() => existing ? retained.map(owner => owner === existing ? { ...owner, page, authority: flowAuthorityCurrent(owner.authority) ? owner.authority : nextAuthority } : owner)
+      : [...retained, { key, flow, scope, page, authority: nextAuthority, retention: { pinned: false, pending: false } }]);
+    setCapacityNotice('');
+    setSelected(key);
+    if (explicit) navigation.changeFlow(flow.flow_id, page, historyRetired);
+  };
+  useEffect(() => {
+    const intent = JSON.stringify([scope, page, navigation.flow, navigation.entryKey]);
+    if (!visible || !navigation.flow) { restoredIntent.current = ''; return; }
+    if (!query.data || restoredIntent.current === intent) return;
+    restoredIntent.current = intent;
+    const flow = items(query.data).find(item => item.flow_id === navigation.flow && item.job_id === candidate.job_id);
+    if (flow) inspect(flow, false);
+  });
+  const selectedKey = navigation.flow ? JSON.stringify([scope, navigation.flow]) : undefined;
+  const flowMissing = visible && navigation.flow && query.data && (!items(query.data).some(flow => flow.flow_id === navigation.flow && flow.job_id === candidate.job_id) || (query.data.page !== undefined && query.data.page !== page) || historyRetired);
+  return <section className={visible ? "panel compact" : undefined}>
+    {visible && <><h2>Flow review</h2><p className="muted">Inspect a retained payload only when needed, then record an analyst verdict. C2 labels can create a reusable, non-reversible payload signature for future analyses.</p>
+      {!candidate.job_id ? <p>The source analysis is unavailable, so its flows cannot be reviewed.</p> : <AsyncState query={query} empty={data => items(data).length === 0}>{data => <>
+        <div className="table-wrap"><table aria-label="Candidate flows"><thead><tr><th>Observed</th><th>Endpoints</th><th>Current label</th><th>Review</th></tr></thead><tbody>{items(data).map(flow => <tr key={flow.flow_id}>
+          <td>{fmt(flow.timestamp)}</td><td>{flow.source_ip} → {flow.destination_ip}<small>{flow.protocol} · {flow.direction}</small></td><td>{flow.current_label?.verdict ?? 'Unreviewed'}</td>
+          <td><button type="button" aria-expanded={selectedKey === JSON.stringify([scope, flow.flow_id])} onClick={() => inspect(flow)}>Inspect flow {flow.flow_id}</button></td>
+        </tr>)}</tbody></table></div><FlowPagination data={data} page={page} onPage={next => { setSelected(undefined); navigation.changeFlow(undefined, next); }}/>
+      </>}</AsyncState>}
+    </>}
+    {visible && <p aria-label="Flow review retention">{owners.length} of 8 retained flow reviews. All source flow pages remain available.</p>}
+    {capacityNotice && <p role="alert">{capacityNotice}</p>}
+    {flowMissing && <p role="status">Selected flow is not available on this source page. Select a retained flow explicitly.</p>}
+    <div className="table-wrap"><table aria-label="Selected candidate flow">{owners.map(owner => {
+      // Refresh label presentation, not the retained operation/draft or its latched authority.
+      const currentFlow = available && owner.authority.current && owner.scope === scope && owner.page === page && query.isSuccess && (query.data.page === undefined || query.data.page === page)
+        ? items(query.data).find(flow => flow.flow_id === owner.flow.flow_id && flow.job_id === owner.flow.job_id)
+        : undefined;
+      const flow = currentFlow ? { ...owner.flow, current_label: currentFlow.current_label } : owner.flow;
+      return <tbody key={owner.key} aria-label={`Retained flow review ${owner.flow.flow_id}`}><FlowReviewRow flow={flow} authority={owner.authority} retention={owner.retention} onRetentionChange={retentionChanged} onRelease={() => releaseOwner(owner)} candidateIp={candidate.candidate_ip} visible={visible && !historyRetired && selectedKey === owner.key && owner.page === page && owner.authority.current}/></tbody>;
+    })}</table></div>
+  </section>;
+}
+
+function FlowReviewRow({ flow, candidateIp, onInvestigate, visible = true, authority, retention, onRetentionChange, onRelease }: { retention?: RetainedFlowOwner['retention']; onRetentionChange?: () => void; onRelease?: () => void; authority?: FlowAuthority; visible?: boolean; flow: FlowRecordReview; candidateIp?: string; onInvestigate?: (ip: string, side: InvestigationSelection['side']) => void }) {
+  const client = useQueryClient();
+  const navigate = useNavigate();
+  const lifetime = useFlowOwnerLifetime();
+  // Also fence job-flow rows, which have no candidate source authority token.
+  const authorityCurrent = (token?: FlowAuthority) => lifetime.current && flowAuthorityCurrent(token);
+  const [verdict, setVerdict] = useState<'C2' | 'BENIGN'>();
+  const [confidence, setConfidence] = useState<'CONFIRMED' | 'HIGH' | 'MEDIUM'>('HIGH');
+  const [note, setNote] = useState('');
+  const [createSignature, setCreateSignature] = useState(true);
+  const [signatureName, setSignatureName] = useState('');
+  const [notice, setNotice] = useState('');
+  const requireAuthority = (token?: FlowAuthority) => { if (!authorityCurrent(token)) throw new Error('Flow source changed or unavailable. Select the flow again.'); };
+  const admitted = useRef(new Set<string>());
+  const admit = (kind: string, token: FlowAuthority | undefined, operation: () => void) => {
+    if (!authorityCurrent(token) || admitted.current.has(kind)) return;
+    admitted.current.add(kind);
+    if (retention) { retention.pending = true; retention.pinned = true; }
+    operation();
+  };
+  const preview = useMutation<PayloadPreview, Error, FlowAuthority | undefined>({
+    mutationFn: token => { requireAuthority(token); return api.get(`/analysis-jobs/${encodeURIComponent(flow.job_id)}/flows/${encodeURIComponent(flow.flow_id)}/payload-preview`); },
+    onSettled: () => { admitted.current.delete('preview'); },
+  });
+  const guidance = useMutation<DetectionGuidance, Error, FlowAuthority | undefined>({
+    mutationFn: token => { requireAuthority(token); return api.get(`/analysis-jobs/${encodeURIComponent(flow.job_id)}/flows/${encodeURIComponent(flow.flow_id)}/detection-guidance`); },
+    onSettled: () => { admitted.current.delete('guidance'); },
+  });
+  const guidedReanalysis = useMutation<Job, Error, FlowAuthority | undefined>({
+    mutationFn: token => { requireAuthority(token); return api.post(`/analysis-jobs/${encodeURIComponent(flow.job_id)}/reanalyze`, {
+      idempotency_key: idempotencyKey(),
+      ...guidance.data?.recommended_reanalysis,
+    }); },
+    onSuccess: (created, token) => { if (authorityCurrent(token)) navigate(`/analyses/${encodeURIComponent(created.id)}`); else setNotice('Source flow reanalysis created; source selection retired.'); },
+    onSettled: () => { admitted.current.delete('reanalysis'); },
+  });
+  const label = useMutation<{ label: FlowLabel; signature?: PayloadSignature | null }, Error, FlowAuthority | undefined>({
+    mutationFn: token => { requireAuthority(token); return api.post(`/analysis-jobs/${encodeURIComponent(flow.job_id)}/flow-labels`, {
+      flow_id: flow.flow_id,
+      verdict,
+      confidence,
+      note,
+      create_signature: verdict === 'C2' && createSignature,
+      signature_name: verdict === 'C2' && createSignature ? signatureName : undefined,
+      signature_description: verdict === 'C2' && createSignature ? note : '',
+    }); },
+    onSuccess: (result, token) => {
+      setNotice(result.signature ? `C2 label and signature "${result.signature.name}" saved.` : `${result.label.verdict} label saved.`);
+      if (result.label.verdict === 'C2') admit('guidance', token, () => guidance.mutate(token));
+      setVerdict(undefined);
+      setNote('');
+      client.invalidateQueries({ queryKey: ['candidate-flows', flow.job_id] });
+      client.invalidateQueries({ queryKey: ['job-flows', flow.job_id] });
+      client.invalidateQueries({ queryKey: ['payload-signatures'] });
+    },
+    onSettled: () => { admitted.current.delete('label'); },
+  });
+  const pending = admitted.current.size > 0 || preview.isPending || guidance.isPending || label.isPending || guidedReanalysis.isPending;
+  const dirty = Boolean(verdict || note);
+  const pinned = pending || dirty || Boolean(preview.data || preview.error || guidance.data || guidance.error || label.error || guidedReanalysis.error || notice);
+  if (retention) { retention.pinned = pinned; retention.pending = pending; }
+  useEffect(() => { onRetentionChange?.(); }, [pinned, pending, onRetentionChange]);
+  const releaseControl = onRelease && <button type="button" disabled={pending} onClick={() => { if (!pending) onRelease(); }}>{dirty ? 'Discard draft and release' : 'Acknowledge and release'} {flow.flow_id}</button>;
+  const startReview = (nextVerdict: 'C2' | 'BENIGN') => {
+    if (label.isPending || !authorityCurrent(authority)) return;
+    label.reset();
+    setNotice('');
+    setVerdict(nextVerdict);
+    setCreateSignature(nextVerdict === 'C2');
+    if (nextVerdict === 'C2' && !signatureName) setSignatureName(`${flow.protocol} ${flow.external_ip ?? candidateIp ?? 'unknown'} payload`);
+  };
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (label.isPending || !authorityCurrent(authority)) return;
+    admit('label', authority, () => label.mutate(authority));
+  };
+  if (!visible) return pinned ? <tr><td colSpan={8}>
+    <small>{flow.job_id} · {flow.flow_id}{authority && !authority.current ? ' · Source selection retired; no new actions.' : ''}</small>
+    {dirty && <p>Draft retained for {flow.flow_id}.</p>}
+    {(preview.isPending || guidance.isPending) && <p role="status">{flow.flow_id} · Reading…</p>}
+    {preview.error && <p role="alert">{preview.error.message}</p>}{guidance.error && <p role="alert">{guidance.error.message}</p>}
+    {releaseControl}
+    {(label.isPending || guidedReanalysis.isPending) && <p role="status">{flow.flow_id} · {label.isPending ? 'Saving…' : 'Creating reanalysis…'}</p>}
+    {label.error && <p role="alert">{label.error.message}</p>}{guidedReanalysis.error && <p role="alert">{guidedReanalysis.error.message}</p>}{notice && <p role="status">{notice}</p>}
+  </td></tr> : null;
+  return <Fragment>
+    {releaseControl && <tr><td colSpan={8}>{releaseControl}</td></tr>}
+    <tr>
+      <td>{fmt(flow.timestamp)}<small>{flow.sensor_id ?? 'Unknown sensor'}</small></td>
+      <td><code>{flow.direction}</code></td>
+      <td><code>{flow.source_ip}:{flow.source_port ?? '–'}</code>{onInvestigate && <RoleControl minimum="ANALYST"><button type="button" className="secondary investigate-ip-button" aria-label={`Investigate source ${flow.source_ip}`} onClick={() => onInvestigate(flow.source_ip, 'source')}>출발 IP 조사 / Investigate source</button></RoleControl>}<small>→ {flow.destination_ip}:{flow.destination_port ?? '–'}</small>{onInvestigate && <RoleControl minimum="ANALYST"><button type="button" className="secondary investigate-ip-button" aria-label={`Investigate destination ${flow.destination_ip}`} onClick={() => onInvestigate(flow.destination_ip, 'destination')}>도착 IP 조사 / Investigate destination</button></RoleControl>}</td>
+      <td>{flow.protocol}<small>External service {flow.service_port ?? 'unknown'}</small></td>
+      <td>{(flow.packet_count ?? 0).toLocaleString()} packets<small>{formatBytes(flow.total_bytes)}</small></td>
+      <td>{flow.has_payload ? <><span>{formatBytes(flow.payload_length)}</span><small>entropy {formatValue(flow.payload_entropy)} · printable {flow.payload_printable_ratio === undefined ? 'unknown' : `${Math.round(flow.payload_printable_ratio * 100)}%`}</small><small className="hash-value">SHA-256 {flow.payload_hash?.slice(0, 16)}… · SimHash {flow.payload_simhash ?? 'unavailable'}</small></> : <span className="muted">No payload</span>}</td>
+      <td>{flow.current_label ? <><span className={`badge ${flow.current_label.verdict === 'C2' ? 'critical' : 'low'}`}>{flow.current_label.verdict}</span><small>{flow.current_label.confidence} · {fmt(flow.current_label.created_at)}</small><small>{flow.current_label.note}</small></> : <span className="muted">Unreviewed</span>}</td>
+      <td><div className="row-actions"><button type="button" className="secondary" disabled={!flow.has_payload || preview.isPending} aria-label={`Preview payload ${flow.flow_id}`} onClick={() => admit('preview', authority, () => preview.mutate(authority))}>{preview.isPending ? 'Loading…' : 'Preview payload'}</button><RoleControl minimum="ANALYST"><button type="button" className="danger" disabled={label.isPending} aria-label={`Mark C2 ${flow.flow_id}`} onClick={() => startReview('C2')}>Mark C2</button></RoleControl><RoleControl minimum="ANALYST"><button type="button" className="secondary" disabled={label.isPending} aria-label={`Mark benign ${flow.flow_id}`} onClick={() => startReview('BENIGN')}>Mark benign</button></RoleControl>{flow.current_label?.verdict === 'C2' && <button type="button" className="secondary" disabled={guidance.isPending} aria-label={`탐지 조정 가이드 ${flow.flow_id}`} onClick={() => admit('guidance', authority, () => guidance.mutate(authority))}>{guidance.isPending ? '가이드 계산 중…' : '탐지 조정 가이드'}</button>}</div></td>
+    </tr>
+    {(preview.data || preview.error) && <tr className="expanded-row"><td colSpan={8}><section aria-label={`Payload preview ${flow.flow_id}`} className="payload-preview"><div className="header-actions"><div><strong>Explicit payload preview</strong><small>{preview.data ? `${preview.data.sample_bytes} of ${preview.data.payload_length ?? preview.data.sample_bytes} bytes${preview.data.truncated ? ' (truncated)' : ''}` : 'Preview unavailable'}</small></div><button type="button" className="secondary" onClick={() => preview.reset()}>Close preview</button></div>{preview.error ? <p role="alert" className="error-text">{preview.error.message}</p> : <><p><strong>ASCII</strong></p><pre>{preview.data?.payload_ascii}</pre><p><strong>Hex</strong></p><pre>{preview.data?.payload_hex}</pre></>}</section></td></tr>}
+    {verdict && <tr className="expanded-row"><td colSpan={8}><RoleControl minimum="ANALYST"><form className="flow-review-form" onSubmit={submit}><h3>Record {verdict} verdict</h3><div className="grid"><label>Confidence<select value={confidence} onChange={event => setConfidence(event.target.value as typeof confidence)}><option>CONFIRMED</option><option>HIGH</option><option>MEDIUM</option></select></label><label>Analyst note<textarea value={note} onChange={event => setNote(event.target.value)} maxLength={5000} rows={3} required /></label></div>{verdict === 'C2' && <fieldset><legend>Future detection</legend><label className="check"><input type="checkbox" checked={createSignature} onChange={event => setCreateSignature(event.target.checked)} disabled={!flow.has_payload} />Create payload signature</label>{createSignature && <label>Signature name<input value={signatureName} onChange={event => setSignatureName(event.target.value)} maxLength={200} required /></label>}<p className="muted">Exact payload matches alert at high confidence. Structural matches remain monitor-only and keep protocol, direction, and service-port guards.</p></fieldset>}{label.error && <p role="alert" className="error-text">{label.error.message}</p>}<div className="actions"><button disabled={label.isPending}>{label.isPending ? 'Saving…' : `Save ${verdict} label`}</button><button type="button" className="secondary" onClick={() => setVerdict(undefined)}>Cancel</button></div></form></RoleControl></td></tr>}
+    {(guidance.data || guidance.error) && <tr className="expanded-row"><td colSpan={8}><DetectionGuidancePanel headingId={`detection-guidance-${flow.flow_id}`} guidance={guidance.data} error={guidance.error} reanalyzing={guidedReanalysis.isPending} reanalysisError={guidedReanalysis.error} onReanalyze={() => admit('reanalysis', authority, () => guidedReanalysis.mutate(authority))} onClose={() => guidance.reset()} /></td></tr>}
+    {notice && <tr className="expanded-row"><td colSpan={8}><p role="status">{notice}</p></td></tr>}
+  </Fragment>;
+}
+
+function DetectionGuidancePanel({ headingId, guidance, error, reanalyzing, reanalysisError, onReanalyze, onClose }: { headingId: string; guidance?: DetectionGuidance; error?: Error | null; reanalyzing: boolean; reanalysisError?: Error | null; onReanalyze: () => void; onClose: () => void }) {
+  return <section className="detection-guidance" aria-labelledby={headingId}><div className="header-actions"><div><h3 id={headingId}>탐지 조정 가이드</h3><p className="muted">수동 C2 판정을 동일 분석 데이터에 다시 대입해 실제 탐지 근거와 최소 점수 조정을 계산했습니다.</p></div><button type="button" className="secondary" onClick={onClose}>가이드 닫기</button></div>{error ? <p role="alert" className="error-text">{error.message}</p> : guidance && <><div className="guidance-score"><strong>{guidance.initially_detected ? '최초 분석에서 탐지됨' : '최초 분석 미탐'}</strong><span>현재 {guidance.current_score}점 · 후보 기준 {guidance.minimum_candidate_score}점 · {guidance.score_gap}점 부족</span>{guidance.suppressed_by_policy && <span className="badge critical">정책으로 억제됨</span>}</div><h4>성립한 탐지 조건</h4>{guidance.conditions.length ? <div className="guidance-grid">{guidance.conditions.map(condition => <article key={`${condition.detector}-${condition.evidence_type}`}><strong title={condition.evidence_type}>{evidenceLabel(condition.evidence_type)}</strong><small title={condition.detector}>{detectorLabel(condition.detector)}</small><span>기본 +{condition.contribution} · 적용 +{condition.weighted_contribution}</span><p>{condition.description}</p><div className="evidence-metrics">{Object.entries(condition.metrics).map(([key, value]) => <span key={key} title={key}><b>{metricLabel(key)}</b><span className="metric-output"><MetricValue name={key} value={value}/></span></span>)}</div></article>)}</div> : <p className="muted">현재 설정에서는 이 외부 IP에 대한 탐지 근거가 생성되지 않았습니다. 생성된 페이로드 서명 또는 탐지 조건 완화를 검토해야 합니다.</p>}<h4>점수 조정 내역</h4>{guidance.adjustments.length ? <ul className="adjustments">{guidance.adjustments.map((adjustment, index) => <li key={`${adjustment.kind}-${index}`}><strong className={adjustment.points < 0 ? 'critical' : 'low'}>{adjustment.points > 0 ? '+' : ''}{adjustment.points}</strong><span>{adjustmentLabel(adjustment.kind)} · {adjustment.explanation}</span></li>)}</ul> : <p className="muted">적용된 감점이나 추가 조정이 없습니다.</p>}<h4>권장 변경</h4>{guidance.recommendations.length ? <div className="guidance-recommendations">{guidance.recommendations.map((recommendation, index) => <article key={recommendation.id ?? `${recommendation.kind}-${recommendation.detector ?? index}`}><div className="header-actions"><strong>{recommendation.detector ? detectorLabel(recommendation.detector) : '탐지 정책 검토'}</strong><span className={`badge ${recommendation.risk === 'HIGH' ? 'critical' : 'medium'}`}>오탐 위험 {recommendation.risk}</span></div><p>{recommendation.rationale}</p><small>예상 {recommendation.projected_score}점 · +{recommendation.score_gain}점</small><small>{recommendation.risk_note}</small></article>)}</div> : <p className="muted">현재 설정에서 추가 점수 조정이 필요하지 않습니다.</p>}{guidance.warnings.map(warning => <p className="guidance-warning" key={warning}>주의: {warning}</p>)}<div className="guidance-actions"><RoleControl minimum="ANALYST"><button type="button" disabled={reanalyzing || !guidance.recommendations.some(item => item.kind === 'DETECTOR_WEIGHT' || item.kind === 'MINIMUM_SCORE')} onClick={onReanalyze}>{reanalyzing ? '재분석 생성 중…' : '추천 설정으로 재분석'}</button></RoleControl>{reanalysisError && <p role="alert" className="error-text">{reanalysisError.message}</p>}</div></>}</section>;
+}
