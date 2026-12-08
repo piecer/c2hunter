@@ -9,6 +9,8 @@
 | 변경하려는 책임 | 소유 모듈 | 여기에 넣지 않는 것 |
 |---|---|---|
 | HTTP 조립, route, 인증 연결, 결과 publication | `controller/src/c2hunter_controller/app.py` | 새로운 후보 표현/점수 계산 규칙 |
+| 명시적 application lifespan, 결과 consumer, investigation 수명 연결 | `controller/src/c2hunter_controller/app_lifespan.py` | 임의 hook registry, 서비스/설정 dependency bag, borrowed 저장소 close |
+| 감사 보존 native callback과 retention generation | `controller/src/c2hunter_controller/auth_retention.py` | router handler 등록, 다른 서비스의 종료 정책 |
 | 후보 public projection, TI 요약, workflow 결합/정렬 | `controller/src/c2hunter_controller/candidate_read.py` | HTTP route, provider 호출, 결과 저장/ACK |
 | dashboard 시각·집계·bounded 표현 | `controller/src/c2hunter_controller/dashboard_read.py` | 앱 초기화, 새 capture/analysis 실행 |
 | worker C2 후보 cap/metadata 검증/안정 ID | `controller/src/c2hunter_controller/c2_result_admission.py` | repository write, job 전환, queue ACK |
@@ -16,6 +18,7 @@
 | Controller/Worker C2 진입점 | `controller/src/c2hunter_controller/jobs.py`, `sensor/worker/src/c2hunter_worker/analysis.py` | 공통 flow 변환/옵션 계산의 복제 |
 | Enrichment pool/future/capacity/background repository 소유 | `controller/src/c2hunter_controller/candidate_enrichment_runtime.py` | provider 정책, management 등록, primary repository 종료 |
 | Detector weight preset 저장 도메인 | `controller/src/c2hunter_controller/_detector_preset_storage.py` | schema 변경, generic CRUD, 다른 도메인의 transaction 소유 |
+| 후보 판단/조치/TI/MISP 이력, claim, workflow 집계 | `controller/src/c2hunter_controller/_candidate_workflow_storage.py` | 후보 결과 replacement/page/ref, publication, provider 실행, 새 transaction 정책 |
 | 분석용 도메인 값/프로토콜 | `analysis/src/c2hunter_analysis/domain.py` | FastAPI/Pydantic/저장소 구현 |
 | detector registry와 공통 실행 순서 | `analysis/src/c2hunter_analysis/detectors.py` | 추출된 beacon family의 재구현 |
 | evidence 생성/그룹·역할 helper | `analysis/src/c2hunter_analysis/_detector_common.py` | registry 역참조, transport |
@@ -37,7 +40,8 @@ Controller app
   └─ c2_result_admission → analysis.candidate_selection
 Controller jobs / Worker analysis → analysis.c2_input → analysis.domain
 Controller app → candidate_enrichment_runtime
-Repository facades → _detector_preset_storage
+Controller app → app_lifespan → auth_retention / candidate_enrichment_runtime
+Repository facades → _detector_preset_storage / _candidate_workflow_storage
 
 Analysis detector registry
   ├─ detector_beacons → _detector_common → domain / tcp_sessions
@@ -88,19 +92,53 @@ Web App → FlowReview.JobFlowReviewPanel
 
 ### 자원과 트랜잭션 소유권
 
+- `FastAPI(lifespan=controller_lifespan)`은 router include 전에 설정한다. framework의 child
+  lifespan/state 합성을 유지하고, legacy startup/shutdown 리스트를 다시 실행하지 않는다.
+  `app.state.lifecycle`은 고정된 여섯 종류의 owner를 조립한다. HTTP/provider 구성은 app에 둔다.
+- 시작은 local AI → investigation → local analysis → ordinary consumer → retention first pass,
+  종료는 retention → local AI → investigation → baseline → local analysis → result owner 순서다.
+  단순 LIFO로 바꾸지 않는다. 시작 실패에서도 이미 획득/시도한 자원과 constructor-owned 자원의
+  정리를 수행하며, investigation의 partial-start close를 중복 호출하지 않는다.
+- controller-owned teardown만 하나의 shielded task로 기다린다. 임의 included-router context를
+  다른 task로 이동하지 않는다. 첫 시작/본문/취소 예외를 보존하고, cleanup 오류를 성공으로
+  숨기지 않는다. 정리 실패로 quiescence가 불명확한 후속 owner는 reachable 상태로 유지한다.
+- `AuditRetentionLifecycle`은 entry가 사용하는 정확한 generation을 반환한다. 오래된 context가
+  나중에 만들어진 retention owner를 닫지 않는다. 시작 취소 중 후속 취소/진단 오류는 첫
+  `CancelledError`를 대체하지 않고 cause로 남긴다. 반복 retention context 지원을 전체
+  production application의 restart 보장으로 해석하지 않는다.
 - Enrichment의 active/retired pool과 semaphore 세대, futures, background repository는
-  runtime owner가 관리한다. app는 정책 선택과 provider 처리를 유지한다. old future는
-  자신이 얻은 semaphore를 반환하며, borrowed primary repository는 닫지 않는다.
+  runtime owner가 관리한다. app는 정책 선택과 provider 처리를 유지한다. ticket은 원래
+  세대의 permit을 한 번만 반환하며, borrowed primary repository는 닫지 않는다.
 - 종료는 admission fence/cancel, 기존 shared request gate/result consumer 정지, pools drain,
   worker repository close의 기존 순서를 따른다. callback 등록/cancel과 drain을 소유권 lock
   안으로 옮기지 않는다. 이는 임의 provider를 강제 중단하거나 bounded shutdown을 보장하지 않는다.
-- 소스 검토상 기존 pool capture와 submit 사이에 reconfigure가 끼어들 수 있으며, submit 실패의
-  permit/pending 복구 정책은 이번 추출에서 바꾸지 않았다. 종료 시 첫 repository close 오류가
-  뒤의 close를 중단하는 동작도 남아 있다. 두 항목은 별도 실패 정책이 필요한 잔여 범위이며,
-  이 작업에서 실제 운영 장애로 재현되거나 해결된 것으로 계산하지 않는다.
+- Enrichment generation은 pending 저장 후 선택한다. native submit 전에 ticket을 등록하고,
+  drain은 pre-fence admission·callback 설치·finalizer가 끝나기 전 완료를 반환하지 않는다.
+  submit이 enqueue 후 실패해도 aborted wrapper는 provider를 실행하지 않는다. 실패한 세대는
+  fence하며 자동 재제출하지 않는다. 명시적 설정 변경으로 같은 크기의 새 세대를 만들 수 있다.
+- 설정 변경은 같은 app 안에서 prepare → versioned CAS-save → publish를 직렬화한다.
+  factory 실패는 저장 전에 발생하고, CAS/save 실패의 staging cleanup이 원래 오류를 가리지 않는다.
+  publish 뒤 old pool retirement 실패를 이유로 이미 저장한 설정을 되돌리지 않는다.
+- `stop()`은 ordinary cancellation/rejection 오류를 기록하고 나머지 취소를 시도한다.
+  caller는 이후 gate/consumer를 정지하고 반드시 `drain()`까지 호출한다. drain은 모든 pool
+  join을 시도하되 quiescence가 불명확하면 worker repository를 닫지 않는다. 확인된 뒤에는
+  각 소유 repository close를 한 번씩 시도하고, 첫 오류를 보존한 채 다른 close도 수행한다.
+  `failure()`/`failures()`는 읽어도 지워지지 않는 내부 진단이며 새 HTTP 응답 필드가 아니다.
+  완료 조건은 native join 전후에 모두 확인한다. join 중 기존 ticket에 들어온 취소의
+  error publication이 끝나기 전에 성공을 반환하지 않는다.
+- `wait()`는 returned Future snapshot 대기이지 durable 성공이나 teardown 완료가 아니다.
+  worker persistence 복구, commit 응답 유실, cross-process 설정 동기화, crash recovery,
+  세대/진단 history의 전역 상한과 전체 종료 시간 상한은 별도 계약이다.
 - preset facade는 기존 lock/connection capture 경계를 유지한다. storage helper로 옮겼다는
   이유로 SQLite에 새 BEGIN/commit을 넣거나 PostgreSQL nested audit에 commit을 부여하지 않는다.
   `_serialize`, `_json`, `_audit`, get/list는 기존 call-time lookup을 유지한다.
+- 후보 workflow facade는 원래 lock/connection context를 소유하고 helper는 이를 빌린다.
+  PostgreSQL의 job-first → candidate lock → owner 재조회와 `_shared_cursor`의 borrowed
+  transaction 판정을 바꾸지 않는다. read/audit helper가 caller의 transaction을 완료하면 안 된다.
+- Memory의 nested merge와 SQL의 replacement, history 정렬, Python/PG의 malformed verdict
+  판정은 같은 정책으로 정규화하지 않는다. workflow 집계의 PG SQL을 전체 history hydration으로
+  바꾸지 않는다. SQLite MISP claim 오류는 기존처럼 caller rollback이 필요하며, 순수 추출을
+  이 경로의 자동 복구로 설명하지 않는다.
 
 ### Web 이력과 비동기 작업
 
@@ -145,11 +183,31 @@ Go 연동 시험은 offline producer 검증을 위해 `GOTOOLCHAIN=local`을 사
 # Enrichment owner와 preset 저장 도메인
 .venv/bin/pytest -q \
   controller/tests/test_candidate_enrichment_runtime.py \
+  controller/tests/test_candidate_enrichment_failures.py \
+  controller/tests/test_candidate_enrichment_completion.py \
   controller/tests/test_detector_preset_storage.py
+
+# 명시적 수명 조립, 첫 취소 보존 및 실제 ASGI/router 연결
+.venv/bin/pytest -q \
+  controller/tests/test_app_lifespan.py \
+  controller/tests/test_app_lifespan_integration.py \
+  controller/tests/test_account_auth_retention_runtime.py \
+  controller/tests/test_account_auth_retention_lifespan.py \
+  controller/tests/test_ai_investigation_supervisor_start_ownership.py
+
+# 후보 workflow domain과 기존 reader/parent fencing
+.venv/bin/pytest -q \
+  controller/tests/test_candidate_workflow_extraction.py \
+  controller/tests/test_candidate_workflow_storage.py \
+  controller/tests/test_candidate_fencing.py \
+  controller/tests/test_sqlite_candidate_reader_visibility.py
 
 # 운영 DB가 아닌 명시적으로 준비한 private PostgreSQL에서만 실행
 # C2H_TEST_OWNED_POSTGRES_DSN="$OWNED_DSN" .venv/bin/pytest -q \
 #   controller/tests/test_detector_preset_postgres.py
+# 같은 private DSN에서 controller/tests/test_candidate_workflow_postgres.py도 실행한다.
+# 기존 publication/fencing PG 시험은 동일 소유 DB의 {"dsn": ...} 파일을 H2H3_PG_FIXTURE로 받는다.
+# fixture 미설정 skip이나 driver double을 실제 PostgreSQL 검증으로 세지 않는다.
 
 # Web 독립 페이지와 실제 App의 navigation 경계
 npm --prefix web run test:unit -- \
@@ -214,6 +272,8 @@ Web route 추출은 `npm --prefix web run test:e2e -- e2e/view-navigation.spec.t
 
 2차 구체화 범위와 검증 항목은
 [2차 실행 계획](../.hermes/plans/2026-12-08_135811-maintainability-phase2.md)에 기록한다.
-저장 도메인 분리는 detector preset부터 적용한다. 나머지 repository 도메인,
-전체 lifespan registry 재작성, retired generation의 전역 capacity/실패 recovery 정책은
-별도 계약이 필요한 후속 과제다. 소유권 추출을 기존의 모든 동시성 문제 해결로 표현하지 않는다.
+candidate-workflow 저장 책임, 명시적 lifespan, enrichment 실패 보정의 범위는
+[3차 실행 계획](../.hermes/plans/2026-12-08_174249-maintainability-phase3.md)에 기록한다.
+나머지 후보 결과/page/ref·job publication·capture/artifact·sensor 저장 도메인 분리,
+전역 generation/capacity 상한과 worker persistence/crash 복구는 별도 계약이 필요한 후속 과제다.
+소유권 추출이나 일부 실패 보정을 기존의 모든 동시성 문제 해결로 표현하지 않는다.
