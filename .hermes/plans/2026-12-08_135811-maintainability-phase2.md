@@ -219,3 +219,7 @@ retired pool 제출 실패와 첫 worker-repository close 오류의 후속 close
 상세 명령 출력/해시/DB cleanup receipt는 작업 당시 scratch 경로
 `/home/piecer/.hermes/cache/scratch/c2h-maint-p2-dpc4hr7a/`에 저장했다.
 이 경로는 임시 검증 증거이며 영구 보관이나 운영 배포 증거로 간주하지 않는다.
+
+PR #24 병합 이후의 저장 도메인/lifespan/실패 처리 후속 작업은
+[3차 실행 계획](2026-12-08_174249-maintainability-phase3.md)에서 추적한다.
+위 결과와 잔여 제약은 2차 검증 당시의 기록이다.
