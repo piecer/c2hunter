@@ -2,6 +2,11 @@ import { Fragment, FormEvent, ReactNode, useCallback, useEffect, useLayoutEffect
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { api, ApiError } from './api';
+import AnalysisHistory from './AnalysisHistory';
+import { terminalStatuses, type Job } from './analysis';
+import AsyncState from './AsyncState';
+import { items, type List, type Page, type WorkflowCounts } from './listData';
+import { fmt, formatBytes } from './viewFormatting';
 import CandidateQueuePreview from './CandidateQueuePreview';
 import CandidateQueueTI from './CandidateQueueTI';
 import { useCandidateQueueReturn, useCandidateQueueSelection } from './useCandidateQueueSelection';
@@ -18,8 +23,8 @@ import { JobInvestigationEntry } from './JobInvestigationPanel';
 import NetworkAIInterpretation from './NetworkAIInterpretation';
 import AppJobDetailOwner from './AppJobDetailOwner';
 import NetworkSourceCapability from './NetworkSourceCapability';
-import NetworkAnomalyPanel, { type NetworkAnomalyReport } from './NetworkAnomalyPanel';
-import DDoSAttackPanel, { type DDoSAttackReport } from './DDoSAttackPanel';
+import NetworkAnomalyPanel from './NetworkAnomalyPanel';
+import DDoSAttackPanel from './DDoSAttackPanel';
 import { useDDoSSubmission } from './useDDoSSubmission';
 import { usePcapSubmission, type PcapInvocation } from './usePcapSubmission';
 import DDoSNormalReference from './DDoSNormalReference';
@@ -56,11 +61,6 @@ import { usePolicyPage } from './usePolicyPage';
 import PolicyDeletionOwner from './PolicyDeletionOwner';
 import { usePolicyDeletion } from './policyDeleteContext';
 
-type WorkflowCounts = { needs_review: number; in_review: number; action_required: number; action_in_progress: number; action_completed: number; false_positive: number; done: number };
-type Page<T> = { items: T[]; page?: number; page_size?: number; total?: number; workflow_counts?: WorkflowCounts };
-type List<T> = Page<T> | T[];
-const items = <T,>(value?: List<T>) => Array.isArray(value) ? value : value?.items ?? [];
-const fmt = (value?: string) => value ? new Date(value).toLocaleString() : 'Not reported';
 const localDateTimeValue = (value: Date) => {
   const local = new Date(value.getTime() - value.getTimezoneOffset() * 60_000);
   return local.toISOString().slice(0, 16);
@@ -71,12 +71,6 @@ const nextLocalMinuteValue = (value: Date) => {
   nextMinute.setMinutes(nextMinute.getMinutes() + 1);
   return localDateTimeValue(nextMinute);
 };
-const formatBytes = (value?: number) => {
-  if (value === undefined) return 'Unknown size';
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`;
-  return `${(value / (1024 * 1024)).toFixed(1)} MiB`;
-};
 
 type CaptureSource = { interface: string; name?: string; direction: string; bpf_filter: string; enabled: boolean; store_pcap?: boolean; status?: string; received_packets?: number; dropped_packets?: number; last_error?: string };
 type SensorConfiguration = { version?: number; capture_sources: CaptureSource[]; internal_networks: string[] };
@@ -84,10 +78,6 @@ type Sensor = { sensor_id: string; name: string; status?: string; derived_status
 type Enrollment = { id?: string; enrollment_id?: string; name: string; status: 'PENDING' | 'CLAIMED' | 'EXPIRED' | 'REVOKED'; expires_at: string; created_at?: string; claimed_at?: string; revoked_at?: string; sensor_id?: string };
 type EnrollmentSecret = { enrollment_token: string; install_command: string; expires_at: string };
 type SensorPCAP = { id: string; sensor_id: string; sensor_name?: string; analysis_job_id?: string | null; filename: string; size_bytes: number; sha256: string; uploaded_at: string };
-type JobSource = { filename?: string; capture_format?: string; size_bytes?: number; sha256?: string; packet_bytes_retained?: boolean; captured_packet_count?: number; parsed_packet_count?: number; skipped_packet_count?: number; link_types?: number[] };
-type JobTransition = { from_status?: string; to_status: string; occurred_at?: string; reason?: string };
-type JobProcessing = { phase: string; phase_started_at?: string; updated_at?: string; attempt?: number };
-type Job = { traffic_selection?: unknown; candidate_selection?: { limit: number; eligible_count: number; selected_count: number; omitted_count: number; truncated: boolean }; network_anomaly?: NetworkAnomalyReport; ddos_attack?: DDoSAttackReport; ddos_attack_summary?: Record<string, unknown>; id: string; dataset_id?: string; parent_job_id?: string; name: string; description?: string; status: string; mode?: string; source_type?: string; source?: JobSource; processing?: JobProcessing; created_at?: string; updated_at?: string; completed_at?: string; start_time?: string; end_time?: string; sensor_ids?: string[]; internal_networks?: string[]; capture?: Record<string, unknown>; analysis?: Record<string, unknown>; transitions?: JobTransition[]; progress_percent?: number; packet_count?: number; flow_count?: number; candidate_count?: number; warnings?: string[]; error_code?: string };
 type Evidence = { type: string; detector?: string; version?: string; raw_score?: number; contribution?: number; score?: number; description?: string; hosts?: string[]; sensors?: string[]; first_seen?: string; last_seen?: string; metrics?: Record<string, unknown>; confidence?: number; warnings?: string[] };
 type ScoreAdjustment = { kind: string; points: number; explanation: string };
 type TrafficBucket = { start: string; packets: number; bytes: number; flows: number };
@@ -282,7 +272,6 @@ const idempotencyKey = () => {
   const randomPart = globalThis.crypto?.randomUUID?.() ?? `${idempotencySequence}-${Math.random().toString(36).slice(2)}`;
   return `${Date.now()}-${randomPart}`;
 };
-const terminalStatuses = new Set(['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'CANCELLED']);
 const strings = (value?: string[]) => Array.isArray(value) ? value : [];
 const numbers = (value?: number[]) => Array.isArray(value) ? value : [];
 const candidateHosts = (candidate: Candidate) => strings(candidate.internal_hosts ?? candidate.hosts);
@@ -334,13 +323,6 @@ function DetectorWeightFields({ weights, setWeights, applyDefault = true, enable
     if (preset) setWeights(normalizedDetectorWeights(preset.detector_weights));
   };
   return <fieldset className="detector-weights">{isExplicit && <input type="hidden" name="detector_weights_explicit" value="true"/>}<legend>탐지 점수 가중치</legend><p className="muted">0은 점수 반영 안 함, 1은 기본값, 2는 두 배 반영을 뜻합니다. 탐지 근거는 감사 목적으로 계속 표시됩니다.</p>{presets.error && <p aria-live="polite" className="error-text">프리셋 불러오기 실패: {presets.error.message}</p>}<div className="grid"><label>저장된 탐지 가중치 프리셋<select value={selectedPreset} onChange={event => selectPreset(event.target.value)}><option value="">사용자 지정 가중치</option>{items(presets.data).map(preset => <option key={preset.id} value={preset.id}>{preset.name}{preset.is_default ? ' (기본)' : ''}</option>)}</select></label><label>새 프리셋 이름<input value={presetName} maxLength={200} onChange={event => setPresetName(event.target.value)}/></label><label className="check"><input type="checkbox" checked={saveAsDefault} onChange={event => setSaveAsDefault(event.target.checked)}/>기본 프리셋으로 저장</label></div><div className="actions"><button type="button" className="secondary" onClick={() => { markExplicit(); setSelectedPreset(''); setWeights({ ...defaultDetectorWeights }); }}>탐지 가중치 초기화</button><button type="button" className="secondary" onClick={() => { markExplicit(); setSelectedPreset(''); setWeights({ ...serviceNoiseDetectorWeights }); }}>대형 서비스 노이즈 줄이기</button><RoleControl minimum="ADMIN"><button type="button" className="secondary" disabled={!presetName.trim() || savePreset.isPending} onClick={() => savePreset.mutate({ name: presetName.trim(), detector_weights: weights, set_as_default: saveAsDefault })}>현재 가중치 저장</button></RoleControl><RoleControl minimum="ADMIN"><button type="button" className="secondary" disabled={!selectedPreset || setDefaultPreset.isPending} onClick={() => setDefaultPreset.mutate(selectedPreset)}>선택 프리셋을 기본값으로</button></RoleControl></div>{(savePreset.error || setDefaultPreset.error) && <p role="alert" className="error-text">{(savePreset.error || setDefaultPreset.error)?.message}</p>}<div className="weight-grid">{detectorDefinitions.map(([name, label, description]) => <label key={name}><span>{label}<small>{description}</small></span><input name={`weight_${name}`} aria-label={`${label} 가중치`} type="number" min="0" max="2" step="0.05" value={weights[name] ?? 1} onChange={event => { markExplicit(); setSelectedPreset(''); setWeights({ ...weights, [name]: Number(event.target.value) }); }}/></label>)}</div></fieldset>;
-}
-
-function AsyncState<T>({ query, children, empty }: { query: ReturnType<typeof useQuery<T, Error>>; children: (data: T) => ReactNode; empty?: (data: T) => boolean }) {
-  if (query.isLoading) return <div className="state state-card loading" role="status" aria-live="polite"><span className="spinner"/><span><strong>데이터를 불러오는 중입니다</strong><small>최신 운영 정보를 확인하고 있습니다.</small></span></div>;
-  if (query.isError) return <div className="state state-card error" role="alert"><span className="state-icon" aria-hidden="true">!</span><span><strong>데이터를 불러오지 못했습니다</strong><small>{query.error.message}</small></span><button type="button" onClick={() => query.refetch()}>다시 시도</button></div>;
-  if (query.data && empty?.(query.data)) return <div className="state state-card empty"><span className="state-icon" aria-hidden="true">—</span><span><strong>표시할 데이터가 없습니다</strong><small>새 데이터가 수집되면 이 화면에 표시됩니다.</small></span></div>;
-  return query.data ? <>{children(query.data)}</> : null;
 }
 
 function Shell({ children }: { children: ReactNode }) {
@@ -657,80 +639,6 @@ function ExternalSensorConfiguration({ sensor, sensorId }: { sensor: Sensor; sen
   const credential = useMutation({ mutationFn: (action: 'rotate' | 'revoke') => api.post(action === 'rotate' ? `/sensors/${sensorId}/credentials/rotate` : `/sensors/${sensorId}/revoke`), onSuccess: () => setConfirming(undefined) });
   const conflict = draft.error && 'status' in draft.error && draft.error.status === 409;
   return <><section className="panel form"><h2>Desired configuration</h2><p className="muted">Configuration version {draft.config_version || 'unknown'}</p><RoleControl minimum="ADMIN"><button type="button" disabled={!draft.available} onClick={() => setEditing(value => !value)}>{editing ? 'Close desired configuration' : 'Edit desired configuration'}</button></RoleControl>{!draft.available && <div role="alert" className="error-text"><p>{draft.error?.message}</p><Link to="/sensors">Return to sensors to resolve a retained draft</Link></div>}{draft.pending && <p role="status">Saving configuration…</p>}{draft.saved && <p role="status">Configuration saved.</p>}{editing && draft.available && <RoleControl minimum="ADMIN"><form onSubmit={event => { event.preventDefault(); void draft.save(); }}><fieldset disabled={draft.pending}><SourceRows prefix="Desired" sources={sources} setSources={setSources}/><button disabled={sources.length >= 128} type="button" className="secondary" onClick={() => setSources([...sources, newSource()])}>Add desired interface</button><CidrRows prefix="Desired" networks={networks} setNetworks={setNetworks}/><button disabled={networks.length >= 1024} type="button" className="secondary" onClick={() => setNetworks([...networks, ''])}>Add desired internal network</button>{draft.error && <div role="alert" className="error-text"><strong>{conflict ? 'Configuration conflict' : 'Unable to save configuration'}</strong><p>{draft.error.message}</p></div>}<p className="muted">Reload replaces this draft with the latest server configuration and discards unsaved changes only after a successful response.</p><button type="button" onClick={() => void draft.reload()}>Reload latest configuration</button><button disabled={draft.pending}>{draft.pending ? 'Saving…' : 'Save configuration'}</button></fieldset></form></RoleControl>}</section><section className="panel danger-zone"><h2>Sensor credentials</h2><p>Rotating replaces the credential; revoking disconnects the sensor.</p><div className="actions"><RoleControl minimum="ADMIN"><button type="button" className="secondary" onClick={() => setConfirming('Rotate')}>Rotate credential</button></RoleControl><RoleControl minimum="ADMIN"><button type="button" className="danger" onClick={() => setConfirming('Revoke')}>Revoke credential</button></RoleControl></div>{credential.error && <p role="alert">{credential.error.message}</p>}</section>{confirming && <Confirmation action={confirming} pending={credential.isPending} close={() => setConfirming(undefined)} confirm={() => credential.mutate(confirming.toLowerCase() as 'rotate' | 'revoke')}/>}</>;
-}
-
-function AnalysisResult({ job }: { job: Job }) {
-  const module = job.analysis?.module ?? 'c2';
-  const network = module === 'network_anomaly';
-  const warnings = [...(job.warnings ?? []), ...(network ? job.network_anomaly?.warnings ?? [] : [])];
-  const warning = warnings.length ? <small className="warning">{warnings.join(' · ')}</small> : null;
-  if (network || module === 'ddos_attack') {
-    const summary = network ? job.network_anomaly?.summary : job.ddos_attack_summary;
-    const label = network ? 'Network' : 'DDoS';
-    const detailAvailability = !network && <small className="warning">DDoS detail limits unavailable in this list (truncation, lower bounds, report warnings). Open the analysis name for the full report.</small>;
-    if (!summary) return <><strong>{label} summary unavailable</strong>{detailAvailability}{warning}</>;
-    const count = summary[network ? 'issue_count' : 'finding_count'];
-    return <><strong>{typeof count === 'number' ? count : 'Unavailable'}</strong> {label} {network ? 'issues' : 'findings'}
-      <small>{typeof summary.verdict === 'string' ? summary.verdict : 'Verdict unavailable'}{!network && <> · {typeof summary.confidence === 'string' ? summary.confidence : 'Unavailable'} confidence</>}</small>
-      {summary.coverage_complete !== true && <small className="warning">{summary.coverage_complete === false ? 'Coverage incomplete' : 'Coverage unavailable'}</small>}
-      {summary.truncated === true && <small className="warning">Truncated</small>}
-      {summary.counts_are_lower_bounds === true && <small className="warning">Counts are lower bounds</small>}
-      {detailAvailability}{warning}</>;
-  }
-  return <><small>C2</small><strong>{job.candidate_count ?? 'Unavailable'}</strong> candidates<small>{job.packet_count ?? 'Unavailable'} packets · {job.flow_count ?? 'Unavailable'} flows</small>{warning}</>;
-}
-
-const historyStatuses = ['CREATED', 'WAITING_FOR_SENSOR', 'CAPTURING', 'UPLOADING', 'INGESTING', 'ANALYZING', 'COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'CANCELLED'];
-const historySorts = ['-created_at', 'created_at', '-updated_at', 'updated_at', 'name', '-name', 'status', '-status', 'source_type', '-source_type'];
-type HistoryListState = { page: number; search: string; status: string; source: string; sort: string };
-function readHistoryList(params: URLSearchParams): HistoryListState {
-  return { page: listPage(params), search: params.get('search') ?? '', status: listEnum(params, 'status', ['', ...historyStatuses]), source: listEnum(params, 'source_type', ['', 'SENSOR_CAPTURE', 'PCAP_UPLOAD']), sort: listEnum(params, 'sort', historySorts, '-created_at') };
-}
-function writeHistoryList(value: HistoryListState): URLSearchParams {
-  const params = new URLSearchParams();
-  if (value.page !== 1) params.set('page', String(value.page));
-  if (value.search) params.set('search', value.search);
-  if (value.status) params.set('status', value.status);
-  if (value.source) params.set('source_type', value.source);
-  if (value.sort !== '-created_at') params.set('sort', value.sort);
-  return params;
-}
-
-function AnalysisHistory() {
-  const client = useQueryClient();
-  const navigation = useResultSelection(readHistoryList, writeHistoryList);
-  const applied = navigation.value;
-  const valid = navigation.unique && Number.isSafeInteger(applied.page) && applied.page > 0
-    && ![applied.status, applied.source, applied.sort].includes('!invalid') && applied.search.length <= 200;
-  const [draftState, setDraftState] = useState({ signature: navigation.signature, value: applied });
-  if (draftState.signature !== navigation.signature) setDraftState({ signature: navigation.signature, value: applied });
-  const draft = draftState.signature === navigation.signature ? draftState.value : applied;
-  const setDraft = (value: HistoryListState) => setDraftState({ signature: navigation.signature, value });
-  const [editing, setEditing] = useState<{ job: Job; name: string; description: string }>();
-  const [deleting, setDeleting] = useState<Job>();
-  const parameters = new URLSearchParams({ page: String(applied.page), page_size: '50', sort: applied.sort });
-  if (applied.search) parameters.set('search', applied.search);
-  if (applied.status) parameters.set('status', applied.status);
-  if (applied.source) parameters.set('source_type', applied.source);
-  const query = useQuery<Page<Job>, Error>({
-    queryKey: ['analysis-history', navigation.signature],
-    enabled: valid,
-    queryFn: () => api.get(`/analysis-jobs?${parameters.toString()}`),
-  });
-  const listReturn = useListReturn(valid && !query.isPending, 'history-list-heading', query.data);
-  const update = useMutation<Job, Error, { id: string; name: string; description: string }>({
-    mutationFn: value => api.patch(`/analysis-jobs/${encodeURIComponent(value.id)}`, { name: value.name, description: value.description }),
-    onSuccess: () => { setEditing(undefined); client.invalidateQueries({ queryKey: ['analysis-history'] }); },
-  });
-  const remove = useMutation<void, Error, string>({
-    mutationFn: id => api.delete<void>(`/analysis-jobs/${encodeURIComponent(id)}`),
-    onSuccess: () => { setDeleting(undefined); client.invalidateQueries({ queryKey: ['analysis-history'] }); },
-  });
-  const submitEdit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (editing) update.mutate({ id: editing.job.id, name: editing.name, description: editing.description });
-  };
-  return <><header className="header-actions"><div><p className="eyebrow">INVESTIGATION ARCHIVE</p><h1 {...listReturn.headingProps}>Analysis history</h1><p className="muted">Review, rename, annotate, or remove completed investigations. Captured evidence and detector settings remain immutable.</p></div><div className="actions">{hasRole('ANALYST') && <Link className="button-link secondary-link" to="/analyses/upload">Upload PCAP</Link>}{hasRole('ANALYST') && <Link className="button-link" to="/analyses/new">New analysis</Link>}</div></header><form className="panel history-filters" onSubmit={event => { event.preventDefault(); navigation.apply({ ...draft, search: draft.search.trim(), page: 1 }); }}><label>Search<input maxLength={200} value={draft.search} onChange={event => setDraft({ ...draft, search: event.target.value })} placeholder="Name or analyst note" /></label><label>Status<select value={draft.status} onChange={event => setDraft({ ...draft, status: event.target.value })}><option value="">All statuses</option>{historyStatuses.map(value => <option key={value}>{value}</option>)}</select></label><label>Source<select value={draft.source} onChange={event => setDraft({ ...draft, source: event.target.value })}><option value="">All sources</option><option value="SENSOR_CAPTURE">Sensor capture</option><option value="PCAP_UPLOAD">PCAP upload</option></select></label><label>Sort analyses<select value={draft.sort} onChange={event => setDraft({ ...draft, sort: event.target.value })}>{historySorts.map(value => <option key={value}>{value}</option>)}</select></label><button>Apply history filters</button></form>{!valid ? <p role="alert">Invalid list filters. Correct the filters and apply again.</p> : <AsyncState query={query} empty={data => items(data).length === 0}>{data => <div className="table-wrap"><table aria-label="Analysis history"><thead><tr><th>Analysis</th><th>Source</th><th>Status</th><th>Observed range</th><th>Created</th><th>Results</th><th>Manage</th></tr></thead><tbody>{items(data).map(job => <tr key={job.id}><td><Link {...listReturn.linkProps(job.id)} to={`/analyses/${encodeURIComponent(job.id)}`}>{job.name}</Link><small>{job.description || job.id}</small></td><td>{job.source_type === 'PCAP_UPLOAD' ? <><strong>PCAP upload</strong><small>{job.source?.filename} · {formatBytes(job.source?.size_bytes)}</small></> : <><strong>{job.mode === 'HISTORICAL' ? 'Historical sensors' : 'Live sensors'}</strong><small>{job.sensor_ids?.length ?? 0} sensor(s)</small></>}</td><td><span className={`badge ${job.status.toLowerCase()}`}>{job.status}</span></td><td>{fmt(job.start_time)}<small>to {fmt(job.end_time)}</small></td><td>{fmt(job.created_at)}</td><td><AnalysisResult job={job}/></td><td><div className="row-actions"><RoleControl minimum="ANALYST"><button type="button" className="secondary" aria-label={`Edit ${job.name}`} onClick={() => setEditing({ job, name: job.name, description: job.description ?? '' })}>Edit</button></RoleControl><RoleControl minimum="ANALYST"><button type="button" className="danger" aria-label={`Delete ${job.name}`} disabled={!terminalStatuses.has(job.status)} title={terminalStatuses.has(job.status) ? 'Delete analysis' : 'Only terminal analyses can be deleted'} onClick={() => setDeleting(job)}>Delete</button></RoleControl></div></td></tr>)}</tbody></table></div>}</AsyncState>}{valid && query.data && !Array.isArray(query.data) && query.data.total !== undefined && query.data.page !== undefined && query.data.page_size !== undefined && <div className="pagination"><span>Analyses {query.data.items.length ? (query.data.page - 1) * query.data.page_size + 1 : 0}–{query.data.items.length ? Math.min(query.data.page * query.data.page_size, query.data.total) : 0} of {query.data.total}</span><div className="row-actions"><button type="button" className="secondary" disabled={query.data.page <= 1} onClick={() => navigation.apply({ ...applied, page: Math.max(1, query.data!.page! - 1) })}>Previous analyses</button><button type="button" className="secondary" disabled={query.data.page * query.data.page_size >= query.data.total} onClick={() => navigation.apply({ ...applied, page: query.data!.page! + 1 })}>Next analyses</button></div></div>}{editing && <div className="dialog-backdrop"><RoleControl minimum="ANALYST"><form className="panel dialog form" role="dialog" aria-modal="true" aria-labelledby="edit-analysis-title" onSubmit={submitEdit}><h2 id="edit-analysis-title">Edit analysis metadata</h2><p className="muted">Results, source packets, time range, and detector settings cannot be changed. Create a reanalysis to change detection parameters.</p><label>Analysis name<input value={editing.name} maxLength={200} onChange={event => setEditing({ ...editing, name: event.target.value })} required /></label><label>Analyst note<textarea value={editing.description} maxLength={5000} rows={5} onChange={event => setEditing({ ...editing, description: event.target.value })} /></label>{update.error && <p role="alert" className="error-text">{update.error.message}</p>}<div className="actions"><button disabled={update.isPending}>{update.isPending ? 'Saving…' : 'Save changes'}</button><button type="button" className="secondary" onClick={() => setEditing(undefined)}>Cancel</button></div></form></RoleControl></div>}{deleting && <div className="dialog-backdrop"><section className="panel dialog" role="dialog" aria-modal="true" aria-labelledby="delete-analysis-title"><h2 id="delete-analysis-title">Delete analysis</h2><p>Delete <strong>{deleting.name}</strong>, its candidates, and generated PCAP exports? This action cannot be undone.</p>{remove.error && <p role="alert" className="error-text">{remove.error.message}</p>}<div className="actions"><button type="button" className="danger" disabled={remove.isPending} onClick={() => remove.mutate(deleting.id)}>{remove.isPending ? 'Deleting…' : 'Delete permanently'}</button><button type="button" className="secondary" onClick={() => setDeleting(undefined)}>Cancel</button></div></section></div>}</>;
 }
 
 function InputInterpretationLimits({ module }: { module: string }) {
