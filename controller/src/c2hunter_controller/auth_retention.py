@@ -4,15 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 import threading
 from asyncio import wait_for
-from collections.abc import AsyncIterator, Awaitable, Mapping
-from contextlib import asynccontextmanager
-from typing import Any, TypeVar, cast
-
-from fastapi import FastAPI
-from starlette.types import Lifespan
+from collections.abc import Callable
+from typing import TypeVar
 
 from .auth_store import AuthStore
 
@@ -48,8 +43,14 @@ class AuditRetention:
             return
         try:
             await self.first_pass.wait()
-        except asyncio.CancelledError:
-            await self.stop()
+        except asyncio.CancelledError as original:
+            try:
+                await self.stop()
+            except BaseException as cleanup_error:
+                # stop already drains accepted SQL under repeated cancellation.
+                # Preserve this first cancellation, with any later failure attached
+                # rather than letting another cancellation or diagnostic mask it.
+                raise original from cleanup_error
             raise
 
     def _request_stop(self) -> None:
@@ -121,71 +122,43 @@ class AuditRetention:
             self.stopped.set()
 
 
-async def _drain_lifespan_exit(exit_call: Awaitable[bool | None]) -> bool | None:
-    """Own the entire existing teardown, not just retention's first handler."""
-    future = asyncio.ensure_future(exit_call)
-    try:
-        return await asyncio.shield(future)
-    except asyncio.CancelledError:
-        while not future.done():
-            try:
-                await asyncio.shield(future)
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                break
-        if not future.cancelled() and future.exception() is not None:
-            # Cancellation remains primary; retrieve the secondary cleanup error.
-            logger.error("Application teardown failed during audit retention shutdown")
-        raise
+class AuditRetentionLifecycle:
+    """Publish/reuse a single native maintenance owner across client lifespans.
 
+    This owner neither registers hooks nor wraps framework contexts.
+    """
 
-def bind_audit_retention(app: FastAPI, store: AuthStore, retention_days: int) -> None:
-    """Compose retention ownership with the app's existing lifespan and hooks."""
-    owner = AuditRetention(store, retention_days)
-    app.state.auth_retention = owner
-    admission = threading.Lock()
+    def __init__(
+        self,
+        store: AuthStore,
+        retention_days: int,
+        *,
+        publish_owner: Callable[[AuditRetention], None],
+    ) -> None:
+        self._store = store
+        self._retention_days = retention_days
+        self._publish_owner = publish_owner
+        self._admission = threading.Lock()
+        self.owner = AuditRetention(store, retention_days)
+        publish_owner(self.owner)
 
-    async def start() -> None:
-        nonlocal owner
+    async def start(self) -> AuditRetention:
         while True:
-            with admission:
-                previous = owner
+            with self._admission:
+                previous = self.owner
                 if not previous.stopped.is_set():
                     break
                 if previous.task is None or previous.task.done():
-                    owner = AuditRetention(store, retention_days)
-                    app.state.auth_retention = owner
-                    previous = owner
+                    self.owner = AuditRetention(self._store, self._retention_days)
+                    self._publish_owner(self.owner)
+                    previous = self.owner
                     break
-            # A new lifespan may arrive while the previous native pass drains.
-            # Never replace its owner or admit a second pass before retirement.
+            # Never replace a still-draining native callback, even across loops.
             await previous.stop()
         await previous.start()
+        return previous
 
-    async def stop() -> None:
-        with admission:
-            current = owner
+    async def stop(self) -> None:
+        with self._admission:
+            current = self.owner
         await current.stop()
-
-    # Keep legacy direct startup/shutdown callers and cross-loop clients working.
-    # Individual AuditRetention objects remain single-use, including stop-before-start.
-    app.router.add_event_handler("startup", start)
-    app.router.on_shutdown.insert(0, stop)
-    original_lifespan = app.router.lifespan_context
-
-    @asynccontextmanager
-    async def lifespan(application: FastAPI) -> AsyncIterator[Mapping[str, Any] | None]:
-        context = original_lifespan(application)
-        state = await context.__aenter__()
-        try:
-            yield state
-        except BaseException:
-            if not await _drain_lifespan_exit(context.__aexit__(*sys.exc_info())):
-                raise
-        else:
-            await _drain_lifespan_exit(context.__aexit__(None, None, None))
-
-    # Wrap the configured context; do not replace framework dispatch or its handlers.
-    # Starlette types stateful/stateless factories as a union; preserve either state.
-    app.router.lifespan_context = cast(Lifespan[FastAPI], lifespan)

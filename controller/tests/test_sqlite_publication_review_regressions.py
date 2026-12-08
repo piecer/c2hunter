@@ -270,4 +270,4 @@ def test_enrichment_completion_after_parent_delete_never_republishes_candidates(
     assert queue.acked == ["delivery-1", "delivery-1"]
     # Lookup history is intentionally a separate retained ledger, not a candidate writer.
     assert repo.list_candidate_ti_lookups("new")[0]["status"] == "COMPLETED"
-    app.router.on_shutdown[-1]()
+    app.state.lifecycle.results.stop()

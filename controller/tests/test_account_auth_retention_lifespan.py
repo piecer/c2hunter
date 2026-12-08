@@ -2,7 +2,6 @@
 
 import asyncio
 import importlib
-import inspect
 import json
 import threading
 
@@ -16,6 +15,17 @@ store = support.store
 
 def record(tmp_path, name, **values):
     (tmp_path / (name + ".json")).write_text(json.dumps(values, indent=2))
+
+
+def after_owned_teardown(app, callback):
+    """Bind the old last-handler fault to the actual composed teardown tail."""
+    previous = app.state.lifecycle._stop_owners
+
+    async def stop(entry):
+        await previous(entry)
+        await callback()
+
+    app.state.lifecycle._stop_owners = stop
 
 
 @pytest.mark.parametrize("separate_loops", [False, True])
@@ -67,8 +77,7 @@ def test_real_lifespan_shutdown_retires_dependent_executor_without_retry(
 ):
     module = importlib.import_module("c2hunter_controller.auth_retention")
     app = application(store)
-    handler = next(h for h in app.router.on_shutdown if h.__name__ == "stop_result_consumer")
-    executor = inspect.getclosurevars(handler).nonlocals["enrichment_runtime"].executor
+    executor = app.state.lifecycle.results.enrichment.executor
     executor.submit(lambda: None).result(timeout=5)
     entered, release, retired = (threading.Event() for _ in range(3))
     original = store.prune_audit
@@ -128,7 +137,7 @@ def test_real_lifespan_shutdown_retires_dependent_executor_without_retry(
                 await asyncio.gather(exiting, return_exceptions=True)
             # Test-owned cleanup, explicitly NOT part of the single-exit observation.
             if not executor._shutdown:
-                await app.router._shutdown()
+                await app.state.lifecycle.stop()
         observed["cleanup_executor_shutdown"] = executor._shutdown
         observed["cleanup_executor_threads_alive"] = [t.is_alive() for t in executor._threads]
         assert retired.is_set() and app.state.auth_retention.task.done()
@@ -159,7 +168,7 @@ def test_lifespan_exit_owns_later_async_cleanup_under_repeated_cancellation(stor
             if fails:
                 raise failure
 
-        app.router.add_event_handler("shutdown", dependent_close)
+        after_owned_teardown(app, dependent_close)
         lifespan = app.router.lifespan_context(app)
         await lifespan.__aenter__()
         exiting = asyncio.create_task(lifespan.__aexit__(None, None, None))
@@ -190,7 +199,7 @@ def test_lifespan_uncancelled_cleanup_failure_preserves_exception_identity(store
     async def dependent_close():
         raise failure
 
-    app.router.add_event_handler("shutdown", dependent_close)
+    after_owned_teardown(app, dependent_close)
 
     async def run():
         with pytest.raises(RuntimeError) as caught:
@@ -319,8 +328,7 @@ def test_starting_lifespan_cannot_replace_owner_still_draining(store, monkeypatc
 def test_lifespan_body_failure_preserves_exception_and_real_teardown(store):
     app = application(store)
     failure = RuntimeError("lifespan body failure")
-    handler = next(h for h in app.router.on_shutdown if h.__name__ == "stop_result_consumer")
-    executor = inspect.getclosurevars(handler).nonlocals["enrichment_runtime"].executor
+    executor = app.state.lifecycle.results.enrichment.executor
     executor.submit(lambda: None).result(timeout=5)
 
     async def run():

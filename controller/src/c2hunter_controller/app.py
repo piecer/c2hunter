@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import hmac
 import json
@@ -66,15 +65,22 @@ from .ai_queueing import (
 )
 from .allowlist_api import allowlist_router
 from .api_errors import ApiError
+from .app_lifespan import (
+    ControllerLifecycle,
+    InvestigationLifecycle,
+    ResultConsumerRuntime,
+    controller_lifespan,
+)
 from .auth_http import AccountBoundary
 from .auth_http_routes import account_router, auth_error_handler
 from .auth_job_context import current_job_audit
 from .auth_job_runtime import wire_job_audit
 from .auth_models import AuthError
+from .auth_retention import AuditRetention, AuditRetentionLifecycle
 from .auth_runtime import build_auth_store
 from .auth_store import AuthStore
 from .c2_result_admission import admit_c2_result
-from .candidate_enrichment_runtime import CandidateEnrichmentRuntime
+from .candidate_enrichment_runtime import CandidateEnrichmentRuntime, Rejection
 from .candidate_read import (
     _VALID_CANDIDATE_CONFIDENCES as _VALID_CANDIDATE_CONFIDENCES,
 )
@@ -596,7 +602,7 @@ def create_app(
         ai_tasks = RedisAIAnalysisTaskQueue(config.redis_url)
     else:
         ai_tasks = None
-    app = FastAPI(title="C2Hunter Controller", version="0.1.0")
+    app = FastAPI(title="C2Hunter Controller", version="0.1.0", lifespan=controller_lifespan)
     app.include_router(allowlist_router(repo))
     app.include_router(detector_weight_preset_router(repo))
     app.include_router(payload_signature_router(repo))
@@ -609,13 +615,12 @@ def create_app(
     app.state.misp_client = misp
     app.state.ai_analysis_service = ai_service
     app.state.ai_analysis_queue = ai_tasks
+    local_ai_runtime = None
     if local_ai_worker_enabled:
         if ai_service is None or not isinstance(ai_tasks, MemoryAIAnalysisTaskQueue):
             raise ValueError("local AI worker requires enabled AI and a memory task queue")
         local_ai_runtime = LocalAIRuntime(ai_tasks, ai_service)
         app.state.local_ai_runtime = local_ai_runtime
-        app.router.add_event_handler("startup", local_ai_runtime.start)
-        app.router.add_event_handler("shutdown", local_ai_runtime.stop)
 
     from .ai_investigation_http import investigation_path, investigation_router
     from .ai_investigation_worker import InvestigationSupervisor, configured_service
@@ -671,36 +676,15 @@ def create_app(
         # configuration support, NOT a liveness/model-readiness assertion.
         return isinstance(repo, PostgresRepository) and config.redis_url != "memory://"
 
+    investigation_lifecycle = None
     if investigation_runtime is not None:
 
-        async def start_investigation_runtime() -> None:
-            app.state.investigation_drained = False
-            try:
-                investigation_runtime.start()
-            except BaseException:
-                # Failed ASGI startup need not run shutdown handlers. Retain the
-                # owner and report its bounded drain here, not a default True.
-                if investigation_runtime.owns_thread:
-                    # Preserve the primary even if cleanup or its logging fails.
-                    try:
-                        await stop_investigation_runtime()
-                    except BaseException:  # noqa: S110 - logging can mask the primary again
-                        # Keep the owner and last proved drain state for shutdown.
-                        pass
-                else:
-                    app.state.investigation_drained = True  # constructor never returned
-                raise
+        def publish_investigation_drained(drained: bool) -> None:
+            app.state.investigation_drained = drained
 
-        app.router.add_event_handler("startup", start_investigation_runtime)
-
-        async def stop_investigation_runtime() -> None:
-            app.state.investigation_drained = await asyncio.to_thread(
-                investigation_runtime.close, 2.0
-            )
-            if not app.state.investigation_drained:
-                logger.error("Investigation shutdown retains unresolved worker ownership")
-
-        app.router.add_event_handler("shutdown", stop_investigation_runtime)
+        investigation_lifecycle = InvestigationLifecycle(
+            investigation_runtime, publish_drained=publish_investigation_drained
+        )
     app.include_router(
         investigation_router(
             investigation_service,
@@ -934,7 +918,6 @@ def create_app(
         baseline_router(repo, app.state.baseline_transport, app.state.baseline_admission)
     )
     app.include_router(saved_pages_router(repo, app.state.baseline_transport))
-    app.router.add_event_handler("shutdown", app.state.baseline_transport.shutdown)
 
     @app.middleware("http")
     async def security(request: Request, call_next: Any) -> Response:
@@ -2293,14 +2276,12 @@ def create_app(
         repo.save_candidate_ti_lookup(pending_record)
         return pending_record
 
-    def reject_automatic_enrichment(
-        pending_record: dict[str, Any], reason: Literal["capacity", "stopping"]
-    ) -> None:
-        message = (
-            "automatic enrichment queue capacity exceeded"
-            if reason == "capacity"
-            else "automatic enrichment is shutting down"
-        )
+    def reject_automatic_enrichment(pending_record: dict[str, Any], reason: Rejection) -> None:
+        message = {
+            "capacity": "automatic enrichment queue capacity exceeded",
+            "stopping": "automatic enrichment is shutting down",
+            "submission": "automatic enrichment submission failed",
+        }[reason]
         repo.save_candidate_ti_lookup(
             {
                 **pending_record,
@@ -2516,19 +2497,13 @@ def create_app(
         return processed
 
     app.state.process_due_live_jobs_once = process_due_live_jobs_once
-    result_stop = threading.Event()
-    result_consumer_thread: threading.Thread | None = None
 
-    def consume_results() -> None:
-        while not result_stop.is_set():
-            try:
-                process_due_live_jobs_once()
-                process_pcap_preparations_once()
-                result = work_queue.claim_result(timeout=1)
-                if result is not None:
-                    persist_claimed_result(result)
-            except Exception:
-                result_stop.wait(1)
+    def consume_results_once() -> None:
+        process_due_live_jobs_once()
+        process_pcap_preparations_once()
+        result = work_queue.claim_result(timeout=1)
+        if result is not None:
+            persist_claimed_result(result)
 
     from .local_analysis_runtime import LocalAnalysisRuntime
 
@@ -2590,26 +2565,13 @@ def create_app(
             ownership_path=ownership_path,
         )
         app.state.local_analysis_runtime = local_runtime
-        app.router.add_event_handler("startup", local_runtime.start)
-        app.router.add_event_handler("shutdown", local_runtime.stop)
 
-    def start_result_consumer() -> None:
-        nonlocal result_consumer_thread
-        if local_runtime is None and config.environment != "test":
-            result_consumer_thread = threading.Thread(target=consume_results, daemon=True)
-            result_consumer_thread.start()
-
-    app.router.add_event_handler("startup", start_result_consumer)
-
-    def stop_result_consumer() -> None:
-        enrichment_runtime.stop()
-        external_request_gate.cancel()
-        result_stop.set()
-        if result_consumer_thread is not None:
-            result_consumer_thread.join()
-        enrichment_runtime.drain()
-
-    app.router.add_event_handler("shutdown", stop_result_consumer)
+    result_runtime = ResultConsumerRuntime(
+        consume_once=consume_results_once,
+        enrichment=enrichment_runtime,
+        request_gate=external_request_gate,
+        enabled=local_runtime is None and config.environment != "test",
+    )
 
     def execute_analysis(job: dict[str, Any]) -> dict[str, Any]:
         apply_job_packet_limit(job)
@@ -4677,40 +4639,36 @@ def create_app(
     def update_integration_settings(
         payload: IntegrationSettingsUpdate, request: Request
     ) -> dict[str, Any]:
-        previous = integration_settings()
-        public_settings = payload.model_dump(exclude={"expected_version"})
-        if public_settings["threat_intel_request_delay_seconds"] is None:
-            public_settings["threat_intel_request_delay_seconds"] = previous[
-                "threat_intel_request_delay_seconds"
-            ]
-        updated = {
-            **public_settings,
-            "version": payload.expected_version + 1,
-            "updated_by": _request_actor(request),
-            "updated_at": datetime.now(UTC).isoformat(),
-        }
-        stored, status = repo.save_integration_settings(updated, payload.expected_version)
-        if status == "CONFLICT":
-            raise ApiError(
-                409,
-                "INTEGRATION_SETTINGS_VERSION_CONFLICT",
-                "외부 연동 설정이 다른 관리자에 의해 변경되었습니다",
-                {"current_version": int((stored or {}).get("version", 0))},
-            )
-        if stored is None:
-            raise ApiError(500, "INTEGRATION_SETTINGS_SAVE_FAILED", "외부 연동 설정 저장 실패")
-        workers_changed = stored["candidate_auto_enrichment_workers"] != previous.get(
-            "candidate_auto_enrichment_workers"
+        def persist() -> dict[str, Any]:
+            previous = integration_settings()
+            public_settings = payload.model_dump(exclude={"expected_version"})
+            if public_settings["threat_intel_request_delay_seconds"] is None:
+                public_settings["threat_intel_request_delay_seconds"] = previous[
+                    "threat_intel_request_delay_seconds"
+                ]
+            updated = {
+                **public_settings,
+                "version": payload.expected_version + 1,
+                "updated_by": _request_actor(request),
+                "updated_at": datetime.now(UTC).isoformat(),
+            }
+            stored, status = repo.save_integration_settings(updated, payload.expected_version)
+            if status == "CONFLICT":
+                raise ApiError(
+                    409,
+                    "INTEGRATION_SETTINGS_VERSION_CONFLICT",
+                    "외부 연동 설정이 다른 관리자에 의해 변경되었습니다",
+                    {"current_version": int((stored or {}).get("version", 0))},
+                )
+            if stored is None:
+                raise ApiError(500, "INTEGRATION_SETTINGS_SAVE_FAILED", "외부 연동 설정 저장 실패")
+            return stored
+
+        return enrichment_runtime.configure(
+            workers=payload.candidate_auto_enrichment_workers,
+            queue_capacity=payload.candidate_auto_enrichment_queue_capacity,
+            persist=persist,
         )
-        capacity_changed = stored["candidate_auto_enrichment_queue_capacity"] != previous.get(
-            "candidate_auto_enrichment_queue_capacity"
-        )
-        if workers_changed or capacity_changed:
-            enrichment_runtime.reconfigure(
-                workers=int(stored["candidate_auto_enrichment_workers"]),
-                queue_capacity=int(stored["candidate_auto_enrichment_queue_capacity"]),
-            )
-        return stored
 
     @app.get("/api/v1/candidates/{candidate_id}")
     def get_global_candidate(candidate_id: str) -> dict[str, Any]:
@@ -5581,11 +5539,24 @@ def create_app(
         job_investigation_service=job_investigation_service,
         pcap_export_queue=pcap_export_queue,
     )
-    from .auth_retention import bind_audit_retention
-
     app.state.auth_retention = None
+    retention_lifecycle = None
     if config.account_auth_enabled and effective_auth_store is not None:
-        bind_audit_retention(app, effective_auth_store, config.auth_audit_retention_days)
+
+        def publish_retention(owner: AuditRetention) -> None:
+            app.state.auth_retention = owner
+
+        retention_lifecycle = AuditRetentionLifecycle(
+            effective_auth_store, config.auth_audit_retention_days, publish_owner=publish_retention
+        )
+    app.state.lifecycle = ControllerLifecycle(
+        results=result_runtime,
+        baseline=app.state.baseline_transport,
+        retention=retention_lifecycle,
+        local_ai=local_ai_runtime,
+        investigation=investigation_lifecycle,
+        local_analysis=local_runtime,
+    )
     return app
 
 

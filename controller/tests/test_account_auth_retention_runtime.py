@@ -296,14 +296,21 @@ def test_real_app_shutdown_waits_for_periodic_sql_before_dependent_close(
             closed.append(True)
 
         monkeypatch.setattr(module, "wait_for", interval)
-        app.router.add_event_handler("shutdown", dependent_close)
-        await app.router._startup()
+        previous_stop = app.state.lifecycle._stop_owners
+
+        async def stop(entry):
+            await previous_stop(entry)
+            dependent_close()
+
+        monkeypatch.setattr(app.state.lifecycle, "_stop_owners", stop)
+        lifespan = app.router.lifespan_context(app)
+        await lifespan.__aenter__()
         monkeypatch.setattr(store, "prune_audit", blocked)
         tick.set()
         shutdown = None
         try:
             assert await asyncio.to_thread(entered.wait, 5)
-            shutdown = asyncio.create_task(app.router._shutdown())
+            shutdown = asyncio.create_task(lifespan.__aexit__(None, None, None))
             for _ in range(5):
                 await asyncio.sleep(0)
             if cancel_shutdown:
@@ -319,7 +326,7 @@ def test_real_app_shutdown_waits_for_periodic_sql_before_dependent_close(
             if shutdown is not None:
                 await asyncio.gather(shutdown, return_exceptions=True)
             if not closed:
-                await app.router._shutdown()
+                await app.state.lifecycle.stop()
         assert retired.is_set() and closed == [True]
         assert app.state.auth_retention.task.done()
         assert intervals == [3600, 3600]
@@ -335,12 +342,7 @@ def test_existing_startup_failure_does_not_orphan_maintenance(store):
     def failed_startup():
         raise RuntimeError("existing startup failed")
 
-    index = next(
-        i
-        for i, handler in enumerate(app.router.on_startup)
-        if handler.__name__ == "start_result_consumer"
-    )
-    app.router.on_startup[index] = failed_startup
+    app.state.lifecycle.results.start = failed_startup
 
     async def run():
         try:
@@ -349,7 +351,7 @@ def test_existing_startup_failure_does_not_orphan_maintenance(store):
                     pytest.fail("startup must fail")
             assert app.state.auth_retention.task is None
         finally:
-            await app.router._shutdown()
+            await app.state.lifecycle.stop()
 
     asyncio.run(run())
 
