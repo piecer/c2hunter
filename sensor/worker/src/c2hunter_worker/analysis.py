@@ -5,6 +5,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any
 
+from c2hunter_analysis.c2_input import build_context, normalize_flows, scoring_options
 from c2hunter_analysis.candidate_selection import (
     candidate_limit,
     select_scored_candidates,
@@ -14,12 +15,7 @@ from c2hunter_analysis.custom import (
     normalize_custom_detector_directory,
 )
 from c2hunter_analysis.detectors import DEFAULT_DETECTORS, run_detectors
-from c2hunter_analysis.domain import (
-    AllowlistEntry,
-    AnalysisContext,
-    Flow,
-    normalize_tcp_syn_observations,
-)
+from c2hunter_analysis.domain import AllowlistEntry
 from c2hunter_analysis.scoring import score_candidates
 
 
@@ -42,38 +38,11 @@ def execute_analysis(payload: dict[str, Any]) -> dict[str, Any]:
     if module != "c2":
         raise ValueError(f"unsupported analysis module: {module}")
     limit = candidate_limit(payload.get("analysis", {}))
-    flows: list[Flow] = []
-    for stored in payload.get("flow_records", []):
-        record = dict(stored)
-        record.setdefault("source_port", None)
-        record.setdefault("destination_port", None)
-        timestamp = record.get("timestamp")
-        if isinstance(timestamp, str):
-            record["timestamp"] = datetime.fromisoformat(timestamp)
-        record["packet_sizes"] = tuple(record.get("packet_sizes", ()))
-        record["tcp_syn_only_observations"] = normalize_tcp_syn_observations(
-            record.get("tcp_syn_only_observations")
-        )
-        record.pop("raw_packet_hex", None)
-        record.pop("payload_sample_hex", None)
-        # Packet-local network evidence is not part of C2 scoring's Flow domain.
-        for field in (
-            "tcp_sequence",
-            "tcp_acknowledgment",
-            "tcp_window",
-            "transport_payload_length",
-            "transport_payload_packet_count",
-            "ip_ttl",
-            "capture_interface_id",
-            "packet_evidence_complete",
-            "icmp_type",
-            "icmp_code",
-            "icmp_error",
-            "icmp_quoted_flow",
-            "ddos_packet_evidence",
-        ):
-            record.pop(field, None)
-        flows.append(Flow(**record))
+    flows = normalize_flows(
+        payload.get("flow_records", []),
+        require_timestamp=False,
+        parse_timestamp=datetime.fromisoformat,
+    )
 
     analysis = dict(payload.get("analysis", {}))
     analysis["payload_signatures"] = list(payload.get("payload_signatures", ()))
@@ -81,17 +50,7 @@ def execute_analysis(payload: dict[str, Any]) -> dict[str, Any]:
         AllowlistEntry.from_mapping(stored) for stored in payload.get("allowlist", [])
     ]
     now = datetime.now(UTC)
-    analysis["trusted_dns_servers"] = [
-        entry.value
-        for entry in allowlist
-        if entry.type.upper() == "TRUSTED_DNS" and entry.is_active(now)
-    ]
-    analysis["trusted_ntp_servers"] = [
-        entry.value
-        for entry in allowlist
-        if entry.type.upper() == "TRUSTED_NTP" and entry.is_active(now)
-    ]
-    context = AnalysisContext(
+    context = build_context(
         dataset_id=str(payload["dataset_id"]),
         start=datetime.fromisoformat(str(payload["start_time"])),
         end=datetime.fromisoformat(str(payload["end_time"])),
@@ -99,7 +58,10 @@ def execute_analysis(payload: dict[str, Any]) -> dict[str, Any]:
         selected_sensors=tuple(payload.get("sensor_ids", ())),
         internal_cidrs=tuple(payload.get("internal_networks", ())),
         parameters=analysis,
+        allowlist=allowlist,
+        now=now,
     )
+    analysis = context.parameters
     configured_directory = os.getenv("C2HUNTER_CUSTOM_DETECTORS_DIR")
     detector_directory = normalize_custom_detector_directory(configured_directory)
     evidence = run_detectors(
@@ -109,28 +71,8 @@ def execute_analysis(payload: dict[str, Any]) -> dict[str, Any]:
         evidence,
         allowlist=allowlist,
         minimum_samples=int(analysis.get("periodicity_min_samples", 1)),
-        single_host_detection_enabled=analysis.get("single_host_detection_enabled") is True,
         traffic_profiles=context.candidate_traffic_profiles(),
-        high_volume_bytes_threshold=int(
-            analysis.get("high_volume_bytes_threshold", 50 * 1024 * 1024)
-        ),
-        high_volume_packet_threshold=int(
-            analysis.get("high_volume_packet_threshold", 100_000)
-        ),
-        high_volume_penalty=int(analysis.get("high_volume_penalty", 30)),
-        high_volume_tcp_session_bytes_threshold=int(
-            analysis.get("high_volume_tcp_session_bytes_threshold", 50 * 1024 * 1024)
-        ),
-        high_volume_tcp_session_packet_threshold=int(
-            analysis.get("high_volume_tcp_session_packet_threshold", 100_000)
-        ),
-        high_volume_tcp_session_score_cap=int(
-            analysis.get("high_volume_tcp_session_score_cap", 20)
-        ),
-        detector_weights={
-            str(name): float(weight)
-            for name, weight in dict(analysis.get("detector_weights", {})).items()
-        },
+        **scoring_options(analysis),
     )
     minimum_score = int(analysis.get("minimum_candidate_score", 0))
     selected, selection = select_scored_candidates(candidates, minimum_score, limit)
