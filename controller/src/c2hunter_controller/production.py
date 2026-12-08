@@ -35,6 +35,7 @@ from c2hunter_analysis.pcap_postings import (
 )
 
 from c2hunter_controller import _baseline_storage as baseline_storage
+from c2hunter_controller import _detector_preset_storage as detector_preset_storage
 from c2hunter_controller import historical_ai as historical_dto
 from c2hunter_controller import historical_ai_sql as historical_sql
 from c2hunter_controller import historical_ai_storage as historical_runs
@@ -4110,35 +4111,7 @@ ORDER BY source_kind,source_id
     def save_detector_weight_preset(self, preset: dict[str, Any]) -> dict[str, Any]:
         connection = self.connection
         with self._lock:
-            try:
-                with connection.cursor() as cursor:
-                    if preset.get("is_default"):
-                        cursor.execute(
-                            "SELECT pg_advisory_xact_lock(%s)",
-                            (self._DETECTOR_PRESET_ADVISORY_LOCK,),
-                        )
-                        cursor.execute(
-                            "SELECT id,data FROM controller_objects "
-                            "WHERE kind='detector-weight-preset' FOR UPDATE"
-                        )
-                        for object_id, value in cursor.fetchall():
-                            item = value if isinstance(value, dict) else json.loads(value)
-                            item["is_default"] = False
-                            cursor.execute(
-                                "UPDATE controller_objects SET data=%s::jsonb "
-                                "WHERE kind='detector-weight-preset' AND id=%s",
-                                (self._json(item), object_id),
-                            )
-                    cursor.execute(
-                        "INSERT INTO controller_objects(kind,id,data) VALUES(%s,%s,%s::jsonb) "
-                        "ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data",
-                        ("detector-weight-preset", preset["id"], self._json(preset)),
-                    )
-                self._audit("detector-weight-preset", preset["id"], preset)
-                connection.commit()
-            except Exception:
-                connection.rollback()
-                raise
+            detector_preset_storage.postgres_save(self, connection, preset)
         return deepcopy(preset)
 
     def get_detector_weight_preset(self, preset_id: str) -> dict[str, Any] | None:
@@ -4149,42 +4122,9 @@ ORDER BY source_kind,source_id
     ) -> dict[str, Any] | None:
         connection = self.connection
         with self._lock:
-            try:
-                with connection.cursor() as cursor:
-                    if set_as_default:
-                        cursor.execute(
-                            "SELECT pg_advisory_xact_lock(%s)",
-                            (self._DETECTOR_PRESET_ADVISORY_LOCK,),
-                        )
-                    cursor.execute(
-                        "SELECT id,data FROM controller_objects "
-                        "WHERE kind='detector-weight-preset' FOR UPDATE"
-                    )
-                    rows = cursor.fetchall()
-                    if not any(str(object_id) == preset_id for object_id, _ in rows):
-                        connection.commit()
-                        return None
-                    selected: dict[str, Any] | None = None
-                    for object_id, value in rows:
-                        preset = value if isinstance(value, dict) else json.loads(value)
-                        if str(object_id) == preset_id:
-                            preset.update(updates)
-                            selected = preset
-                        if set_as_default:
-                            preset["is_default"] = str(object_id) == preset_id
-                        cursor.execute(
-                            "UPDATE controller_objects SET data=%s::jsonb "
-                            "WHERE kind='detector-weight-preset' AND id=%s",
-                            (self._json(preset), object_id),
-                        )
-                if selected is None:
-                    raise RuntimeError("locked preset disappeared during update")
-                self._audit("detector-weight-preset", preset_id, selected)
-                connection.commit()
-                return deepcopy(selected)
-            except Exception:
-                connection.rollback()
-                raise
+            return detector_preset_storage.postgres_update(
+                self, connection, preset_id, updates, set_as_default=set_as_default
+            )
 
     def list_detector_weight_presets(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -4193,53 +4133,12 @@ ORDER BY source_kind,source_id
     def delete_detector_weight_preset(self, preset_id: str) -> bool:
         connection = self.connection
         with self._lock:
-            try:
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        "DELETE FROM controller_objects "
-                        "WHERE kind='detector-weight-preset' AND id=%s",
-                        (preset_id,),
-                    )
-                    deleted = bool(cursor.rowcount > 0)
-                connection.commit()
-                return deleted
-            except Exception:
-                connection.rollback()
-                raise
+            return detector_preset_storage.postgres_delete(self, connection, preset_id)
 
     def set_default_detector_weight_preset(self, preset_id: str) -> dict[str, Any] | None:
         connection = self.connection
         with self._lock:
-            try:
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        "SELECT pg_advisory_xact_lock(%s)",
-                        (self._DETECTOR_PRESET_ADVISORY_LOCK,),
-                    )
-                    cursor.execute(
-                        "SELECT id,data FROM controller_objects "
-                        "WHERE kind='detector-weight-preset' FOR UPDATE"
-                    )
-                    rows = cursor.fetchall()
-                    if not any(str(object_id) == preset_id for object_id, _ in rows):
-                        connection.commit()
-                        return None
-                    presets: list[dict[str, Any]] = []
-                    for object_id, value in rows:
-                        preset = value if isinstance(value, dict) else json.loads(value)
-                        preset["is_default"] = str(object_id) == preset_id
-                        presets.append(preset)
-                        cursor.execute(
-                            "UPDATE controller_objects SET data=%s::jsonb "
-                            "WHERE kind='detector-weight-preset' AND id=%s",
-                            (self._json(preset), object_id),
-                        )
-                selected = next((preset for preset in presets if preset["id"] == preset_id), None)
-                connection.commit()
-                return deepcopy(selected) if selected is not None else None
-            except Exception:
-                connection.rollback()
-                raise
+            return detector_preset_storage.postgres_set_default(self, connection, preset_id)
 
     def list_sensors(self) -> list[dict[str, Any]]:
         return self._list("sensor")
