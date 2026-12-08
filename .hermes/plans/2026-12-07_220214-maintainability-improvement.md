@@ -146,3 +146,7 @@ coverage 연계는 M4에서 부모가 수행한다. 전체 analysis 86%, 원래 
 - 전체 schema/type 재설계, 자동 API codegen, frontend 디자인 변경, 탐지 정책 조정, dependency 업데이트.
 
 이 항목들은 이번 완료 범위가 아닌 명시적 backlog이다. 완료 보고는 M1–M5의 실제 결과와 미확인 운영 gate를 분리한다.
+
+PR #23 병합 이후 후속 영역의 구체화와 실행은
+[2차 실행 계획](2026-12-08_135811-maintainability-phase2.md)에서 추적한다.
+위 내용은 1차의 원래 범위와 기준선을 보존한 기록이다.
