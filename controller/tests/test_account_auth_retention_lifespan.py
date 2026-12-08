@@ -68,7 +68,7 @@ def test_real_lifespan_shutdown_retires_dependent_executor_without_retry(
     module = importlib.import_module("c2hunter_controller.auth_retention")
     app = application(store)
     handler = next(h for h in app.router.on_shutdown if h.__name__ == "stop_result_consumer")
-    executor = inspect.getclosurevars(handler).nonlocals["enrichment_executor"]
+    executor = inspect.getclosurevars(handler).nonlocals["enrichment_runtime"].executor
     executor.submit(lambda: None).result(timeout=5)
     entered, release, retired = (threading.Event() for _ in range(3))
     original = store.prune_audit
@@ -320,7 +320,7 @@ def test_lifespan_body_failure_preserves_exception_and_real_teardown(store):
     app = application(store)
     failure = RuntimeError("lifespan body failure")
     handler = next(h for h in app.router.on_shutdown if h.__name__ == "stop_result_consumer")
-    executor = inspect.getclosurevars(handler).nonlocals["enrichment_executor"]
+    executor = inspect.getclosurevars(handler).nonlocals["enrichment_runtime"].executor
     executor.submit(lambda: None).result(timeout=5)
 
     async def run():

@@ -10,11 +10,12 @@ import tempfile
 import threading
 import uuid
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from time import perf_counter, sleep
 from typing import Annotated, Any, Literal, cast
@@ -73,6 +74,7 @@ from .auth_models import AuthError
 from .auth_runtime import build_auth_store
 from .auth_store import AuthStore
 from .c2_result_admission import admit_c2_result
+from .candidate_enrichment_runtime import CandidateEnrichmentRuntime
 from .candidate_read import (
     _VALID_CANDIDATE_CONFIDENCES as _VALID_CANDIDATE_CONFIDENCES,
 )
@@ -813,25 +815,16 @@ def create_app(
     candidate_action_lock = threading.Lock()
     misp_export_lock = threading.Lock()
     startup_integration_settings = integration_settings()
-    enrichment_runtime_workers = int(
-        startup_integration_settings["candidate_auto_enrichment_workers"]
+    enrichment_runtime = CandidateEnrichmentRuntime(
+        workers=int(startup_integration_settings["candidate_auto_enrichment_workers"]),
+        queue_capacity=int(
+            startup_integration_settings["candidate_auto_enrichment_queue_capacity"]
+        ),
+        repository=repo,
+        is_background_repository=lambda repository: isinstance(repository, PostgresRepository),
+        executor_factory=lambda **kwargs: ThreadPoolExecutor(**kwargs),
+        wait_for_futures=lambda pending: wait(pending),
     )
-    enrichment_runtime_queue_capacity = int(
-        startup_integration_settings["candidate_auto_enrichment_queue_capacity"]
-    )
-    enrichment_executor = ThreadPoolExecutor(
-        max_workers=enrichment_runtime_workers,
-        thread_name_prefix="candidate-ti",
-    )
-    retired_enrichment_executors: list[ThreadPoolExecutor] = []
-    enrichment_futures: set[Future[Any]] = set()
-    enrichment_lock = threading.Lock()
-    enrichment_lifecycle_lock = threading.Lock()
-    enrichment_stopping = threading.Event()
-    enrichment_repository_lock = threading.Lock()
-    enrichment_repositories: list[PostgresRepository] = []
-    enrichment_repository_local = threading.local()
-    enrichment_capacity = threading.BoundedSemaphore(enrichment_runtime_queue_capacity)
     sessions = SessionStore()
     authenticator = TokenAuthenticator(
         sessions,
@@ -2266,16 +2259,7 @@ def create_app(
         return completed
 
     def automatic_enrichment_repository() -> Repository:
-        if not isinstance(repo, PostgresRepository):
-            return repo
-        worker_repository = getattr(enrichment_repository_local, "repository", None)
-        if isinstance(worker_repository, PostgresRepository):
-            return worker_repository
-        worker_repository = repo.for_background_worker()
-        enrichment_repository_local.repository = worker_repository
-        with enrichment_repository_lock:
-            enrichment_repositories.append(worker_repository)
-        return worker_repository
+        return enrichment_runtime.repository_for_worker()
 
     def run_automatic_enrichment(
         job_id: str,
@@ -2290,6 +2274,39 @@ def create_app(
             pending_record=pending_record,
             persistence_repository=automatic_enrichment_repository(),
             settings_snapshot=settings_snapshot,
+        )
+
+    def create_automatic_enrichment_pending(
+        job_id: str, candidate: dict[str, Any]
+    ) -> dict[str, Any]:
+        pending_record = {
+            "id": str(uuid.uuid4()),
+            "candidate_id": str(candidate["id"]),
+            "job_id": job_id,
+            "candidate_ip": str(candidate["candidate_ip"]),
+            "origin": "AUTO",
+            "status": "PENDING",
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "providers": {},
+            "summary": {},
+        }
+        repo.save_candidate_ti_lookup(pending_record)
+        return pending_record
+
+    def reject_automatic_enrichment(
+        pending_record: dict[str, Any], reason: Literal["capacity", "stopping"]
+    ) -> None:
+        message = (
+            "automatic enrichment queue capacity exceeded"
+            if reason == "capacity"
+            else "automatic enrichment is shutting down"
+        )
+        repo.save_candidate_ti_lookup(
+            {
+                **pending_record,
+                "status": "FAILED",
+                "providers": {"internal": {"status": "ERROR", "error": message}},
+            }
         )
 
     def schedule_candidate_enrichment(job_id: str, candidates: list[dict[str, Any]]) -> None:
@@ -2319,100 +2336,23 @@ def create_app(
             else ordered[: int(policy["candidate_auto_enrichment_limit"])]
         )
         for candidate in selected:
-            with enrichment_lifecycle_lock:
-                active_executor = enrichment_executor
-                active_capacity = enrichment_capacity
-            pending_record = {
-                "id": str(uuid.uuid4()),
-                "candidate_id": str(candidate["id"]),
-                "job_id": job_id,
-                "candidate_ip": str(candidate["candidate_ip"]),
-                "origin": "AUTO",
-                "status": "PENDING",
-                "fetched_at": datetime.now(UTC).isoformat(),
-                "providers": {},
-                "summary": {},
-            }
-            repo.save_candidate_ti_lookup(pending_record)
-            if not active_capacity.acquire(blocking=False):
-                repo.save_candidate_ti_lookup(
-                    {
-                        **pending_record,
-                        "status": "FAILED",
-                        "providers": {
-                            "internal": {
-                                "status": "ERROR",
-                                "error": "automatic enrichment queue capacity exceeded",
-                            }
-                        },
-                    }
-                )
-                continue
-            with enrichment_lifecycle_lock:
-                if enrichment_stopping.is_set():
-                    active_capacity.release()
-                    repo.save_candidate_ti_lookup(
-                        {
-                            **pending_record,
-                            "status": "FAILED",
-                            "providers": {
-                                "internal": {
-                                    "status": "ERROR",
-                                    "error": "automatic enrichment is shutting down",
-                                }
-                            },
-                        }
-                    )
-                    continue
-                future = active_executor.submit(
-                    run_automatic_enrichment,
-                    job_id,
-                    candidate,
-                    pending_record,
-                    dict(policy),
-                )
-            with enrichment_lock:
-                enrichment_futures.add(future)
-
-            def discard_completed(
-                completed: Future[Any],
-                capacity: threading.BoundedSemaphore = active_capacity,
-                cancelled_record: dict[str, Any] = pending_record,
-            ) -> None:
-                capacity.release()
-                with enrichment_lock:
-                    enrichment_futures.discard(completed)
-                if completed.cancelled():
-                    repo.save_candidate_ti_lookup(
-                        {
-                            **cancelled_record,
-                            "status": "FAILED",
-                            "providers": {
-                                "internal": {
-                                    "status": "ERROR",
-                                    "error": "automatic enrichment is shutting down",
-                                }
-                            },
-                        }
-                    )
-
-            future.add_done_callback(discard_completed)
+            enrichment_runtime.submit(
+                job_id,
+                candidate,
+                policy,
+                create_pending=partial(create_automatic_enrichment_pending, job_id, candidate),
+                run=run_automatic_enrichment,
+                reject=reject_automatic_enrichment,
+            )
 
     def wait_for_candidate_enrichment() -> None:
-        with enrichment_lock:
-            pending = set(enrichment_futures)
-        if pending:
-            wait(pending)
+        enrichment_runtime.wait()
 
     app.state.schedule_candidate_enrichment = schedule_candidate_enrichment
     app.state.wait_for_candidate_enrichment = wait_for_candidate_enrichment
 
     def candidate_enrichment_runtime() -> dict[str, int]:
-        with enrichment_lifecycle_lock:
-            return {
-                "workers": enrichment_runtime_workers,
-                "queue_capacity": enrichment_runtime_queue_capacity,
-            }
+        return enrichment_runtime.snapshot()
 
     app.state.candidate_enrichment_runtime = candidate_enrichment_runtime
 
@@ -2653,31 +2593,23 @@ def create_app(
         app.router.add_event_handler("startup", local_runtime.start)
         app.router.add_event_handler("shutdown", local_runtime.stop)
 
-    @app.on_event("startup")
     def start_result_consumer() -> None:
         nonlocal result_consumer_thread
         if local_runtime is None and config.environment != "test":
             result_consumer_thread = threading.Thread(target=consume_results, daemon=True)
             result_consumer_thread.start()
 
-    @app.on_event("shutdown")
+    app.router.add_event_handler("startup", start_result_consumer)
+
     def stop_result_consumer() -> None:
-        with enrichment_lifecycle_lock:
-            enrichment_stopping.set()
-        with enrichment_lock:
-            pending_enrichment = set(enrichment_futures)
-        for future in pending_enrichment:
-            future.cancel()
+        enrichment_runtime.stop()
         external_request_gate.cancel()
         result_stop.set()
         if result_consumer_thread is not None:
             result_consumer_thread.join()
-        enrichment_executor.shutdown(wait=True, cancel_futures=True)
-        for retired_executor in retired_enrichment_executors:
-            retired_executor.shutdown(wait=True, cancel_futures=True)
-        with enrichment_repository_lock:
-            for worker_repository in enrichment_repositories:
-                worker_repository.close()
+        enrichment_runtime.drain()
+
+    app.router.add_event_handler("shutdown", stop_result_consumer)
 
     def execute_analysis(job: dict[str, Any]) -> dict[str, Any]:
         apply_job_packet_limit(job)
@@ -4745,8 +4677,6 @@ def create_app(
     def update_integration_settings(
         payload: IntegrationSettingsUpdate, request: Request
     ) -> dict[str, Any]:
-        nonlocal enrichment_capacity, enrichment_executor
-        nonlocal enrichment_runtime_queue_capacity, enrichment_runtime_workers
         previous = integration_settings()
         public_settings = payload.model_dump(exclude={"expected_version"})
         if public_settings["threat_intel_request_delay_seconds"] is None:
@@ -4776,21 +4706,10 @@ def create_app(
             "candidate_auto_enrichment_queue_capacity"
         )
         if workers_changed or capacity_changed:
-            with enrichment_lifecycle_lock:
-                old_executor = enrichment_executor
-                enrichment_executor = ThreadPoolExecutor(
-                    max_workers=int(stored["candidate_auto_enrichment_workers"]),
-                    thread_name_prefix="candidate-ti",
-                )
-                enrichment_capacity = threading.BoundedSemaphore(
-                    int(stored["candidate_auto_enrichment_queue_capacity"])
-                )
-                enrichment_runtime_workers = int(stored["candidate_auto_enrichment_workers"])
-                enrichment_runtime_queue_capacity = int(
-                    stored["candidate_auto_enrichment_queue_capacity"]
-                )
-                retired_enrichment_executors.append(old_executor)
-            old_executor.shutdown(wait=False, cancel_futures=False)
+            enrichment_runtime.reconfigure(
+                workers=int(stored["candidate_auto_enrichment_workers"]),
+                queue_capacity=int(stored["candidate_auto_enrichment_queue_capacity"]),
+            )
         return stored
 
     @app.get("/api/v1/candidates/{candidate_id}")
