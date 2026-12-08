@@ -32,12 +32,19 @@ from c2hunter_analysis.pcap_postings import (
 )
 
 from . import _baseline_storage as baseline_storage
+from . import _candidate_workflow_storage as candidate_workflow_storage
 from . import _detector_preset_storage as detector_preset_storage
 from . import historical_ai as historical_dto
 from . import historical_ai_sql as historical_sql
 from . import historical_ai_storage as historical_runs
 from . import historical_generation as baseline_values
 from . import historical_read as historical_reader
+from ._candidate_workflow_storage import (
+    _candidate_workflow_counts_from_records as _candidate_workflow_counts_from_records,
+)
+from ._candidate_workflow_storage import (
+    _valid_candidate_decision_record as _valid_candidate_decision_record,
+)
 from .ai_investigation_contract import SourceSnapshot
 from .ai_job_investigation_schema import JobPreparation
 from .baseline_admission import BaselineAdmission, BaselineLease
@@ -594,83 +601,6 @@ def _live_segment_matches_structural_binding(repository: Any, binding: SourceInd
         and segment.get("size_bytes") == binding.source_size_bytes
         and segment.get("sha256") == binding.source_sha256
     )
-
-
-def _valid_candidate_decision_record(decision: dict[str, Any]) -> bool:
-    if not all(
-        isinstance(decision.get(field), str) and bool(decision.get(field))
-        for field in (
-            "id",
-            "candidate_id",
-            "verdict",
-            "confidence",
-            "note",
-            "created_by",
-            "created_at",
-        )
-    ):
-        return False
-    try:
-        created_at = datetime.fromisoformat(str(decision["created_at"]).replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    if created_at.utcoffset() is None:
-        return False
-    return decision.get("verdict") in {
-        "CONFIRMED_C2",
-        "FALSE_POSITIVE",
-        "UNDER_REVIEW",
-    } and decision.get("confidence") in {"CONFIRMED", "HIGH", "MEDIUM", "LOW"}
-
-
-def _candidate_workflow_counts_from_records(
-    candidate_ids: list[str],
-    decisions: list[dict[str, Any]],
-    actions: list[dict[str, Any]],
-) -> dict[str, int]:
-    latest_decisions: dict[str, dict[str, Any]] = {}
-    valid_decisions = [
-        decision for decision in decisions if _valid_candidate_decision_record(decision)
-    ]
-    for decision in sorted(valid_decisions, key=lambda item: str(item["created_at"])):
-        latest_decisions[str(decision.get("candidate_id", ""))] = decision
-    latest_actions: dict[str, dict[str, Any]] = {}
-    for action in sorted(actions, key=lambda item: str(item.get("created_at", ""))):
-        candidate_id = str(action.get("candidate_id", ""))
-        current_decision = latest_decisions.get(candidate_id)
-        if current_decision is not None and action.get("verdict_id") == current_decision.get("id"):
-            latest_actions[candidate_id] = action
-    counts = {
-        "needs_review": 0,
-        "in_review": 0,
-        "action_required": 0,
-        "action_in_progress": 0,
-        "action_completed": 0,
-        "false_positive": 0,
-        "done": 0,
-    }
-    for candidate_id in candidate_ids:
-        current_decision = latest_decisions.get(candidate_id)
-        verdict = (
-            str(current_decision.get("verdict")) if current_decision is not None else "UNREVIEWED"
-        )
-        if verdict == "UNDER_REVIEW":
-            counts["in_review"] += 1
-        elif verdict == "FALSE_POSITIVE":
-            counts["false_positive"] += 1
-            counts["done"] += 1
-        elif verdict == "CONFIRMED_C2":
-            status = str(latest_actions.get(candidate_id, {}).get("status", "PENDING"))
-            if status == "IN_PROGRESS":
-                counts["action_in_progress"] += 1
-            elif status == "COMPLETED":
-                counts["action_completed"] += 1
-                counts["done"] += 1
-            else:
-                counts["action_required"] += 1
-        else:
-            counts["needs_review"] += 1
-    return counts
 
 
 class Repository(Protocol):
@@ -3993,26 +3923,11 @@ class MemoryRepository(
         severity: str | None,
         include_suppressed: bool,
     ) -> dict[str, int]:
-        grouped: dict[str, dict[str, Any]] = {}
-        for _, candidate in self.query_candidates(
+        return candidate_workflow_storage.memory_candidate_workflow_counts(
+            self,
             minimum_score=minimum_score,
             severity=severity,
             include_suppressed=include_suppressed,
-        ):
-            candidate_id = str(candidate["id"])
-            group_key = str(candidate.get("candidate_ip") or f"candidate:{candidate_id}")
-            existing = grouped.get(group_key)
-            if existing is None or (str(candidate.get("last_seen", "")), candidate_id) > (
-                str(existing.get("last_seen", "")),
-                str(existing["id"]),
-            ):
-                grouped[group_key] = candidate
-        candidate_ids = [str(candidate["id"]) for candidate in grouped.values()]
-        records = self.list_candidate_workflow_records(candidate_ids)
-        return _candidate_workflow_counts_from_records(
-            candidate_ids,
-            records["decisions"],
-            records["actions"],
         )
 
     def create_ai_run(self, run: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -4220,59 +4135,14 @@ class MemoryRepository(
             )
 
     def update_candidate(self, candidate_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
-        """Update a candidate and return it, or None if not found."""
+        "Update a candidate and return it, or None if not found."
         with self._lock:
-            for job_id, candidates in self.candidates.items():
-                for i, candidate in enumerate(candidates):
-                    if candidate.get("id") == candidate_id:
-                        if job_id not in self.jobs:
-                            return None
-                        if ("id" in updates and updates["id"] != candidate_id) or (
-                            "job_id" in updates and updates["job_id"] != job_id
-                        ):
-                            raise ValueError("candidate identity is immutable")
-                        # Create updated candidate
-                        updated = deepcopy(candidate)
-                        updates_copy = deepcopy(updates)
-
-                        if "score_adjustment" in updates_copy:
-                            old_score = updated.get("score", 0)
-                            adj = updates_copy.pop("score_adjustment")
-                            updated["score"] = max(0, min(100, old_score + adj))
-
-                        if "exclude_reason" in updates_copy:
-                            updated["excluded"] = True
-                            updated["exclude_reason"] = updates_copy.pop("exclude_reason")
-
-                        # Apply any other direct field updates
-                        for key, value in updates_copy.items():
-                            if isinstance(updated.get(key), list) and isinstance(value, list):
-                                updated[key] = value
-                            elif isinstance(updated.get(key), dict) and isinstance(value, dict):
-                                updated[key].update(value)
-                            else:
-                                updated[key] = deepcopy(value)
-
-                        # Update timestamp
-                        from datetime import UTC
-
-                        updated["updated_at"] = datetime.now(UTC).isoformat()
-
-                        self.candidates[job_id][i] = updated
-                        return deepcopy(updated)
-        return None
+            return candidate_workflow_storage.memory_update_candidate(self, candidate_id, updates)
 
     def delete_candidate(self, candidate_id: str) -> bool:
-        """Delete a candidate by ID. Returns True if deleted."""
+        "Delete a candidate by ID. Returns True if deleted."
         with self._lock:
-            for job_id, candidates in list(self.candidates.items()):
-                if job_id not in self.jobs:
-                    continue
-                original_len = len(candidates)
-                self.candidates[job_id] = [c for c in candidates if c.get("id") != candidate_id]
-                if len(self.candidates[job_id]) < original_len:
-                    return True
-            return False
+            return candidate_workflow_storage.memory_delete_candidate(self, candidate_id)
 
     def list_candidate_sets(self) -> dict[str, list[dict[str, Any]]]:
         with self._lock:
@@ -4294,87 +4164,46 @@ class MemoryRepository(
 
     def save_candidate_decision(self, decision: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            self.candidate_decisions[decision["id"]] = deepcopy(decision)
-            return deepcopy(decision)
+            return candidate_workflow_storage.memory_save_candidate_decision(self, decision)
 
     def list_candidate_decisions(self, candidate_id: str | None = None) -> list[dict[str, Any]]:
-        values = self.candidate_decisions.values()
-        selected = [
-            item for item in values if candidate_id is None or item["candidate_id"] == candidate_id
-        ]
-        return sorted(deepcopy(selected), key=lambda item: str(item["created_at"]))
+        return candidate_workflow_storage.memory_list_candidate_decisions(self, candidate_id)
 
     def save_candidate_action(self, action: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            self.candidate_actions[action["id"]] = deepcopy(action)
-            return deepcopy(action)
+            return candidate_workflow_storage.memory_save_candidate_action(self, action)
 
     def list_candidate_actions(self, candidate_id: str | None = None) -> list[dict[str, Any]]:
-        values = self.candidate_actions.values()
-        selected = [
-            item for item in values if candidate_id is None or item["candidate_id"] == candidate_id
-        ]
-        return sorted(deepcopy(selected), key=lambda item: str(item["created_at"]))
+        return candidate_workflow_storage.memory_list_candidate_actions(self, candidate_id)
 
     def save_candidate_ti_lookup(self, lookup: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            self.candidate_ti_lookups[lookup["id"]] = deepcopy(lookup)
-            return deepcopy(lookup)
+            return candidate_workflow_storage.memory_save_candidate_ti_lookup(self, lookup)
 
     def list_candidate_ti_lookups(self, candidate_id: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
-            selected = [
-                deepcopy(item)
-                for item in self.candidate_ti_lookups.values()
-                if candidate_id is None or item["candidate_id"] == candidate_id
-            ]
+            selected = candidate_workflow_storage.memory_list_candidate_ti_lookups(
+                self, candidate_id
+            )
         return sorted(deepcopy(selected), key=lambda item: str(item["fetched_at"]))
 
     def save_candidate_misp_action(self, action: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            self.candidate_misp_actions[action["id"]] = deepcopy(action)
-            return deepcopy(action)
+            return candidate_workflow_storage.memory_save_candidate_misp_action(self, action)
 
     def claim_candidate_misp_action(self, action: dict[str, Any]) -> bool:
         with self._lock:
-            if action["id"] in self.candidate_misp_actions:
-                return False
-            self.candidate_misp_actions[action["id"]] = deepcopy(action)
-            return True
+            return candidate_workflow_storage.memory_claim_candidate_misp_action(self, action)
 
     def list_candidate_misp_actions(self, candidate_id: str | None = None) -> list[dict[str, Any]]:
-        values = self.candidate_misp_actions.values()
-        selected = [
-            item for item in values if candidate_id is None or item["candidate_id"] == candidate_id
-        ]
-        return sorted(deepcopy(selected), key=lambda item: str(item["created_at"]))
+        return candidate_workflow_storage.memory_list_candidate_misp_actions(self, candidate_id)
 
     def list_candidate_workflow_records(
         self, candidate_ids: list[str]
     ) -> dict[str, list[dict[str, Any]]]:
-        selected = set(candidate_ids)
-        return {
-            "decisions": [
-                deepcopy(item)
-                for item in self.candidate_decisions.values()
-                if item.get("candidate_id") in selected
-            ],
-            "actions": [
-                deepcopy(item)
-                for item in self.candidate_actions.values()
-                if item.get("candidate_id") in selected
-            ],
-            "lookups": [
-                deepcopy(item)
-                for item in self.candidate_ti_lookups.values()
-                if item.get("candidate_id") in selected
-            ],
-            "misp_actions": [
-                deepcopy(item)
-                for item in self.candidate_misp_actions.values()
-                if item.get("candidate_id") in selected
-            ],
-        }
+        return candidate_workflow_storage.memory_list_candidate_workflow_records(
+            self, candidate_ids
+        )
 
     def save_flow_label(self, label: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -6939,28 +6768,11 @@ class SQLiteRepository(
         include_suppressed: bool,
     ) -> dict[str, int]:
         with self._lock:
-            clauses, parameters = self._candidate_query_parts(
-                minimum_score, severity, include_suppressed
-            )
-            where = " AND ".join(clauses)
-            group_key = "COALESCE(NULLIF(json_extract(data,'$.candidate_ip'),''),candidate_id)"
-            rows = self.connection.execute(
-                "WITH filtered AS ("  # noqa: S608 -- columns and clauses are code-owned
-                f"SELECT candidate_id,data,{group_key} AS group_key "
-                f"FROM candidate_records WHERE {where}"
-                "), ranked AS ("
-                "SELECT candidate_id,ROW_NUMBER() OVER (PARTITION BY group_key "
-                "ORDER BY COALESCE(json_extract(data,'$.last_seen'),'') DESC,"
-                "candidate_id DESC) AS rank FROM filtered) "
-                "SELECT candidate_id FROM ranked WHERE rank=1",
-                parameters,
-            ).fetchall()
-            candidate_ids = [str(row[0]) for row in rows]
-            records = self.list_candidate_workflow_records(candidate_ids)
-            return _candidate_workflow_counts_from_records(
-                candidate_ids,
-                records["decisions"],
-                records["actions"],
+            return candidate_workflow_storage.sqlite_candidate_workflow_counts(
+                self,
+                minimum_score=minimum_score,
+                severity=severity,
+                include_suppressed=include_suppressed,
             )
 
     def create_ai_run(self, run: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -7202,126 +7014,46 @@ class SQLiteRepository(
         return self._put("candidate-decision", decision["id"], decision)
 
     def list_candidate_decisions(self, candidate_id: str | None = None) -> list[dict[str, Any]]:
-        values = self._list("candidate-decision")
-        return [
-            item for item in values if candidate_id is None or item["candidate_id"] == candidate_id
-        ]
+        return candidate_workflow_storage.sqlite_list_candidate_decisions(self, candidate_id)
 
     def save_candidate_action(self, action: dict[str, Any]) -> dict[str, Any]:
         return self._put("candidate-action", action["id"], action)
 
     def list_candidate_actions(self, candidate_id: str | None = None) -> list[dict[str, Any]]:
-        values = self._list("candidate-action")
-        return [
-            item for item in values if candidate_id is None or item["candidate_id"] == candidate_id
-        ]
+        return candidate_workflow_storage.sqlite_list_candidate_actions(self, candidate_id)
 
     def save_candidate_ti_lookup(self, lookup: dict[str, Any]) -> dict[str, Any]:
         return self._put("candidate-ti-lookup", lookup["id"], lookup)
 
     def list_candidate_ti_lookups(self, candidate_id: str | None = None) -> list[dict[str, Any]]:
-        values = self._list("candidate-ti-lookup")
-        return [
-            item for item in values if candidate_id is None or item["candidate_id"] == candidate_id
-        ]
+        return candidate_workflow_storage.sqlite_list_candidate_ti_lookups(self, candidate_id)
 
     def save_candidate_misp_action(self, action: dict[str, Any]) -> dict[str, Any]:
         return self._put("candidate-misp-action", action["id"], action)
 
     def claim_candidate_misp_action(self, action: dict[str, Any]) -> bool:
         with self._lock:
-            cursor = self.connection.execute(
-                "INSERT INTO objects(kind,id,data) VALUES('candidate-misp-action',?,?) "
-                "ON CONFLICT(kind,id) DO NOTHING",
-                (action["id"], self._serialize(action)),
-            )
-            self.connection.commit()
-            return cursor.rowcount > 0
+            return candidate_workflow_storage.sqlite_claim_candidate_misp_action(self, action)
 
     def list_candidate_misp_actions(self, candidate_id: str | None = None) -> list[dict[str, Any]]:
-        values = self._list("candidate-misp-action")
-        return [
-            item for item in values if candidate_id is None or item["candidate_id"] == candidate_id
-        ]
+        return candidate_workflow_storage.sqlite_list_candidate_misp_actions(self, candidate_id)
 
     def list_candidate_workflow_records(
         self, candidate_ids: list[str]
     ) -> dict[str, list[dict[str, Any]]]:
-        selected = list(dict.fromkeys(candidate_ids))
-        records: dict[str, list[dict[str, Any]]] = {
-            "decisions": [],
-            "actions": [],
-            "lookups": [],
-            "misp_actions": [],
-        }
-        if not selected:
-            return records
-        placeholders = ",".join("?" for _ in selected)
-        for kind, key in {
-            "candidate-decision": "decisions",
-            "candidate-action": "actions",
-            "candidate-ti-lookup": "lookups",
-            "candidate-misp-action": "misp_actions",
-        }.items():
-            rows = self.connection.execute(
-                "SELECT data FROM objects WHERE kind=? "  # noqa: S608 -- generated placeholders only
-                f"AND json_extract(data,'$.candidate_id') IN ({placeholders})",
-                [kind, *selected],
-            ).fetchall()
-            records[key] = [json.loads(row[0]) for row in rows]
-        return records
+        return candidate_workflow_storage.sqlite_list_candidate_workflow_records(
+            self, candidate_ids
+        )
 
     def update_candidate(self, candidate_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
-        """Update a candidate by ID across all jobs."""
+        "Update a candidate by ID across all jobs."
         with self._lock, self.connection:
-            self.connection.execute("BEGIN IMMEDIATE")
-            row = self.connection.execute(
-                "SELECT c.data,c.job_id FROM candidate_records c JOIN objects j "
-                "ON j.kind='job' AND j.id=c.job_id WHERE c.candidate_id=?",
-                (candidate_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            if ("id" in updates and updates["id"] != candidate_id) or (
-                "job_id" in updates and updates["job_id"] != row[1]
-            ):
-                raise ValueError("candidate identity is immutable")
-            from datetime import UTC
-
-            updated = json.loads(row[0])
-            updates_copy = deepcopy(updates)
-            if "score_adjustment" in updates_copy:
-                old_score = updated.get("score", 0)
-                adjustment = updates_copy.pop("score_adjustment")
-                updated["score"] = max(0, min(100, old_score + adjustment))
-            if "exclude_reason" in updates_copy:
-                updated["excluded"] = True
-                updated["exclude_reason"] = updates_copy.pop("exclude_reason")
-            updated.update(deepcopy(updates_copy))
-            updated["updated_at"] = datetime.now(UTC).isoformat()
-            self.connection.execute(
-                "UPDATE candidate_records SET score=?,severity=?,excluded=?,data=? "
-                "WHERE candidate_id=?",
-                (
-                    int(updated.get("score", 0)),
-                    str(updated.get("severity", "")),
-                    int(bool(updated.get("excluded", False))),
-                    self._serialize(updated),
-                    candidate_id,
-                ),
-            )
-            return cast(dict[str, Any], deepcopy(updated))
+            return candidate_workflow_storage.sqlite_update_candidate(self, candidate_id, updates)
 
     def delete_candidate(self, candidate_id: str) -> bool:
-        """Delete a candidate by ID across all jobs."""
+        "Delete a candidate by ID across all jobs."
         with self._lock, self.connection:
-            self.connection.execute("BEGIN IMMEDIATE")
-            cursor = self.connection.execute(
-                "DELETE FROM candidate_records WHERE candidate_id=? AND EXISTS ("
-                "SELECT 1 FROM objects WHERE kind='job' AND id=candidate_records.job_id)",
-                (candidate_id,),
-            )
-            return cursor.rowcount > 0
+            return candidate_workflow_storage.sqlite_delete_candidate(self, candidate_id)
 
     def save_flow_label(self, label: dict[str, Any]) -> dict[str, Any]:
         return self._put("flow_label", label["id"], label)

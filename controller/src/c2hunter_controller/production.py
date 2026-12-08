@@ -35,6 +35,7 @@ from c2hunter_analysis.pcap_postings import (
 )
 
 from c2hunter_controller import _baseline_storage as baseline_storage
+from c2hunter_controller import _candidate_workflow_storage as candidate_workflow_storage
 from c2hunter_controller import _detector_preset_storage as detector_preset_storage
 from c2hunter_controller import historical_ai as historical_dto
 from c2hunter_controller import historical_ai_sql as historical_sql
@@ -6690,78 +6691,12 @@ ORDER BY source_kind,source_id
         severity: str | None,
         include_suppressed: bool,
     ) -> dict[str, int]:
-        clauses, parameters = self._candidate_query_parts(
-            minimum_score, severity, include_suppressed
+        return candidate_workflow_storage.postgres_candidate_workflow_counts(
+            self,
+            minimum_score=minimum_score,
+            severity=severity,
+            include_suppressed=include_suppressed,
         )
-        where = " AND ".join(f"c.{clause}" for clause in clauses)
-        query = f"""
-            WITH selected AS (
-              SELECT DISTINCT ON (group_key) candidate_id
-              FROM (
-                SELECT c.candidate_id,c.data,
-                  COALESCE(NULLIF(c.data->>'candidate_ip',''),c.candidate_id) AS group_key
-                FROM candidate_records c WHERE {where}
-              ) filtered
-              ORDER BY group_key,COALESCE(data->>'last_seen','') DESC,candidate_id DESC
-            ), current_decision AS (
-              SELECT DISTINCT ON (o.data->>'candidate_id')
-                o.data->>'candidate_id' AS candidate_id,
-                o.data->>'id' AS verdict_id,
-                o.data->>'verdict' AS verdict
-              FROM controller_objects o JOIN selected s
-                ON s.candidate_id=o.data->>'candidate_id'
-              WHERE o.kind='candidate-decision'
-                AND o.data->>'verdict' IN ('CONFIRMED_C2','FALSE_POSITIVE','UNDER_REVIEW')
-                AND o.data->>'confidence' IN ('CONFIRMED','HIGH','MEDIUM','LOW')
-                AND COALESCE(o.data->>'id','')<>''
-                AND COALESCE(o.data->>'candidate_id','')<>''
-                AND COALESCE(o.data->>'note','')<>''
-                AND COALESCE(o.data->>'created_by','')<>''
-                AND o.data->>'created_at' ~
-                  '^\\d{{4}}-\\d{{2}}-\\d{{2}}T\\d{{2}}:\\d{{2}}:\\d{{2}}.*(Z|[+-]\\d{{2}}:\\d{{2}})$'
-              ORDER BY o.data->>'candidate_id',o.data->>'created_at' DESC
-            ), current_action AS (
-              SELECT DISTINCT ON (o.data->>'candidate_id')
-                o.data->>'candidate_id' AS candidate_id,o.data->>'status' AS status
-              FROM controller_objects o JOIN current_decision d
-                ON d.candidate_id=o.data->>'candidate_id'
-                AND d.verdict_id=o.data->>'verdict_id'
-              WHERE o.kind='candidate-action'
-              ORDER BY o.data->>'candidate_id',o.data->>'created_at' DESC
-            )
-            SELECT
-              COUNT(*) FILTER (WHERE d.verdict IS NULL),
-              COUNT(*) FILTER (WHERE d.verdict='UNDER_REVIEW'),
-              COUNT(*) FILTER (WHERE d.verdict='CONFIRMED_C2'
-                AND COALESCE(a.status,'PENDING') NOT IN ('IN_PROGRESS','COMPLETED')),
-              COUNT(*) FILTER (WHERE d.verdict='CONFIRMED_C2' AND a.status='IN_PROGRESS'),
-              COUNT(*) FILTER (WHERE d.verdict='CONFIRMED_C2' AND a.status='COMPLETED'),
-              COUNT(*) FILTER (WHERE d.verdict='FALSE_POSITIVE'),
-              COUNT(*) FILTER (WHERE d.verdict='FALSE_POSITIVE'
-                OR (d.verdict='CONFIRMED_C2' AND a.status='COMPLETED'))
-            FROM selected s
-            LEFT JOIN current_decision d USING(candidate_id)
-            LEFT JOIN current_action a USING(candidate_id)
-        """  # noqa: S608 -- where is assembled from code-owned clauses
-        with self._shared_cursor() as cursor:
-            cursor.execute(query, parameters)
-            row = cursor.fetchone()
-            values = row or (0, 0, 0, 0, 0, 0, 0)
-            return dict(
-                zip(
-                    (
-                        "needs_review",
-                        "in_review",
-                        "action_required",
-                        "action_in_progress",
-                        "action_completed",
-                        "false_positive",
-                        "done",
-                    ),
-                    (int(value) for value in values),
-                    strict=True,
-                )
-            )
 
     def create_ai_run(self, run: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         from .historical_ai_storage import reject_generic_historical
@@ -7034,28 +6969,19 @@ ORDER BY source_kind,source_id
         return self._put("candidate-decision", decision["id"], decision)
 
     def list_candidate_decisions(self, candidate_id: str | None = None) -> list[dict[str, Any]]:
-        values = self._list("candidate-decision")
-        return [
-            item for item in values if candidate_id is None or item["candidate_id"] == candidate_id
-        ]
+        return candidate_workflow_storage.postgres_list_candidate_decisions(self, candidate_id)
 
     def save_candidate_action(self, action: dict[str, Any]) -> dict[str, Any]:
         return self._put("candidate-action", action["id"], action)
 
     def list_candidate_actions(self, candidate_id: str | None = None) -> list[dict[str, Any]]:
-        values = self._list("candidate-action")
-        return [
-            item for item in values if candidate_id is None or item["candidate_id"] == candidate_id
-        ]
+        return candidate_workflow_storage.postgres_list_candidate_actions(self, candidate_id)
 
     def save_candidate_ti_lookup(self, lookup: dict[str, Any]) -> dict[str, Any]:
         return self._put("candidate-ti-lookup", lookup["id"], lookup)
 
     def list_candidate_ti_lookups(self, candidate_id: str | None = None) -> list[dict[str, Any]]:
-        values = self._list("candidate-ti-lookup")
-        return [
-            item for item in values if candidate_id is None or item["candidate_id"] == candidate_id
-        ]
+        return candidate_workflow_storage.postgres_list_candidate_ti_lookups(self, candidate_id)
 
     def save_candidate_misp_action(self, action: dict[str, Any]) -> dict[str, Any]:
         return self._put("candidate-misp-action", action["id"], action)
@@ -7063,149 +6989,40 @@ ORDER BY source_kind,source_id
     def claim_candidate_misp_action(self, action: dict[str, Any]) -> bool:
         connection = self.connection
         with self._lock:
-            try:
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        "INSERT INTO controller_objects(kind,id,data) "
-                        "VALUES('candidate-misp-action',%s,%s::jsonb) "
-                        "ON CONFLICT(kind,id) DO NOTHING",
-                        (action["id"], self._json(action)),
-                    )
-                    claimed = bool(cursor.rowcount > 0)
-                connection.commit()
-                return claimed
-            except Exception:
-                connection.rollback()
-                raise
+            return candidate_workflow_storage.postgres_claim_candidate_misp_action(
+                self, connection, action
+            )
 
     def list_candidate_misp_actions(self, candidate_id: str | None = None) -> list[dict[str, Any]]:
-        values = self._list("candidate-misp-action")
-        return [
-            item for item in values if candidate_id is None or item["candidate_id"] == candidate_id
-        ]
+        return candidate_workflow_storage.postgres_list_candidate_misp_actions(self, candidate_id)
 
     def list_candidate_workflow_records(
         self, candidate_ids: list[str]
     ) -> dict[str, list[dict[str, Any]]]:
-        records: dict[str, list[dict[str, Any]]] = {
-            "decisions": [],
-            "actions": [],
-            "lookups": [],
-            "misp_actions": [],
-        }
-        selected = list(dict.fromkeys(candidate_ids))
-        if not selected:
-            return records
-        kinds = {
-            "candidate-decision": "decisions",
-            "candidate-action": "actions",
-            "candidate-ti-lookup": "lookups",
-            "candidate-misp-action": "misp_actions",
-        }
-        with self._shared_cursor() as cursor:
-            cursor.execute(
-                "SELECT kind,data FROM controller_objects "
-                "WHERE kind=ANY(%s) AND data->>'candidate_id'=ANY(%s)",
-                (list(kinds), selected),
-            )
-            rows = cursor.fetchall()
-            for kind, value in rows:
-                records[kinds[str(kind)]].append(
-                    value if isinstance(value, dict) else json.loads(value)
-                )
-            return records
+        return candidate_workflow_storage.postgres_list_candidate_workflow_records(
+            self, candidate_ids
+        )
 
     @staticmethod
     def _lock_candidate_parent_first(cursor: Any, candidate_id: str) -> tuple[str, Any] | None:
         # Discovery is deliberately unlocked. Never acquire a job after a candidate lock.
-        cursor.execute(
-            "SELECT job_id FROM candidate_records WHERE candidate_id=%s", (candidate_id,)
-        )
-        owner = cursor.fetchone()
-        if owner is None:
-            return None
-        job_id = str(owner[0])
-        cursor.execute(
-            "SELECT id FROM controller_objects WHERE kind='job' AND id=%s FOR UPDATE",
-            (job_id,),
-        )
-        if cursor.fetchone() is None:
-            return None
-        cursor.execute(
-            "SELECT job_id,data FROM candidate_records WHERE candidate_id=%s FOR UPDATE",
-            (candidate_id,),
-        )
-        row = cursor.fetchone()
-        if row is None or str(row[0]) != job_id:
-            return None
-        return job_id, row[1]
+        return candidate_workflow_storage.postgres_lock_candidate_parent_first(cursor, candidate_id)
 
     def update_candidate(self, candidate_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
-        """Update a candidate by ID across all jobs."""
+        "Update a candidate by ID across all jobs."
         connection = self.connection
         with self._lock:
-            try:
-                with connection.cursor() as cursor:
-                    row = self._lock_candidate_parent_first(cursor, candidate_id)
-                    if row is None:
-                        connection.commit()
-                        return None
-                    if ("id" in updates and updates["id"] != candidate_id) or (
-                        "job_id" in updates and updates["job_id"] != row[0]
-                    ):
-                        raise ValueError("candidate identity is immutable")
-                    value = row[1]
-                    updated = value if isinstance(value, dict) else json.loads(value)
-                    updated = deepcopy(updated)
-                    updates_copy = deepcopy(updates)
-                    if "score_adjustment" in updates_copy:
-                        adjustment = updates_copy.pop("score_adjustment")
-                        updated["score"] = max(
-                            0, min(100, int(updated.get("score", 0)) + int(adjustment))
-                        )
-                    if "exclude_reason" in updates_copy:
-                        updated["excluded"] = True
-                        updated["exclude_reason"] = updates_copy.pop("exclude_reason")
-                    updated.update(updates_copy)
-                    updated["updated_at"] = datetime.now(UTC).isoformat()
-                    cursor.execute(
-                        "UPDATE candidate_records SET "
-                        "score=%s,severity=%s,excluded=%s,data=%s::jsonb "
-                        "WHERE candidate_id=%s",
-                        (
-                            int(updated.get("score", 0)),
-                            str(updated.get("severity", "")),
-                            bool(updated.get("excluded", False)),
-                            self._json(updated),
-                            candidate_id,
-                        ),
-                    )
-                connection.commit()
-                return deepcopy(updated)
-            except Exception:
-                connection.rollback()
-                raise
+            return candidate_workflow_storage.postgres_update_candidate(
+                self, connection, candidate_id, updates
+            )
 
     def delete_candidate(self, candidate_id: str) -> bool:
-        """Delete a candidate by ID across all jobs."""
+        "Delete a candidate by ID across all jobs."
         connection = self.connection
         with self._lock:
-            try:
-                with connection.cursor() as cursor:
-                    if self._lock_candidate_parent_first(cursor, candidate_id) is None:
-                        connection.commit()
-                        return False
-                    cursor.execute(
-                        "DELETE FROM candidate_records WHERE candidate_id=%s "
-                        "RETURNING candidate_id",
-                        (candidate_id,),
-                    )
-                    deleted = cursor.fetchone() is not None
-                connection.commit()
-                return deleted
-            except Exception:
-                connection.rollback()
-                raise
+            return candidate_workflow_storage.postgres_delete_candidate(
+                self, connection, candidate_id
+            )
 
     def save_flow_label(self, label: dict[str, Any]) -> dict[str, Any]:
         return self._put("flow_label", label["id"], label)
