@@ -32,6 +32,7 @@ from c2hunter_analysis.pcap_postings import (
 )
 
 from . import _baseline_storage as baseline_storage
+from . import _candidate_result_storage as candidate_result_storage
 from . import _candidate_workflow_storage as candidate_workflow_storage
 from . import _detector_preset_storage as detector_preset_storage
 from . import historical_ai as historical_dto
@@ -3815,23 +3816,21 @@ class MemoryRepository(
 
     def save_candidates(self, job_id: str, candidates: list[dict[str, Any]]) -> None:
         with self._lock:
-            if job_id not in self.jobs:
-                raise ValueError("candidate parent job not found")
-            self.candidates[job_id] = deepcopy(candidates)
+            candidate_result_storage.memory_save_candidates(
+                self, job_id, candidates, copy_value=lambda value: deepcopy(value)
+            )
 
     def get_candidates(self, job_id: str) -> list[dict[str, Any]]:
         with self._lock:
-            return deepcopy(self.candidates.get(job_id, []))
+            return candidate_result_storage.memory_get_candidates(
+                self, job_id, copy_value=lambda value: deepcopy(value)
+            )
 
     def get_candidate(self, candidate_id: str) -> tuple[str, dict[str, Any]] | None:
         with self._lock:
-            for job_id, candidates in self.candidates.items():
-                candidate = next(
-                    (item for item in candidates if item.get("id") == candidate_id), None
-                )
-                if candidate is not None:
-                    return job_id, deepcopy(candidate)
-            return None
+            return candidate_result_storage.memory_get_candidate(
+                self, candidate_id, copy_value=lambda value: deepcopy(value)
+            )
 
     def query_candidates(
         self,
@@ -3841,14 +3840,13 @@ class MemoryRepository(
         include_suppressed: bool = False,
     ) -> list[tuple[str, dict[str, Any]]]:
         with self._lock:
-            return [
-                (job_id, deepcopy(candidate))
-                for job_id, candidates in self.candidates.items()
-                for candidate in candidates
-                if int(candidate.get("score", 0)) >= minimum_score
-                and (severity is None or candidate.get("severity") == severity)
-                and (include_suppressed or not candidate.get("excluded", False))
-            ]
+            return candidate_result_storage.memory_query_candidates(
+                self,
+                minimum_score=minimum_score,
+                severity=severity,
+                include_suppressed=include_suppressed,
+                copy_value=lambda value: deepcopy(value),
+            )
 
     def query_candidate_page(
         self,
@@ -3860,45 +3858,16 @@ class MemoryRepository(
         page: int,
         page_size: int,
     ) -> tuple[list[tuple[str, dict[str, Any]]], int]:
-        rows = self.query_candidates(
+        return candidate_result_storage.memory_query_candidate_page(
+            self,
             minimum_score=minimum_score,
             severity=severity,
             include_suppressed=include_suppressed,
+            sort=sort,
+            page=page,
+            page_size=page_size,
+            copy_value=lambda value: deepcopy(value),
         )
-        grouped: dict[str, tuple[str, dict[str, Any], int]] = {}
-        for job_id, candidate in rows:
-            candidate_id = str(candidate["id"])
-            candidate_ip = str(candidate.get("candidate_ip") or "")
-            group_key = candidate_ip or f"candidate:{candidate_id}"
-            existing = grouped.get(group_key)
-            occurrence_count = 1 if existing is None else existing[2] + 1
-            if existing is None or (str(candidate.get("last_seen", "")), candidate_id) > (
-                str(existing[1].get("last_seen", "")),
-                str(existing[1]["id"]),
-            ):
-                grouped[group_key] = (job_id, candidate, occurrence_count)
-            else:
-                grouped[group_key] = (existing[0], existing[1], occurrence_count)
-        rows = []
-        for job_id, candidate, occurrence_count in grouped.values():
-            projected = deepcopy(candidate)
-            if occurrence_count > 1:
-                projected["occurrence_count"] = occurrence_count
-                projected["duplicate_count"] = occurrence_count - 1
-            rows.append((job_id, projected))
-        descending = sort.startswith("-")
-        field = sort.removeprefix("-")
-        if field == "score":
-            rows.sort(
-                key=lambda row: (float(row[1].get(field, 0) or 0), str(row[1]["id"])),
-                reverse=descending,
-            )
-        else:
-            rows.sort(
-                key=lambda row: (str(row[1].get(field, "")), str(row[1]["id"])), reverse=descending
-            )
-        start = (page - 1) * page_size
-        return rows[start : start + page_size], len(rows)
 
     def query_candidate_refs(
         self,
@@ -3907,14 +3876,12 @@ class MemoryRepository(
         severity: str | None,
         include_suppressed: bool,
     ) -> list[tuple[str, bool]]:
-        return [
-            (str(candidate["id"]), bool(candidate.get("excluded", False)))
-            for _, candidate in self.query_candidates(
-                minimum_score=minimum_score,
-                severity=severity,
-                include_suppressed=include_suppressed,
-            )
-        ]
+        return candidate_result_storage.memory_query_candidate_refs(
+            self,
+            minimum_score=minimum_score,
+            severity=severity,
+            include_suppressed=include_suppressed,
+        )
 
     def candidate_workflow_counts(
         self,
@@ -4146,7 +4113,9 @@ class MemoryRepository(
 
     def list_candidate_sets(self) -> dict[str, list[dict[str, Any]]]:
         with self._lock:
-            return deepcopy(self.candidates)
+            return candidate_result_storage.memory_list_candidate_sets(
+                self, copy_value=lambda value: deepcopy(value)
+            )
 
     def get_integration_settings(self) -> dict[str, Any] | None:
         with self._lock:
@@ -6604,51 +6573,15 @@ class SQLiteRepository(
 
     def save_candidates(self, job_id: str, candidates: list[dict[str, Any]]) -> None:
         with self._lock:
-            try:
-                self.connection.execute("BEGIN IMMEDIATE")
-                if (
-                    self.connection.execute(
-                        "SELECT 1 FROM objects WHERE kind='job' AND id=?", (job_id,)
-                    ).fetchone()
-                    is None
-                ):
-                    raise ValueError("candidate parent job not found")
-                self.connection.execute("DELETE FROM candidate_records WHERE job_id=?", (job_id,))
-                self.connection.executemany(
-                    "INSERT INTO candidate_records("
-                    "candidate_id,job_id,position,score,severity,excluded,data"
-                    ") VALUES(?,?,?,?,?,?,?)",
-                    [
-                        (
-                            str(candidate["id"]),
-                            job_id,
-                            position,
-                            int(candidate.get("score", 0)),
-                            str(candidate.get("severity", "")),
-                            int(bool(candidate.get("excluded", False))),
-                            self._serialize(candidate),
-                        )
-                        for position, candidate in enumerate(candidates)
-                    ],
-                )
-                self.connection.commit()
-            except Exception:
-                self.connection.rollback()
-                raise
+            candidate_result_storage.sqlite_save_candidates(self, job_id, candidates)
 
     def get_candidates(self, job_id: str) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self.connection.execute(
-                "SELECT data FROM candidate_records WHERE job_id=? ORDER BY position", (job_id,)
-            ).fetchall()
-            return [json.loads(row[0]) for row in rows]
+            return candidate_result_storage.sqlite_get_candidates(self, job_id)
 
     def get_candidate(self, candidate_id: str) -> tuple[str, dict[str, Any]] | None:
         with self._lock:
-            row = self.connection.execute(
-                "SELECT job_id,data FROM candidate_records WHERE candidate_id=?", (candidate_id,)
-            ).fetchone()
-            return (str(row[0]), json.loads(row[1])) if row else None
+            return candidate_result_storage.sqlite_get_candidate(self, candidate_id)
 
     def query_candidates(
         self,
@@ -6658,32 +6591,20 @@ class SQLiteRepository(
         include_suppressed: bool = False,
     ) -> list[tuple[str, dict[str, Any]]]:
         with self._lock:
-            clauses = ["CAST(json_extract(data,'$.score') AS INTEGER)>=?"]
-            parameters: list[Any] = [minimum_score]
-            if severity is not None:
-                clauses.append("json_extract(data,'$.severity')=?")
-                parameters.append(severity)
-            if not include_suppressed:
-                clauses.append("COALESCE(json_extract(data,'$.excluded'),0)=0")
-            rows = self.connection.execute(
-                "SELECT job_id,data FROM candidate_records WHERE "  # noqa: S608 -- clauses are code-owned and values are bound
-                + " AND ".join(clauses),
-                parameters,
-            ).fetchall()
-            return [(str(row[0]), json.loads(row[1])) for row in rows]
+            return candidate_result_storage.sqlite_query_candidates(
+                self,
+                minimum_score=minimum_score,
+                severity=severity,
+                include_suppressed=include_suppressed,
+            )
 
     @staticmethod
     def _candidate_query_parts(
         minimum_score: int, severity: str | None, include_suppressed: bool
     ) -> tuple[list[str], list[Any]]:
-        clauses = ["score>=?"]
-        parameters: list[Any] = [minimum_score]
-        if severity is not None:
-            clauses.append("severity=?")
-            parameters.append(severity)
-        if not include_suppressed:
-            clauses.append("excluded=0")
-        return clauses, parameters
+        return candidate_result_storage.sqlite_candidate_query_parts(
+            minimum_score, severity, include_suppressed
+        )
 
     def query_candidate_page(
         self,
@@ -6696,51 +6617,15 @@ class SQLiteRepository(
         page_size: int,
     ) -> tuple[list[tuple[str, dict[str, Any]]], int]:
         with self._lock:
-            clauses, parameters = self._candidate_query_parts(
-                minimum_score, severity, include_suppressed
+            return candidate_result_storage.sqlite_query_candidate_page(
+                self,
+                minimum_score=minimum_score,
+                severity=severity,
+                include_suppressed=include_suppressed,
+                sort=sort,
+                page=page,
+                page_size=page_size,
             )
-            field = sort.removeprefix("-")
-            direction = "DESC" if sort.startswith("-") else "ASC"
-            columns = {
-                "score": "score",
-                "severity": "severity",
-                "candidate_ip": "json_extract(data,'$.candidate_ip')",
-                "first_seen": "json_extract(data,'$.first_seen')",
-                "last_seen": "json_extract(data,'$.last_seen')",
-            }
-            order_column = columns[field]
-            where = " AND ".join(clauses)
-            group_key = "COALESCE(NULLIF(json_extract(data,'$.candidate_ip'),''),candidate_id)"
-            total = int(
-                self.connection.execute(
-                    f"SELECT COUNT(DISTINCT {group_key}) FROM candidate_records WHERE {where}",  # noqa: S608 -- expressions are code-owned
-                    parameters,
-                ).fetchone()[0]
-            )
-            rows = self.connection.execute(
-                "WITH filtered AS ("  # noqa: S608 -- columns and clauses are code-owned
-                f"SELECT job_id,candidate_id,score,severity,data,{group_key} AS group_key "
-                f"FROM candidate_records WHERE {where}"
-                "), ranked AS ("
-                "SELECT job_id,candidate_id,score,severity,data,"
-                "COUNT(*) OVER (PARTITION BY group_key) AS occurrence_count,"
-                "ROW_NUMBER() OVER (PARTITION BY group_key "
-                "ORDER BY COALESCE(json_extract(data,'$.last_seen'),'') DESC,"
-                "candidate_id DESC) AS rank "
-                "FROM filtered) "
-                "SELECT job_id,data,occurrence_count FROM ranked WHERE rank=1 "
-                f"ORDER BY {order_column} {direction},candidate_id ASC LIMIT ? OFFSET ?",
-                [*parameters, page_size, (page - 1) * page_size],
-            ).fetchall()
-            result: list[tuple[str, dict[str, Any]]] = []
-            for row in rows:
-                candidate = json.loads(row[1])
-                occurrence_count = int(row[2])
-                if occurrence_count > 1:
-                    candidate["occurrence_count"] = occurrence_count
-                    candidate["duplicate_count"] = occurrence_count - 1
-                result.append((str(row[0]), candidate))
-            return result, total
 
     def query_candidate_refs(
         self,
@@ -6750,15 +6635,12 @@ class SQLiteRepository(
         include_suppressed: bool,
     ) -> list[tuple[str, bool]]:
         with self._lock:
-            clauses, parameters = self._candidate_query_parts(
-                minimum_score, severity, include_suppressed
+            return candidate_result_storage.sqlite_query_candidate_refs(
+                self,
+                minimum_score=minimum_score,
+                severity=severity,
+                include_suppressed=include_suppressed,
             )
-            rows = self.connection.execute(
-                "SELECT candidate_id,excluded FROM candidate_records WHERE "  # noqa: S608 -- clauses are code-owned and values are bound
-                + " AND ".join(clauses),
-                parameters,
-            ).fetchall()
-            return [(str(row[0]), bool(row[1])) for row in rows]
 
     def candidate_workflow_counts(
         self,
@@ -6975,13 +6857,7 @@ class SQLiteRepository(
 
     def list_candidate_sets(self) -> dict[str, list[dict[str, Any]]]:
         with self._lock:
-            rows = self.connection.execute(
-                "SELECT job_id,data FROM candidate_records ORDER BY job_id,position"
-            ).fetchall()
-            result: dict[str, list[dict[str, Any]]] = {}
-            for job_id, data in rows:
-                result.setdefault(str(job_id), []).append(json.loads(data))
-            return result
+            return candidate_result_storage.sqlite_list_candidate_sets(self)
 
     def get_integration_settings(self) -> dict[str, Any] | None:
         return self._get("integration_settings", "global")
