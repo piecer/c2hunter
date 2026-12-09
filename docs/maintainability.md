@@ -18,6 +18,7 @@
 | Controller/Worker C2 진입점 | `controller/src/c2hunter_controller/jobs.py`, `sensor/worker/src/c2hunter_worker/analysis.py` | 공통 flow 변환/옵션 계산의 복제 |
 | Enrichment pool/future/capacity/background repository 소유 | `controller/src/c2hunter_controller/candidate_enrichment_runtime.py` | provider 정책, management 등록, primary repository 종료 |
 | Detector weight preset 저장 도메인 | `controller/src/c2hunter_controller/_detector_preset_storage.py` | schema 변경, generic CRUD, 다른 도메인의 transaction 소유 |
+| 후보 결과 저장·교체, 단건/필터/page/ref/set 조회 | `controller/src/c2hunter_controller/_candidate_result_storage.py` | workflow 변경, job publication/삭제, schema 변경, 새 transaction 정책 |
 | 후보 판단/조치/TI/MISP 이력, claim, workflow 집계 | `controller/src/c2hunter_controller/_candidate_workflow_storage.py` | 후보 결과 replacement/page/ref, publication, provider 실행, 새 transaction 정책 |
 | 분석용 도메인 값/프로토콜 | `analysis/src/c2hunter_analysis/domain.py` | FastAPI/Pydantic/저장소 구현 |
 | detector registry와 공통 실행 순서 | `analysis/src/c2hunter_analysis/detectors.py` | 추출된 beacon family의 재구현 |
@@ -42,6 +43,7 @@ Controller jobs / Worker analysis → analysis.c2_input → analysis.domain
 Controller app → candidate_enrichment_runtime
 Controller app → app_lifespan → auth_retention / candidate_enrichment_runtime
 Repository facades → _detector_preset_storage / _candidate_workflow_storage
+Repository facades → _candidate_result_storage
 
 Analysis detector registry
   ├─ detector_beacons → _detector_common → domain / tcp_sessions
@@ -140,6 +142,29 @@ Web App → FlowReview.JobFlowReviewPanel
   바꾸지 않는다. SQLite MISP claim 오류는 기존처럼 caller rollback이 필요하며, 순수 추출을
   이 경로의 자동 복구로 설명하지 않는다.
 
+### 후보 결과 저장·조회
+
+- `_candidate_result_storage.py`는 Memory/SQLite/PostgreSQL의 `save_candidates`,
+  `get_candidates`, `get_candidate`, `query_candidates`, `query_candidate_page`,
+  `query_candidate_refs`, `list_candidate_sets` 구현을 소유한다. 공개 repository signature와
+  Protocol은 유지하며, API의 public projection은 계속 `candidate_read.py`가 담당한다.
+- 단순 결과 replacement는 job 완료 publication이 아니다. `complete_job_with_candidates`의
+  validation/CAS/원자적 publication, job 삭제의 export/AI fence와 연쇄 정리는 기존 facade에 둔다.
+  workflow의 변경·판단·이력·집계도 result helper로 합치지 않는다.
+- Memory의 parent 검사·deep copy·insertion order를 유지한다. page/ref는 기존처럼 호출 시점의
+  `query_candidates`를 사용하며, helper 추출을 이유로 새로운 바깥 lock을 추가하지 않는다.
+- SQLite replacement의 `BEGIN IMMEDIATE`, parent 확인, DELETE/INSERT, commit/rollback과
+  reader의 JSON materialization까지 기존 lock 범위를 유지한다. 같은 facade reader의 보호를
+  다중 연결/다중 요청 전체의 snapshot 보장으로 확대 해석하지 않는다.
+- PostgreSQL writer는 connection을 기존 facade lock 전에 capture한다. reader의
+  `_shared_cursor`는 기존 transaction 소유권을 판정하며, borrowed transaction을 완료하지 않는다.
+  query/sort 계산과 cursor 획득의 순서 및 실패 시점도 계약이다.
+- SQL의 `_candidate_query_parts`는 기존 staticmethod 경로를 유지한다. 해당 helper와
+  serializer/JSON/cursor hook을 미리 bound callable로 저장하지 않아 call-time 교체를 보존한다.
+- backend별 동점 정렬·NULL/누락 값·변환 오류·중복 ID·빈 candidate set 차이는 의도적으로
+  정규화하지 않는다. SQLite 일반 query의 JSON 필드와 page/ref의 indexed column 사용,
+  IP 묶음·대표 선택·occurrence/duplicate count와 원래 SQL/parameter 순서도 그대로 유지한다.
+
 ### Web 이력과 비동기 작업
 
 - 적용된 목록 상태는 URL, 입력 중 draft는 화면 상태, pending edit/delete는 해당 페이지
@@ -202,10 +227,16 @@ Go 연동 시험은 offline producer 검증을 위해 `GOTOOLCHAIN=local`을 사
   controller/tests/test_candidate_fencing.py \
   controller/tests/test_sqlite_candidate_reader_visibility.py
 
+# 후보 결과 저장·조회 domain (실제 PostgreSQL gate는 아래 fixture가 필요)
+.venv/bin/pytest -q \
+  controller/tests/test_candidate_result_storage.py \
+  controller/tests/test_candidate_result_postgres.py
+
 # 운영 DB가 아닌 명시적으로 준비한 private PostgreSQL에서만 실행
 # C2H_TEST_OWNED_POSTGRES_DSN="$OWNED_DSN" .venv/bin/pytest -q \
 #   controller/tests/test_detector_preset_postgres.py
 # 같은 private DSN에서 controller/tests/test_candidate_workflow_postgres.py도 실행한다.
+# 후보 결과 저장·조회는 controller/tests/test_candidate_result_postgres.py로 검증한다.
 # 기존 publication/fencing PG 시험은 동일 소유 DB의 {"dsn": ...} 파일을 H2H3_PG_FIXTURE로 받는다.
 # fixture 미설정 skip이나 driver double을 실제 PostgreSQL 검증으로 세지 않는다.
 
@@ -274,6 +305,8 @@ Web route 추출은 `npm --prefix web run test:e2e -- e2e/view-navigation.spec.t
 [2차 실행 계획](../.hermes/plans/2026-12-08_135811-maintainability-phase2.md)에 기록한다.
 candidate-workflow 저장 책임, 명시적 lifespan, enrichment 실패 보정의 범위는
 [3차 실행 계획](../.hermes/plans/2026-12-08_174249-maintainability-phase3.md)에 기록한다.
-나머지 후보 결과/page/ref·job publication·capture/artifact·sensor 저장 도메인 분리,
+후보 결과 replacement/page/ref/query/set 분리의 보존 계약과 실행 결과는
+[후보 결과 저장·조회 실행 계획](../.hermes/plans/2026-12-08_224832-candidate-result-storage.md)에 기록한다.
+나머지 job publication·capture/artifact·sensor 저장 도메인 분리,
 전역 generation/capacity 상한과 worker persistence/crash 복구는 별도 계약이 필요한 후속 과제다.
 소유권 추출이나 일부 실패 보정을 기존의 모든 동시성 문제 해결로 표현하지 않는다.

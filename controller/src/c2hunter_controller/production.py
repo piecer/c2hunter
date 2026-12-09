@@ -35,6 +35,7 @@ from c2hunter_analysis.pcap_postings import (
 )
 
 from c2hunter_controller import _baseline_storage as baseline_storage
+from c2hunter_controller import _candidate_result_storage as candidate_result_storage
 from c2hunter_controller import _candidate_workflow_storage as candidate_workflow_storage
 from c2hunter_controller import _detector_preset_storage as detector_preset_storage
 from c2hunter_controller import historical_ai as historical_dto
@@ -6510,60 +6511,19 @@ ORDER BY source_kind,source_id
     def save_candidates(self, job_id: str, candidates: list[dict[str, Any]]) -> None:
         connection = self.connection
         with self._lock:
-            try:
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        "SELECT id FROM controller_objects WHERE kind='job' AND id=%s FOR UPDATE",
-                        (job_id,),
-                    )
-                    if cursor.fetchone() is None:
-                        raise ValueError("candidate parent job not found")
-                    cursor.execute("DELETE FROM candidate_records WHERE job_id=%s", (job_id,))
-                    cursor.executemany(
-                        "INSERT INTO candidate_records("
-                        "candidate_id,job_id,position,score,severity,excluded,data"
-                        ") VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb)",
-                        [
-                            (
-                                str(candidate["id"]),
-                                job_id,
-                                position,
-                                int(candidate.get("score", 0)),
-                                str(candidate.get("severity", "")),
-                                bool(candidate.get("excluded", False)),
-                                self._json(candidate),
-                            )
-                            for position, candidate in enumerate(candidates)
-                        ],
-                    )
-                    cursor.execute(
-                        "INSERT INTO audit_events(kind,object_id,occurred_at,data) "
-                        "VALUES('candidates',%s,%s,%s::jsonb)",
-                        (job_id, datetime.now(UTC), self._json(candidates)),
-                    )
-                connection.commit()
-            except Exception:
-                connection.rollback()
-                raise
+            candidate_result_storage.postgres_save_candidates(
+                self, job_id, candidates, connection=connection, timestamp=lambda: datetime.now(UTC)
+            )
 
     def get_candidates(self, job_id: str) -> list[dict[str, Any]]:
         with self._shared_cursor() as cursor:
-            cursor.execute(
-                "SELECT data FROM candidate_records WHERE job_id=%s ORDER BY position", (job_id,)
-            )
-            rows = cursor.fetchall()
-            return [row[0] if isinstance(row[0], dict) else json.loads(row[0]) for row in rows]
+            return candidate_result_storage.postgres_get_candidates(self, job_id, cursor=cursor)
 
     def get_candidate(self, candidate_id: str) -> tuple[str, dict[str, Any]] | None:
         with self._shared_cursor() as cursor:
-            cursor.execute(
-                "SELECT job_id,data FROM candidate_records WHERE candidate_id=%s", (candidate_id,)
+            return candidate_result_storage.postgres_get_candidate(
+                self, candidate_id, cursor=cursor
             )
-            row = cursor.fetchone()
-            if row is None:
-                return None
-            data = row[1] if isinstance(row[1], dict) else json.loads(row[1])
-            return str(row[0]), data
 
     def query_candidates(
         self,
@@ -6572,37 +6532,20 @@ ORDER BY source_kind,source_id
         severity: str | None = None,
         include_suppressed: bool = False,
     ) -> list[tuple[str, dict[str, Any]]]:
-        clauses = ["score >= %s"]
-        parameters: list[Any] = [minimum_score]
-        if severity is not None:
-            clauses.append("severity = %s")
-            parameters.append(severity)
-        if not include_suppressed:
-            clauses.append("excluded = false")
-        with self._shared_cursor() as cursor:
-            cursor.execute(
-                "SELECT job_id,data FROM candidate_records WHERE "  # noqa: S608 -- clauses are code-owned and values are bound
-                + " AND ".join(clauses),
-                parameters,
-            )
-            rows = cursor.fetchall()
-            return [
-                (str(row[0]), row[1] if isinstance(row[1], dict) else json.loads(row[1]))
-                for row in rows
-            ]
+        return candidate_result_storage.postgres_query_candidates(
+            self,
+            minimum_score=minimum_score,
+            severity=severity,
+            include_suppressed=include_suppressed,
+        )
 
     @staticmethod
     def _candidate_query_parts(
         minimum_score: int, severity: str | None, include_suppressed: bool
     ) -> tuple[list[str], list[Any]]:
-        clauses = ["score >= %s"]
-        parameters: list[Any] = [minimum_score]
-        if severity is not None:
-            clauses.append("severity = %s")
-            parameters.append(severity)
-        if not include_suppressed:
-            clauses.append("excluded = false")
-        return clauses, parameters
+        return candidate_result_storage.postgres_candidate_query_parts(
+            minimum_score, severity, include_suppressed
+        )
 
     def query_candidate_page(
         self,
@@ -6614,56 +6557,16 @@ ORDER BY source_kind,source_id
         page: int,
         page_size: int,
     ) -> tuple[list[tuple[str, dict[str, Any]]], int]:
-        clauses, parameters = self._candidate_query_parts(
-            minimum_score, severity, include_suppressed
+        return candidate_result_storage.postgres_query_candidate_page(
+            self,
+            minimum_score=minimum_score,
+            severity=severity,
+            include_suppressed=include_suppressed,
+            sort=sort,
+            page=page,
+            page_size=page_size,
+            copy_value=lambda value: deepcopy(value),
         )
-        field = sort.removeprefix("-")
-        direction = "DESC" if sort.startswith("-") else "ASC"
-        columns = {
-            "score": "score",
-            "severity": "severity",
-            "candidate_ip": "data->>'candidate_ip'",
-            "first_seen": "data->>'first_seen'",
-            "last_seen": "data->>'last_seen'",
-        }
-        order_column = columns[field]
-        where = " AND ".join(clauses)
-        group_key = "COALESCE(NULLIF(data->>'candidate_ip',''),candidate_id)"
-        with self._shared_cursor() as cursor:
-            cursor.execute(
-                f"SELECT COUNT(DISTINCT {group_key}) FROM candidate_records WHERE {where}",  # noqa: S608 -- code-owned expressions
-                parameters,
-            )
-            total_row = cursor.fetchone()
-            page_query = (
-                "WITH filtered AS ("  # noqa: S608 -- clauses and sort columns are code-owned
-                f"SELECT job_id,candidate_id,score,severity,data,{group_key} AS group_key "
-                f"FROM candidate_records WHERE {where}"
-                "), ranked AS ("
-                "SELECT job_id,candidate_id,score,severity,data,"
-                "COUNT(*) OVER (PARTITION BY group_key) AS occurrence_count,"
-                "ROW_NUMBER() OVER (PARTITION BY group_key "
-                "ORDER BY COALESCE(data->>'last_seen','') DESC,candidate_id DESC) AS rank "
-                "FROM filtered) "
-                "SELECT job_id,data,occurrence_count FROM ranked WHERE rank=1 "
-                f"ORDER BY {order_column} {direction},candidate_id ASC LIMIT %s OFFSET %s"
-            )
-            cursor.execute(
-                page_query,
-                [*parameters, page_size, (page - 1) * page_size],
-            )
-            rows = cursor.fetchall()
-            total = int(total_row[0]) if total_row is not None else 0
-            result: list[tuple[str, dict[str, Any]]] = []
-            for row in rows:
-                candidate = row[1] if isinstance(row[1], dict) else json.loads(row[1])
-                candidate = deepcopy(candidate)
-                occurrence_count = int(row[2])
-                if occurrence_count > 1:
-                    candidate["occurrence_count"] = occurrence_count
-                    candidate["duplicate_count"] = occurrence_count - 1
-                result.append((str(row[0]), candidate))
-            return result, total
 
     def query_candidate_refs(
         self,
@@ -6672,17 +6575,12 @@ ORDER BY source_kind,source_id
         severity: str | None,
         include_suppressed: bool,
     ) -> list[tuple[str, bool]]:
-        clauses, parameters = self._candidate_query_parts(
-            minimum_score, severity, include_suppressed
+        return candidate_result_storage.postgres_query_candidate_refs(
+            self,
+            minimum_score=minimum_score,
+            severity=severity,
+            include_suppressed=include_suppressed,
         )
-        with self._shared_cursor() as cursor:
-            cursor.execute(
-                "SELECT candidate_id,excluded FROM candidate_records WHERE "  # noqa: S608 -- code-owned clauses
-                + " AND ".join(clauses),
-                parameters,
-            )
-            rows = cursor.fetchall()
-            return [(str(row[0]), bool(row[1])) for row in rows]
 
     def candidate_workflow_counts(
         self,
@@ -6922,14 +6820,7 @@ ORDER BY source_kind,source_id
 
     def list_candidate_sets(self) -> dict[str, list[dict[str, Any]]]:
         with self._shared_cursor() as cursor:
-            cursor.execute("SELECT job_id,data FROM candidate_records ORDER BY job_id,position")
-            rows = cursor.fetchall()
-            result: dict[str, list[dict[str, Any]]] = {}
-            for job_id, data in rows:
-                result.setdefault(str(job_id), []).append(
-                    data if isinstance(data, dict) else json.loads(data)
-                )
-            return result
+            return candidate_result_storage.postgres_list_candidate_sets(self, cursor=cursor)
 
     def get_integration_settings(self) -> dict[str, Any] | None:
         return self._get("integration_settings", "global")

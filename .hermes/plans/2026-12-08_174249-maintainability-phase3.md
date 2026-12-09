@@ -230,3 +230,9 @@ native-capability fixture 미설정 두 SKIP도 남아 있다.
 실행 명령·원본 실패·보정·해시·최종 출력과 cleanup receipt는 작업 당시
 `/home/piecer/.hermes/cache/scratch/c2hunter-maintainability-phase3-gx6qqr0i/` 및 연결된
 독립 리뷰 scratch에 기록했다. scratch는 임시 증거이며 영구 보관이나 운영 배포 증거가 아니다.
+
+## 후속 실행
+
+3차에서 제외한 후보 결과 replacement/page/ref/general query/set 저장 책임은
+[후보 결과 저장·조회 실행 계획](2026-12-08_224832-candidate-result-storage.md)에서 별도 순수 추출로
+진행한다. 위 3차 검증 결과를 새 추출의 실행 결과로 재사용하지 않는다.
