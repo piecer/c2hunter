@@ -1,0 +1,57 @@
+import { expect, test } from '@playwright/test';
+import { installApiFixture } from './route-fixture';
+
+const filters = { version: 1, include: [{ candidate_ip: '2001:db8::/64', protocol: 'TCP', port: 0 }, { protocol: 'UDP', destination_port: 53 }], exclude: [{ candidate_ip: '198.51.100.0/24', has_payload: true }] };
+
+test('flow filter text copy/paste and local presets survive reload without implicit application', async ({ page, context }, testInfo) => {
+  await installApiFixture(page);
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.goto('/login');
+  await page.getByLabel(/^(Username|사용자 이름)$/).fill('analyst');
+  await page.getByRole('button', { name: /^(Development login|개발 로그인)$/ }).click();
+  await expect(page.getByRole('heading', { name: 'Dashboard' })).toBeVisible();
+  await page.goto('/analyses/job-1');
+  await page.getByRole('button', { name: '작업 정보', exact: true }).click();
+  await page.getByText('필터 텍스트 · 저장된 필터', { exact: true }).click();
+  const editor = page.getByLabel('필터 텍스트 (JSON)');
+  await editor.fill(JSON.stringify(filters, null, 2));
+  await page.getByRole('button', { name: '필터 텍스트 복사', exact: true }).click();
+  await expect(page.getByText('필터 텍스트를 복사했습니다.')).toBeVisible();
+  const clipboard = await page.evaluate(() => navigator.clipboard.readText());
+  expect(JSON.parse(clipboard)).toEqual(filters);
+  await editor.fill('');
+  await editor.focus();
+  await page.keyboard.press('Control+V');
+  await expect(editor).toHaveValue(clipboard);
+  const request = page.waitForRequest(request => {
+    const url = new URL(request.url());
+    return url.pathname.endsWith('/job-1/flows') && url.searchParams.getAll('include_filter').length === 2;
+  });
+  await page.getByRole('button', { name: '텍스트 적용', exact: true }).click();
+  const parameters = new URL((await request).url()).searchParams;
+  expect(parameters.getAll('include_filter').map(value => JSON.parse(value))).toEqual(filters.include);
+  expect(parameters.getAll('exclude_filter').map(value => JSON.parse(value))).toEqual(filters.exclude);
+  await expect(page.getByLabel('Filter 1 endpoint IP or CIDR')).toHaveValue('2001:db8::/64');
+  await page.getByLabel('저장 필터 이름', { exact: true }).fill('야간 분석 / IPv6');
+  await page.getByRole('button', { name: '새 필터 저장', exact: true }).click();
+  await expect(page.getByText('이 브라우저에 필터를 저장했습니다.')).toBeVisible();
+  await page.reload();
+  await page.getByRole('button', { name: '작업 정보', exact: true }).click();
+  await page.getByText('필터 텍스트 · 저장된 필터', { exact: true }).click();
+  await expect(page.getByLabel('Filter 1 endpoint IP or CIDR')).toHaveValue('');
+  await page.getByRole('combobox', { name: '저장된 필터', exact: true }).selectOption('야간 분석 / IPv6');
+  await page.getByRole('button', { name: '저장 필터 불러오기', exact: true }).click();
+  expect(JSON.parse(await editor.inputValue())).toEqual(filters);
+  await expect(page.getByLabel('Filter 1 endpoint IP or CIDR')).toHaveValue('');
+  await editor.fill('{"version":1,"include":[],"exclude":[{}]}');
+  await page.getByRole('button', { name: '텍스트 적용', exact: true }).click();
+  await expect(page.getByRole('alert').filter({ hasText: '필터 텍스트 오류' })).toBeVisible();
+  await expect(page.getByLabel('Filter 1 payload only')).toBeChecked();
+  await page.getByRole('button', { name: '저장 필터 불러오기', exact: true }).click();
+  await page.setViewportSize({ width: 420, height: 900 });
+  const panel = page.locator('.flow-filter-reuse');
+  expect(await panel.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  expect(await editor.evaluate(element => element.clientWidth >= element.parentElement!.clientWidth * 0.85)).toBe(true);
+  expect(await page.locator('body').evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await panel.screenshot({ path: testInfo.outputPath('filter-reuse-mobile.png') });
+});
