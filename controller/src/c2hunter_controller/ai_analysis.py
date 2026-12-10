@@ -18,6 +18,7 @@ from c2hunter_analysis.behavior_discovery import (
     BehaviorDiscoveryResult,
     discover_behavior_candidates,
 )
+from c2hunter_analysis.c2_input import select_target_records
 from c2hunter_analysis.domain import AnalysisContext, Flow, normalize_tcp_syn_observations
 from pydantic import (
     BaseModel,
@@ -481,7 +482,13 @@ def build_unfinalized_evidence_bundle(
         )
     source_job = job or {}
     raw_flows = source_job.get("flow_records", [])
-    flows = [dict(item) for item in raw_flows if isinstance(item, dict)]
+    flows = [
+        dict(item)
+        for item in select_target_records(
+            [item for item in raw_flows if isinstance(item, dict)],
+            source_job.get("analysis", {}),
+        )
+    ]
     external_ip = str(candidate.get("candidate_ip", ""))
     candidate_flows = [
         flow
@@ -547,7 +554,8 @@ def validate_assessment_evidence(
 
 def _analysis_context_from_job(job: dict[str, Any]) -> AnalysisContext | None:
     flows: list[Flow] = []
-    for stored in job.get("flow_records", []):
+    records = [item for item in job.get("flow_records", []) if isinstance(item, dict)]
+    for stored in select_target_records(records, job.get("analysis", {})):
         if not isinstance(stored, dict) or not stored.get("timestamp"):
             continue
         try:

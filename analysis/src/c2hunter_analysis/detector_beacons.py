@@ -24,6 +24,7 @@ class _BeaconStream:
     period: float
     cv: float
     event_count: int
+    packet_events: list[list[tuple[str, Flow]]] | None = None
 
 
 def _packet_beacon_events(
@@ -74,6 +75,32 @@ def _packet_beacon_events(
     if not all(any((flow.payload_length or 0) > 0 for _, flow in event) for event in events):
         return []
     return events
+
+
+def _event_shape_metrics(events: list[list[tuple[str, Flow]]]) -> dict[str, float]:
+    """Compare complete exchanges, including every retained control/data row.
+
+    Byte volume alone could hide variable payload. Require both to repeat;
+    packet support still uses the existing per-event low-volume bound. Never
+    reinterpret the legacy per-row CV. Only the existing conservative
+    packet-burst partition may use this path.
+    """
+    dimensions = {
+        "event_size_coefficient_of_variation": [
+            sum(flow.total_bytes for _, flow in event) for event in events
+        ],
+        "event_payload_coefficient_of_variation": [
+            sum(flow.payload_length or 0 for _, flow in event) for event in events
+        ],
+    }
+    metrics: dict[str, float] = {}
+    for name, values in dimensions.items():
+        average = statistics.fmean(values)
+        if average <= 0:
+            # Missing byte metadata is not evidence of stable exchange volume.
+            return {}
+        metrics[name] = statistics.pstdev(values) / average
+    return metrics
 
 
 def _regular_beacon_streams(
@@ -128,6 +155,7 @@ def _regular_beacon_streams(
         mean = statistics.fmean(intervals)
         cv = statistics.pstdev(intervals) / mean if mean else math.inf
         event_count = len(selected)
+        events = None
         if mean <= 0 or cv > maximum_cv:
             events = _packet_beacon_events(ordered, minimum)
             if not events:
@@ -141,7 +169,7 @@ def _regular_beacon_streams(
             mean = statistics.fmean(intervals)
             cv = statistics.pstdev(intervals) / mean if mean else math.inf
         if mean > 0 and cv <= maximum_cv:
-            regular.append(_BeaconStream(key, ordered, mean, cv, event_count))
+            regular.append(_BeaconStream(key, ordered, mean, cv, event_count, events))
     return regular
 
 
@@ -234,7 +262,15 @@ class SingleHostCompositeBeaconDetector:
                 average_packets = (
                     sum(flow.packet_count for _, flow in selected) / stream.event_count
                 )
-                if (payload_stability < 0.60 and size_cv > 0.20) or average_packets > 10:
+                event_metrics = (
+                    _event_shape_metrics(stream.packet_events) if stream.packet_events else {}
+                )
+                stable_events = bool(event_metrics) and all(
+                    value <= 0.20 for value in event_metrics.values()
+                )
+                if (
+                    payload_stability < 0.60 and size_cv > 0.20 and not stable_events
+                ) or average_packets > 10:
                     continue
                 metrics: dict[str, object] = {
                     "sample_count": len(selected),
@@ -246,6 +282,7 @@ class SingleHostCompositeBeaconDetector:
                     "average_packets": average_packets,
                     "distinct_sensors": len({flow.sensor_id for _, flow in selected}),
                 }
+                metrics.update(event_metrics)
                 if host_mode:
                     metrics.update(
                         detection_scope="HOST",

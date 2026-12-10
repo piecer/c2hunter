@@ -30,6 +30,31 @@ Allowlist와 점수 정책을 적용한 뒤 `(-score, candidate_ip)` 순으로 �
 정상적으로 완료된 분석을 실행 실패로 바꾸지는 않는다. 원본 flow와 관측 증거는 유지한다.
 이 옵션은 탐지 계산량 전체나 별도 AI/BEHAVIOR 검토 풀을 제한하는 옵션이 아니다.
 
+### 특정 IP 한 개 분석 / target IP
+
+새 C2 분석의 `analysis.target_ip`에 IPv4 또는 IPv6 주소 한 개를 지정하면 해당 주소가
+송신 또는 수신 끝점인 트래픽만 탐지·점수 계산에 사용한다. LIVE/HISTORICAL,
+staged PCAP 업로드와 legacy PCAP query에서 지원한다. 호스트명, CIDR, zone ID,
+빈 문자열은 허용하지 않으며 IPv6 주소 표기는 정규화한다. 포트는 제한하지 않는다.
+
+- UI의 `Target IP (분석 대상 IP)`는 선택 항목이다. 단일 호스트 비콘 탐지를 원하면
+  `Single-host detection (단일 호스트 탐지)`도 별도로 선택한다. 대상 IP 지정 자체는
+  탐지 임계값을 낮추거나 다중 호스트 근거를 만들어내지 않는다.
+- 재분석 요청의 최상위 `target_ip`를 생략하면 부모 설정을 상속한다. 다른 주소로
+  교체할 수 있고, 명시적 `null`은 대상 제한만 해제한다. 기존 `traffic_selection`이
+  있다면 그 입력과의 교집합에 적용되며, 대상 해제는 해당 필터를 초기화하지 않는다.
+- 원본 raw 기록·PCAP·수집 범위/누락 경고는 보존한다. 표시된 작업 flow/packet 합계는
+  보존 데이터 전체이며 대상에 일치한 분석 입력 수를 뜻하지 않는다. 내부 IP를 지정하면
+  그 호스트가 접촉한 여러 외부 피어가 후보로 나올 수 있다.
+- 일치하는 데이터가 없으면 빈 입력/후보 0개가 된다. 이는 해당 IP가 안전하다는 뜻이
+  아니다. 주소, 수집 범위, 기존 필터와 단일 호스트 옵션을 함께 확인해야 한다.
+- 다른 모듈에서는 주소 지정을 거절한다. 초기 요청의 비어 있는 대상은 기존 직렬화
+  기본값을 바꾸지 않는다. 같은 요청 키로 다른 대상을 지정하면 충돌로 거절한다.
+- 대상 선택은 캡처 BPF를 바꾸거나 수집하지 않은 트래픽을 복구하지 않는다.
+- 일반 Flow 조회는 보존된 원본을 유지한다. API에서 탐지 범위와 같은 입력만 조회하려면
+  `GET /api/v1/analysis-jobs/{job_id}/flows?analysis_scope=true`를 사용한다. 이후의
+  `candidate_ip` 등 조회 필터는 선택된 범위 안에 적용하며 원본 기록은 변경하지 않는다.
+
 ### C2 재분석 입력 선택 / reanalysis traffic selection
 
 `POST /api/v1/analysis-jobs/{job_id}/reanalyze`의 선택적 `traffic_selection`은
@@ -226,10 +251,20 @@ Evidence metrics: sample count, period, jitter/CV, autocorrelation, size similar
 이 evidence가 있는 단일 host 감점은 -10으로 완화한다. 따라서 낮은 점수까지 표시하는
 hunting 설정에서는 단일 감염 초기 단계도 검토할 수 있다.
 
+packet 단위 시간열이 위의 보수적인 burst 분할을 통과한 경우에는 추가로 event 간
+전체 byte 합계와 payload 길이 합계의 CV를 검사한다. 두 CV가 모두 0.20 이하이면
+동일 Payload hash/packet-size 조건을 보완할 수 있다. 작은 ACK와 큰 data packet이
+매번 같은 형태로 반복돼도 개별 packet 크기가 다르다는 이유만으로 놓치지 않기 위함이다.
+평균값이 0이거나 관측이 부족한 경우 안정성 근거로 사용하지 않으며, 기존 event당
+packet 제한과 주기·TCP·대용량 정책을 유지한다. 일반 집계 Flow의 의미는 바꾸지 않는다.
+원래 `size_coefficient_of_variation`은 그대로 두고, event의 전체 byte와 payload CV는
+각각 `event_size_coefficient_of_variation`, `event_payload_coefficient_of_variation`으로
+별도 기록한다. 이는 포트 80/443의 예외 처리가 아니라 모든 포트에 같은 기준을 적용한다.
+
 각 시간열에서 주기와 Payload/크기 조건을 함께 확인하고, 위 우선순위로 통과한 하나만
 선택한다. 응답 burst나 다른 service의 크기를 해당 시간열의 통계에 섞지 않으며,
 여러 시간열이 통과해도 최대 35점은 중복 가산하지 않는다.
-주기 비콘 detector의 의미 버전은 `1.3.0`, 단일 호스트 복합 비콘은 `1.4.0`이다. TCP gate, allowlist, 최소 후보 점수와
+주기 비콘 detector의 의미 버전은 `1.3.0`, 단일 호스트 복합 비콘은 `1.5.0`이다. TCP gate, allowlist, 최소 후보 점수와
 `max_candidates`는 그대로 적용한다. 기존 완료 결과는 자동 갱신하지 않으므로 새 로직을
 적용하려면 재분석해야 한다.
 

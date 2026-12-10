@@ -43,8 +43,8 @@ it('leaves ordinary weights reanalysis selection omitted on a filtered child', a
   fireEvent.click(screen.getByRole('button', { name: '탐지 가중치로 재분석' }));
   await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
   const body = post.mock.calls[0][1] as Record<string, unknown>;
-  expect(Object.keys(body).sort()).toEqual(['detector_weights', 'idempotency_key', 'max_candidates', 'single_host_detection_enabled']);
-  expect(body).toMatchObject({ idempotency_key: expect.any(String), detector_weights: { periodic_beacon: 1.7 }, max_candidates: 37, single_host_detection_enabled: true });
+  expect(Object.keys(body).sort()).toEqual(['detector_weights', 'idempotency_key', 'max_candidates', 'single_host_detection_enabled', 'target_ip']);
+  expect(body).toMatchObject({ idempotency_key: expect.any(String), detector_weights: { periodic_beacon: 1.7 }, max_candidates: 37, single_host_detection_enabled: true, target_ip: null });
   expect(body).not.toHaveProperty('traffic_selection');
 });
 

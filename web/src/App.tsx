@@ -48,6 +48,7 @@ import { historicalAccessDenied, historicalErrorText } from './historicalReferen
 import { useReportLanguage } from './reportLanguageContext';
 import AnalysisConfiguration from './AnalysisConfiguration';
 import SingleHostDetectionFields from './SingleHostDetectionFields';
+import TargetIpField from './TargetIpField';
 import ReanalysisTrafficScope from './ReanalysisTrafficScope';
 import ResultDetailPanel from './ResultDetailPanel';
 import './candidateNavigation.css';
@@ -566,7 +567,7 @@ function PcapUpload() {
         profile: 'ddos_botnet',
         max_candidates: Number(form.get('max_candidates')), minimum_candidate_score: Number(form.get('score')),
         minimum_distinct_clients: Number(form.get('hosts')),
-        single_host_detection_enabled: form.get('single_host_detection_enabled') === 'on',
+        single_host_detection_enabled: form.get('single_host_detection_enabled') === 'on', ...(String(form.get('target_ip') ?? '').trim() ? { target_ip: String(form.get('target_ip')).trim() } : {}),
         periodicity_min_samples: Number(form.get('samples')),
         ml_anomaly_enabled: form.get('ml_anomaly_enabled') === 'on',
         ml_anomaly_allow_standalone: form.get('ml_anomaly_allow_standalone') === 'on',
@@ -627,7 +628,7 @@ function PcapUpload() {
     {analysisModule === 'network_anomaly' && <NetworkObservationHelp/>}
       {isDDoS && <><DDoSAnalysisHelp/><DDoSThresholdFields/><DDoSNormalReference disabled={mutation.isPending}/></>}
       <fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><legend>C2 candidate thresholds</legend><div className="grid"><label>Max candidates (최대 후보 수)<input name="max_candidates" type="number" min="1" max="10000" step="1" defaultValue="100" required /></label><label>Minimum score<input name="score" type="number" min="0" max="100" defaultValue="0" required /></label><label>Minimum internal hosts<input name="hosts" type="number" min="2" defaultValue="3" required /></label><label>Beacon minimum samples<input name="samples" type="number" min="3" defaultValue="5" required /></label></div></fieldset>
-      <fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><SingleHostDetectionFields/><DetectorWeightFields weights={detectorWeights} setWeights={updateDetectorWeights} enabled={isC2}/><fieldset><legend>모집단 이상 탐지</legend><label className="check"><input type="checkbox" name="ml_anomaly_enabled"/>후보군 대비 이상 통신 탐지 사용</label><label className="check"><input type="checkbox" name="ml_anomaly_allow_standalone"/>이상 탐지만으로 후보 생성 허용</label><p className="muted">기본값은 사용 안 함입니다. 단독 후보 생성은 실험 기능이며, 허용하지 않으면 다른 탐지 근거가 있는 후보의 점수만 보강합니다.</p></fieldset></fieldset>
+      <fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><TargetIpField/><SingleHostDetectionFields/><DetectorWeightFields weights={detectorWeights} setWeights={updateDetectorWeights} enabled={isC2}/><fieldset><legend>모집단 이상 탐지</legend><label className="check"><input type="checkbox" name="ml_anomaly_enabled"/>후보군 대비 이상 통신 탐지 사용</label><label className="check"><input type="checkbox" name="ml_anomaly_allow_standalone"/>이상 탐지만으로 후보 생성 허용</label><p className="muted">기본값은 사용 안 함입니다. 단독 후보 생성은 실험 기능이며, 허용하지 않으면 다른 탐지 근거가 있는 후보의 점수만 보강합니다.</p></fieldset></fieldset>
       <p className="muted">Supported containers: classic PCAP and PCAPNG. Supported packet links include Ethernet, raw IP, Linux cooked capture v1/v2, and loopback. The upload limit is 500 MiB and 2,000,000 packets.</p>
     </div></details>
     </form>
@@ -642,7 +643,8 @@ function NewAnalysis() {
   const isDDoS = analysisModule === 'ddos_attack';
   const submission = useDDoSSubmission(analysisModule);
   const [detectorWeights, setDetectorWeights] = useState<DetectorWeights>({ ...defaultDetectorWeights });
-  const mutation = useMutation({ mutationFn: (body: unknown) => api.post<Job>('/analysis-jobs', body), onSuccess: (job, body) => { const module = (body as { analysis: { module: string } }).analysis.module; if (submission.owns(module) && (module !== 'ddos_attack' || submission.current(body))) navigate(`/analyses/${job.id}`); }, onSettled: () => submission.settled() });
+  const mutation = useMutation({ mutationFn: (body: unknown) => api.post<Job>('/analysis-jobs', body), onSuccess: (job, body) => { const module = (body as { analysis: { module: string } }).analysis.module; if (submission.owns(module) && (module === 'network_anomaly' || submission.current(body))) navigate(`/analyses/${job.id}`); }, onSettled: () => submission.settled() });
+  const error = mutation.error && (!isC2 || submission.current(mutation.variables)) ? mutation.error : undefined;
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (mutation.isPending) return;
@@ -660,30 +662,32 @@ function NewAnalysis() {
       end_time: end.toISOString(),
       internal_networks: String(form.get('internal_networks')).split(',').map(value => value.trim()).filter(Boolean),
       capture: { duration_seconds: Number(form.get('duration')), max_packets: Number(form.get('max_packets')), directions: form.getAll('directions'), bpf_filter: form.get('bpf'), store_pcap: form.get('store_pcap') === 'on' },
-      analysis: form.get('analysis_module') === 'network_anomaly' ? { module: 'network_anomaly' } : isDDoS ? { module: 'ddos_attack', ...ddosParameters(form) } : { module: 'c2', profile: 'ddos_botnet', max_candidates: Number(form.get('max_candidates')), minimum_candidate_score: Number(form.get('score')), minimum_distinct_clients: Number(form.get('hosts')), single_host_detection_enabled: form.get('single_host_detection_enabled') === 'on', ...(form.has('detector_weights_explicit') ? { detector_weights: detectorWeights } : {}), ml_anomaly_enabled: form.get('ml_anomaly_enabled') === 'on', ml_anomaly_allow_standalone: form.get('ml_anomaly_allow_standalone') === 'on' },
+      analysis: form.get('analysis_module') === 'network_anomaly' ? { module: 'network_anomaly' } : isDDoS ? { module: 'ddos_attack', ...ddosParameters(form) } : { module: 'c2', profile: 'ddos_botnet', max_candidates: Number(form.get('max_candidates')), minimum_candidate_score: Number(form.get('score')), minimum_distinct_clients: Number(form.get('hosts')), single_host_detection_enabled: form.get('single_host_detection_enabled') === 'on', ...(String(form.get('target_ip') ?? '').trim() ? { target_ip: String(form.get('target_ip')).trim() } : {}), ...(form.has('detector_weights_explicit') ? { detector_weights: detectorWeights } : {}), ml_anomaly_enabled: form.get('ml_anomaly_enabled') === 'on', ml_anomaly_allow_standalone: form.get('ml_anomaly_allow_standalone') === 'on' },
     };
-    const intent = isDDoS ? submission.prepare(form, () => body) : body;
+    const intent = isDDoS || isC2 ? submission.prepare(form, () => body) : body;
     if (intent) mutation.mutate(intent);
   };
-  return <><header><p className="eyebrow">INVESTIGATION</p><h1>New analysis</h1></header><form className="panel form analysis-input-form" onSubmit={submit} onChange={event => { if (mutation.isPending && (event.target as HTMLInputElement).name) submission.invalidate(); }}>
+  return <><header><p className="eyebrow">INVESTIGATION</p><h1>New analysis</h1></header><form className="panel form analysis-input-form" onSubmit={submit} onChange={event => { if ((isC2 || mutation.isPending) && (event.target as HTMLInputElement).name) submission.invalidate(); }}>
     <div className="required-inputs">
     <label>Analysis name<input name="name" required /></label><label>Analysis module<select name="analysis_module" value={analysisModule} onChange={event => setAnalysisModule(event.target.value)}><option value="c2">C2 detection</option><option value="ddos_attack">DDoS attack analysis</option><option value="network_anomaly">Network anomaly</option></select></label>
     <SensorSelection onSelectionChange={() => { if (mutation.isPending) submission.invalidate(); }}/>
     <div className="grid"><label>Data source<select name="mode" value={mode} onChange={event => setMode(event.target.value as 'LIVE' | 'HISTORICAL')}><option value="LIVE">Live capture</option><option value="HISTORICAL">Historical</option></select></label><label>Duration (seconds)<input name="duration" type="number" min="1" defaultValue="300" /></label><label>Internal networks<input name="internal_networks" defaultValue="10.0.0.0/8" required /></label></div>
     </div>
     <InputInterpretationLimits module={analysisModule}/>
-    <section className="submission-next" aria-label="Submission phase" role="status" aria-live="polite"><strong>{mutation.isPending ? '요청 중 · 서버 수락 확인 대기' : mutation.error ? '요청 실패 · 수락 여부 확인 필요' : '입력 준비'}</strong><p>{mutation.isPending ? 'Next: 서버 응답을 기다리세요.' : mutation.error ? 'Next: 오류와 기존 작업 상태를 확인한 뒤 재시도하세요.' : 'Next: 필수 입력을 확인한 뒤 분석을 시작하세요.'}</p></section>
-    {mutation.error && <p role="alert">{mutation.error.message}</p>}<button disabled={mutation.isPending}>{mutation.isPending ? 'Starting…' : 'Start analysis'}</button>
+    <section className="submission-next" aria-label="Submission phase" role="status" aria-live="polite"><strong>{mutation.isPending ? '요청 중 · 서버 수락 확인 대기' : error ? '요청 실패 · 수락 여부 확인 필요' : '입력 준비'}</strong><p>{mutation.isPending ? 'Next: 서버 응답을 기다리세요.' : error ? 'Next: 오류와 기존 작업 상태를 확인한 뒤 재시도하세요.' : 'Next: 필수 입력을 확인한 뒤 분석을 시작하세요.'}</p></section>
+    {error && <p role="alert">{error.message}</p>}<button disabled={mutation.isPending}>{mutation.isPending ? 'Starting…' : 'Start analysis'}</button>
     {analysisModule === 'network_anomaly' && <NetworkSourceCapability selection={mode}/>}
     <details className="input-advanced"><summary>Advanced options / 고급 설정</summary><div className="advanced-fields">
     {analysisModule === 'network_anomaly' && <><NetworkObservationHelp/></>}{isDDoS && <><DDoSAnalysisHelp/><DDoSThresholdFields/><DDoSNormalReference disabled={mutation.isPending}/></>}
     <div className="grid"><label>Maximum packets<input name="max_packets" type="number" min="1" defaultValue="2000000" /></label><label>BPF filter<input name="bpf" defaultValue="ip" /></label></div>
-    <fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><legend>C2 candidate thresholds</legend><div className="grid"><label>Max candidates (최대 후보 수)<input name="max_candidates" type="number" min="1" max="10000" step="1" defaultValue="100" required /></label><label>Minimum score<input name="score" type="number" min="0" max="100" defaultValue="50" /></label><label>Minimum internal hosts<input name="hosts" type="number" min="2" defaultValue="3" /></label></div></fieldset><fieldset><legend>Directions</legend>{['INBOUND','OUTBOUND'].map(value => <label className="check" key={value}><input type="checkbox" name="directions" value={value} defaultChecked/>{value}</label>)}</fieldset><fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><SingleHostDetectionFields/><DetectorWeightFields weights={detectorWeights} setWeights={setDetectorWeights} enabled={isC2}/><fieldset><legend>모집단 이상 탐지</legend><label className="check"><input type="checkbox" name="ml_anomaly_enabled"/>후보군 대비 이상 통신 탐지 사용</label><label className="check"><input type="checkbox" name="ml_anomaly_allow_standalone"/>이상 탐지만으로 후보 생성 허용</label><p className="muted">기본값은 사용 안 함입니다. 단독 후보 생성은 실험 기능이며, 허용하지 않으면 다른 탐지 근거가 있는 후보의 점수만 보강합니다.</p></fieldset></fieldset><label className="check"><input type="checkbox" name="store_pcap" defaultChecked/>Store PCAP</label>
+    <fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><legend>C2 candidate thresholds</legend><div className="grid"><label>Max candidates (최대 후보 수)<input name="max_candidates" type="number" min="1" max="10000" step="1" defaultValue="100" required /></label><label>Minimum score<input name="score" type="number" min="0" max="100" defaultValue="50" /></label><label>Minimum internal hosts<input name="hosts" type="number" min="2" defaultValue="3" /></label></div></fieldset><fieldset><legend>Directions</legend>{['INBOUND','OUTBOUND'].map(value => <label className="check" key={value}><input type="checkbox" name="directions" value={value} defaultChecked/>{value}</label>)}</fieldset><fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><TargetIpField/><SingleHostDetectionFields/><DetectorWeightFields weights={detectorWeights} setWeights={setDetectorWeights} enabled={isC2}/><fieldset><legend>모집단 이상 탐지</legend><label className="check"><input type="checkbox" name="ml_anomaly_enabled"/>후보군 대비 이상 통신 탐지 사용</label><label className="check"><input type="checkbox" name="ml_anomaly_allow_standalone"/>이상 탐지만으로 후보 생성 허용</label><p className="muted">기본값은 사용 안 함입니다. 단독 후보 생성은 실험 기능이며, 허용하지 않으면 다른 탐지 근거가 있는 후보의 점수만 보강합니다.</p></fieldset></fieldset><label className="check"><input type="checkbox" name="store_pcap" defaultChecked/>Store PCAP</label>
     </div></details></form></>;
 }
 
 function JobReanalysis({ job, visible = true }: { job: Job; visible?: boolean }) {
   const navigate = useNavigate();
+  const submission = useDDoSSubmission(job.id);
+  const [targetIp, setTargetIp] = useState(typeof job.analysis?.target_ip === 'string' ? job.analysis.target_ip : '');
   const [singleHostDetectionEnabled, setSingleHostDetectionEnabled] = useState(job.analysis?.single_host_detection_enabled === true);
   const recordedLimit = job.analysis?.max_candidates;
   const maxCandidatesInput = useRef<HTMLInputElement>(null);
@@ -696,11 +700,19 @@ function JobReanalysis({ job, visible = true }: { job: Job; visible?: boolean })
   }, {});
   const [weights, setWeights] = useState<DetectorWeights>(initialWeights);
   const reanalyze = useMutation({
-    mutationFn: () => api.post<Job>(`/analysis-jobs/${encodeURIComponent(job.id)}/reanalyze`, { idempotency_key: idempotencyKey(), detector_weights: weights, max_candidates: Number(maxCandidates), single_host_detection_enabled: singleHostDetectionEnabled }),
-    onSuccess: created => navigate(`/analyses/${encodeURIComponent(created.id)}`),
+    mutationFn: (body: Record<string, unknown>) => api.post<Job>(`/analysis-jobs/${encodeURIComponent(job.id)}/reanalyze`, body),
+    onSuccess: (created, body) => { if (submission.current(body)) navigate(`/analyses/${encodeURIComponent(created.id)}`); },
+    onSettled: () => submission.settled(),
   });
-  if (!visible) return <section aria-label="Reanalysis status">{reanalyze.isPending && <p role="status">재분석 생성 중…</p>}{reanalyze.error && <p role="alert">{reanalyze.error.message}</p>}</section>;
-  return <section className="panel compact"><h2>가중치 조정 후 재분석</h2><p className="muted">데이터셋 {job.dataset_id}을 다시 업로드하거나 파싱하지 않고 탐지 가중치별 후보 점수를 비교합니다.</p><label>Max candidates (최대 후보 수)<input name="max_candidates" type="number" min="1" max="10000" step="1" required ref={maxCandidatesInput} value={maxCandidates} onChange={event => setMaxCandidates(event.target.value)} /></label><SingleHostDetectionFields checked={singleHostDetectionEnabled} onChange={setSingleHostDetectionEnabled}/><DetectorWeightFields weights={weights} setWeights={setWeights} applyDefault={false}/>{reanalyze.error && <p role="alert" className="error-text">{reanalyze.error.message}</p>}<button disabled={reanalyze.isPending} onClick={() => { if (!reanalyze.isPending && maxCandidatesInput.current?.reportValidity()) reanalyze.mutate(); }}>{reanalyze.isPending ? '재분석 생성 중…' : '탐지 가중치로 재분석'}</button></section>;
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!maxCandidatesInput.current?.reportValidity()) return;
+    const body = submission.prepare(new FormData(event.currentTarget), () => ({ idempotency_key: idempotencyKey(), detector_weights: { ...weights }, max_candidates: Number(maxCandidates), single_host_detection_enabled: singleHostDetectionEnabled, target_ip: targetIp.trim() || null }));
+    if (body) reanalyze.mutate(body);
+  };
+  const error = reanalyze.error && submission.current(reanalyze.variables) ? reanalyze.error : undefined;
+  if (!visible) return <section aria-label="Reanalysis status">{reanalyze.isPending && <p role="status">재분석 생성 중…</p>}{error && <p role="alert">{error.message}</p>}</section>;
+  return <form className="panel compact form" onSubmit={submit} onChange={() => submission.invalidate()}><h2>가중치 조정 후 재분석</h2><p className="muted">데이터셋 {job.dataset_id}을 다시 업로드하거나 파싱하지 않고 탐지 가중치별 후보 점수를 비교합니다.</p><label>Max candidates (최대 후보 수)<input name="max_candidates" type="number" min="1" max="10000" step="1" required ref={maxCandidatesInput} value={maxCandidates} onChange={event => setMaxCandidates(event.target.value)} /></label><TargetIpField value={targetIp} onChange={setTargetIp}/><SingleHostDetectionFields checked={singleHostDetectionEnabled} onChange={setSingleHostDetectionEnabled}/><DetectorWeightFields weights={weights} setWeights={value => { submission.invalidate(); setWeights(value); }} applyDefault={false}/>{error && <p role="alert" className="error-text">{error.message}</p>}<button disabled={reanalyze.isPending}>{reanalyze.isPending ? '재분석 생성 중…' : '탐지 가중치로 재분석'}</button></form>;
 }
 
 function DDoSJobReanalysis({ job }: { job: Job }) {
@@ -965,14 +977,16 @@ function JobDetailOwner({ id }: { id: string }) {
     refetchInterval: query => terminalStatuses.has(query.state.data?.status ?? '') ? false : 3000,
   });
   const candidates = useQuery<Page<Candidate>, Error>({
-    queryKey: ['job-candidates', id, candidatePage],
+    // Terminal publication needs a fresh read even when a preterminal empty
+    // response is cached or still in flight. Keep prefix/page ownership intact.
+    queryKey: ['job-candidates', id, candidatePage, q.data?.status],
     queryFn: () => api.get(`/analysis-jobs/${encodeURIComponent(id)}/candidates?page=${candidatePage}&page_size=25&minimum_score=0&sort=-score`),
     enabled: preview.page !== undefined && q.data !== undefined && (q.data.analysis?.module ?? 'c2') === 'c2',
     refetchInterval: () => terminalStatuses.has(q.data?.status ?? '') ? false : 3000,
   });
   useCandidateQueueReturn(preview, !q.isPending && !candidates.isPending, candidates.data);
   const knownCandidates = useQuery<List<Candidate>, Error>({
-    queryKey: ['job-ai-known-candidates', id],
+    queryKey: ['job-ai-known-candidates', id, q.data?.status],
     queryFn: () => api.get(`/analysis-jobs/${encodeURIComponent(id)}/candidates?page_size=200`),
     enabled: aiOpened && q.data !== undefined && (q.data.analysis?.module ?? 'c2') === 'c2',
   });
@@ -1007,6 +1021,11 @@ function JobDetailOwner({ id }: { id: string }) {
       {module === 'c2' && <section aria-label={t('C2 result summary', 'C2 결과 요약')} className="panel c2-result-summary" lang={language}>
         <h2>{j.status === 'FAILED' ? t('Analysis failed · No final conclusion', '분석 실패 · 최종 결론 없음') : j.status === 'CANCELLED' ? t('Analysis cancelled · No final conclusion', '분석 취소 · 최종 결론 없음') : j.status === 'PARTIALLY_COMPLETED' ? t('Partially completed · Limited coverage', '부분 완료 · 관측 범위 제한') : !terminal ? t('Analysis in progress · Awaiting a final conclusion', '분석 진행 중 · 최종 결론 대기') : candidates.isError ? t('Candidate read failed · Coverage unconfirmed', '후보 조회 실패 · 범위 확인 불가') : candidates.data?.total === 0 ? t('0 retained candidates · Not a safety verdict', '보존된 탐지 후보 0건 · 안전 판정 아님') : candidates.data?.total !== undefined ? t(`${candidates.data.total} detected candidates · Review required`, `탐지 후보 ${candidates.data.total}건 · 검토 필요`) : t('Candidate count unconfirmed', '탐지 후보 수 확인 중')}</h2>
         <p>{t('Retained candidates only, not a safety verdict for all traffic. AI execution and analyst workflow are separate.', '보존된 후보 범위이며 전체 트래픽의 안전 판정이 아닙니다. AI 실행 여부와 분석가 처리 상태는 별개입니다.')}</p>
+        <div aria-label={t('Target IP scope', '대상 IP 범위')}>
+          <p><strong>{t('Target IP', '분석 대상 IP')}: {typeof j.analysis?.target_ip === 'string' && j.analysis.target_ip ? j.analysis.target_ip : t('No target IP restriction', '대상 IP 제한 없음')}</strong></p>
+          <p className="muted">{t('Target matches either endpoint in both directions; existing traffic selection still applies. Retained source flow and packet counts below are not target-matched counts.', '대상 IP는 양방향의 어느 끝점과도 일치하며 기존 트래픽 선택은 계속 적용됩니다. 아래 Flow·패킷 수는 보존된 원본 범위의 수이며 대상 IP에 일치한 수가 아닙니다.')}</p>
+          {typeof j.analysis?.target_ip === 'string' && j.analysis.target_ip && candidates.data?.total === 0 && <p className="warning">{t('The target may match no retained traffic. Zero candidates does not mean the target host is clean.', '대상 IP에 일치하는 보존 트래픽이 없을 수 있습니다. 후보 0건은 대상 호스트가 정상임을 의미하지 않습니다.')}</p>}
+        </div>
         {j.candidate_selection && <div role={j.candidate_selection.truncated ? 'alert' : 'status'} aria-label={t('Candidate selection at analysis time', '분석 시점 후보 선택')} className={j.candidate_selection.truncated ? 'warning' : 'muted'}>
           <strong>{t('Candidate selection at analysis time', '분석 시점 후보 선택')}</strong>
           <p>{t(`${j.candidate_selection.selected_count} of ${j.candidate_selection.eligible_count} eligible selected · ${j.candidate_selection.omitted_count} omitted · Limit ${j.candidate_selection.limit}`, `선택 ${j.candidate_selection.selected_count} / 대상 ${j.candidate_selection.eligible_count} · 제외 ${j.candidate_selection.omitted_count} · 제한 ${j.candidate_selection.limit}`)}</p>

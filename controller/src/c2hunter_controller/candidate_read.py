@@ -10,6 +10,8 @@ import logging
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from c2hunter_analysis.c2_input import select_target_records
+
 from .api_errors import ApiError
 from .jobs import summarize_candidate_traffic
 
@@ -61,9 +63,10 @@ def _public_candidate(
             else []
         )
         traffic.update(
-            summarize_candidate_traffic(records, {str(candidate.get("candidate_ip", ""))}).get(
-                str(candidate.get("candidate_ip", "")), {}
-            )
+            summarize_candidate_traffic(
+                select_target_records(records, job.get("analysis", {})),
+                {str(candidate.get("candidate_ip", ""))},
+            ).get(str(candidate.get("candidate_ip", "")), {})
         )
     related_targets = (
         set(_string_list(candidate.get("related_attack_targets")))

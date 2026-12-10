@@ -121,7 +121,7 @@ def _expected_single(enabled) -> Evidence:
         PEER,
         "SINGLE_HOST_BEACON",
         "single_host_composite_beacon",
-        "1.4.0",
+        "1.5.0",
         35,
         35,
         "단일 내부 호스트의 저용량 주기 통신과 안정된 Payload/크기 패턴",
@@ -240,7 +240,7 @@ def test_default_registry_order_versions_classes_and_bound_instances_are_preserv
         ("common_destination", "1.2.0"),
         ("non_well_known_port", "1.2.0"),
         ("periodic_beacon", "1.3.0"),
-        ("single_host_composite_beacon", "1.4.0"),
+        ("single_host_composite_beacon", "1.5.0"),
         ("analyst_payload_signature", "1.0.0"),
         ("synchronized_communication", "1.2.0"),
         ("command_attack_correlation", "1.2.0"),
@@ -291,7 +291,7 @@ def test_shared_helpers_are_owned_below_both_detector_modules() -> None:
         assert getattr(beacons, helper) is getattr(common, helper)
     assert common.TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION == "1.2.0"
     assert common.DIRECTIONAL_BEACON_DETECTOR_VERSION == "1.3.0"
-    assert common.SINGLE_HOST_BEACON_DETECTOR_VERSION == "1.4.0"
+    assert common.SINGLE_HOST_BEACON_DETECTOR_VERSION == "1.5.0"
 
 
 @pytest.mark.parametrize("module", ["_detector_common", "detector_beacons"])

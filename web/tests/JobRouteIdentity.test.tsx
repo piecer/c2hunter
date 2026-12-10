@@ -150,13 +150,13 @@ describe('Job route frontend transport identity', () => {
     await screen.findByRole('heading', { name: '0 retained candidates · Not a safety verdict' });
     expect(paths()).toEqual([root, `${root}/candidates?page=1&page_size=25&minimum_score=0&sort=-score`]);
     expect(client.getQueryData(['job', id])).toEqual(job);
-    expect(client.getQueryData(['job-candidates', id, 1])).toMatchObject({ page_size: 25 });
+    expect(client.getQueryData(['job-candidates', id, 1, job.status])).toMatchObject({ page_size: 25 });
     expect(posts()).toHaveLength(0);
     fireEvent.click(screen.getByRole('button', { name: 'AI investigation' }));
     await waitFor(() => expect(paths()).toContain(`${root}/candidates?page_size=200`));
     expect(posts()).toHaveLength(0);
     fireEvent.click(screen.getByRole('button', { name: 'Results & evidence' }));
-    expect(client.getQueryData(['job-ai-known-candidates', id])).toMatchObject({ page_size: 200 });
+    expect(client.getQueryData(['job-ai-known-candidates', id, job.status])).toMatchObject({ page_size: 200 });
   });
 
   it.each(ids)('cancels %s only on an ordinary click with the original body', async id => {

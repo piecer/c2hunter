@@ -3,6 +3,8 @@
 from collections.abc import Mapping
 from typing import Any
 
+from c2hunter_analysis.c2_input import select_target_records
+
 from . import historical_read as bounded
 from .ai_investigation_contract import InvestigationError, canonical_bytes
 from .ai_investigation_read import _checked, _project, _safe
@@ -21,6 +23,9 @@ def _state(metadata: dict[str, Any], job_id: str) -> None:
 def _prepare(
     metadata: dict[str, Any], rows: list[dict[str, Any]], expected: str | None
 ) -> JobPreparation:
+    # Every adapter meters the full retained source before entering this seam.
+    # Project and discover the same scope; retain original metadata in the binding.
+    rows = [dict(row) for row in select_target_records(rows, metadata["analysis"])]
     snapshot = _checked(_project(metadata, rows), expected)
     if len(canonical_bytes(snapshot.model_dump())) > PREPARATION_BYTES:
         raise InvestigationError("SOURCE_LIMIT")
