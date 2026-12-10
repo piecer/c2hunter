@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import os
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
-from c2hunter_analysis.c2_input import build_context, normalize_flows, scoring_options
+from c2hunter_analysis.c2_input import (
+    build_context,
+    normalize_flows,
+    scoring_options,
+    select_target_records,
+)
 from c2hunter_analysis.candidate_selection import candidate_limit, select_scored_candidates
 from c2hunter_analysis.custom import (
     DetectorRegistryCache,
@@ -40,18 +46,18 @@ _DETECTOR_REGISTRY = DetectorRegistryCache(DEFAULT_DETECTORS)
 
 
 def summarize_candidate_traffic(
-    records: list[dict[str, Any]], candidate_ips: set[str]
+    records: Sequence[Mapping[str, Any]], candidate_ips: set[str]
 ) -> dict[str, dict[str, Any]]:
     if not candidate_ips:
         return {}
-    grouped: dict[str, list[dict[str, Any]]] = {candidate: [] for candidate in candidate_ips}
+    grouped: dict[str, list[Mapping[str, Any]]] = {candidate: [] for candidate in candidate_ips}
     for record in records:
         for address in {record.get("source_ip"), record.get("destination_ip")} & candidate_ips:
             grouped[str(address)].append(record)
 
     result: dict[str, dict[str, Any]] = {}
     for candidate_ip, matched in grouped.items():
-        timestamped: list[tuple[datetime, dict[str, Any]]] = []
+        timestamped: list[tuple[datetime, Mapping[str, Any]]] = []
         for record in matched:
             raw_timestamp = record.get("timestamp")
             try:
@@ -251,7 +257,8 @@ def calculate(
     retained, selection = select_scored_candidates(scored, minimum_score, limit)
     job["candidate_selection"] = selection
     traffic = summarize_candidate_traffic(
-        job["flow_records"], {candidate.candidate_ip for candidate in retained}
+        select_target_records(job["flow_records"], job["analysis"]),
+        {candidate.candidate_ip for candidate in retained},
     )
     result: list[dict[str, Any]] = []
     for candidate in retained:

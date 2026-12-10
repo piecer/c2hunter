@@ -8,8 +8,18 @@ from enum import StrEnum
 from ipaddress import ip_address, ip_network
 from typing import Annotated, Any, Literal
 
+from c2hunter_analysis.c2_input import normalize_target_ip
 from c2hunter_analysis.scoring import DEFAULT_DETECTOR_WEIGHTS, MAX_DETECTOR_WEIGHT
-from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    WithJsonSchema,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from pydantic.json_schema import SkipJsonSchema
 
 from .ddos_signature_schema import Reference, SignatureEvaluation, SignatureReportContext
@@ -307,6 +317,7 @@ class AnalysisParameters(BaseModel):
     profile: str = Field(default="ddos_botnet", min_length=1, max_length=100)
     minimum_distinct_clients: int = Field(default=3, ge=2, le=100000)
     single_host_detection_enabled: bool = Field(default=False, strict=True)
+    target_ip: str | None = Field(default=None, min_length=1, max_length=45, strict=True)
     minimum_candidate_score: int = Field(default=0, ge=0, le=100)
     max_candidates: int = Field(default=100, ge=1, le=10000, strict=True)
     command_correlation_window_seconds: int = Field(default=10, ge=1, le=30)
@@ -378,6 +389,24 @@ class AnalysisParameters(BaseModel):
     )
     ddos_reflection_min_average_packet_bytes: int = Field(default=256, ge=1, le=65535, strict=True)
     ddos_overlap_window_seconds: int = Field(default=10, ge=1, le=300, strict=True)
+
+    @field_validator("target_ip", mode="before")
+    @classmethod
+    def exact_target_ip(cls, value: object) -> str | None:
+        return normalize_target_ip(value)
+
+    @model_validator(mode="after")
+    def c2_target_only(self) -> AnalysisParameters:
+        if self.target_ip is not None and self.module != "c2":
+            raise ValueError("target_ip is available only for C2")
+        return self
+
+    @model_serializer(mode="wrap")
+    def omit_absent_target(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        result: dict[str, Any] = handler(self)
+        if self.target_ip is None:
+            result.pop("target_ip", None)
+        return result
 
     @field_validator("detector_weights", mode="before")
     @classmethod
@@ -1953,6 +1982,14 @@ class ReanalysisTrafficSelection(BaseModel):
 
 class ReanalysisRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    # Omission inherits; explicit null clears the selected endpoint scope.
+    target_ip: str | None = Field(default=None, min_length=1, max_length=45, strict=True)
+
+    @field_validator("target_ip", mode="before")
+    @classmethod
+    def exact_target_ip(cls, value: object) -> str | None:
+        return normalize_target_ip(value)
+
     # Optional, but not nullable. The unvalidated internal default denotes inheritance.
     traffic_selection: ReanalysisTrafficSelection | SkipJsonSchema[None] = Field(
         default_factory=lambda: None

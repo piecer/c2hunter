@@ -227,7 +227,7 @@ it('binds deep-linked flow to the requested page, pushes inspection/page history
     return Response.json(candidate);
   });
   await user.click(await screen.findByRole('button', { name: 'Mark benign flow-b' }));
-  expect(requests.filter(request => request.path.includes('/flows?')).map(request => request.path)).toEqual(['/api/v1/analysis-jobs/job-a/flows?candidate_ip=203.0.113.9&page=2&page_size=50']);
+  expect(requests.filter(request => request.path.includes('/flows?')).map(request => request.path)).toEqual(['/api/v1/analysis-jobs/job-a/flows?candidate_ip=203.0.113.9&page=2&page_size=50&analysis_scope=true']);
   await user.type(screen.getByLabelText('Analyst note'), 'URL keeps this draft');
   await user.click(screen.getByRole('button', { name: 'Save BENIGN label' }));
   await user.click(screen.getByRole('button', { name: 'Previous flows' }));
@@ -466,7 +466,7 @@ it('R3 resumes the complete deferred flow intent without writing or losing page 
   await user.click(screen.getByRole('button', { name: 'Open requested detail' }));
   expect(screen.getByLabelText('Location')).toHaveTextContent(search);
   expect(await screen.findByRole('button', { name: 'Mark benign flow-b' })).toBeEnabled();
-  expect(requests.filter(request => request.path.includes('/flows?')).map(request => request.path)).toEqual(['/api/v1/analysis-jobs/job-a/flows?candidate_ip=203.0.113.9&page=2&page_size=50']);
+  expect(requests.filter(request => request.path.includes('/flows?')).map(request => request.path)).toEqual(['/api/v1/analysis-jobs/job-a/flows?candidate_ip=203.0.113.9&page=2&page_size=50&analysis_scope=true']);
   expect(requests.every(request => request.method === 'GET')).toBe(true);
 });
 

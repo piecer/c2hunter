@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
+from ipaddress import ip_address
 from typing import Any, TypedDict
 
 from .domain import AllowlistEntry, AnalysisContext, Flow, normalize_tcp_syn_observations
@@ -57,6 +58,31 @@ def normalize_flows(
     return flows
 
 
+def normalize_target_ip(value: object) -> str | None:
+    """Accept one unscoped IP literal, or None to remove the analysis target."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 45 or "%" in value:
+        raise ValueError("target_ip must be one IPv4 or IPv6 address")
+    return str(ip_address(value))
+
+
+def select_target_records(
+    records: Sequence[Mapping[str, Any]], parameters: Mapping[str, Any]
+) -> Sequence[Mapping[str, Any]]:
+    """Select raw input without projecting away packet or transport evidence."""
+    target = normalize_target_ip(parameters.get("target_ip"))
+    if target is None:
+        return records
+    address = ip_address(target)
+    return [
+        record
+        for record in records
+        if ip_address(record["source_ip"]) == address
+        or ip_address(record["destination_ip"]) == address
+    ]
+
+
 def build_context(
     *,
     dataset_id: str,
@@ -75,6 +101,15 @@ def build_context(
     custom detectors retain the same parameter mapping they previously shared.
     """
     prepared = dict(parameters)
+    target = normalize_target_ip(prepared.get("target_ip"))
+    if target is not None:
+        address = ip_address(target)
+        flows = [
+            flow
+            for flow in flows
+            if ip_address(flow.source_ip) == address or ip_address(flow.destination_ip) == address
+        ]
+        prepared["target_ip"] = target
     prepared["trusted_dns_servers"] = [
         entry.value
         for entry in allowlist

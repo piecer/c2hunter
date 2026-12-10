@@ -20,6 +20,7 @@ from time import perf_counter, sleep
 from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
 
+from c2hunter_analysis.c2_input import select_target_records
 from c2hunter_analysis.network_coverage import (
     attach_network_coverage_context,
     network_coverage_context,
@@ -2682,15 +2683,18 @@ def create_app(
         binding: str | None,
         selection: Any,
         *,
+        target_ip: str | None = None,
         inherit_reference: bool = False,
         reanalysis_binding: str | None = None,
         explicit_traffic_selection: bool = False,
     ) -> None:
+        if reanalysis_binding is None and saved.get("analysis", {}).get("target_ip") != target_ip:
+            raise ApiError(409, "C2_TARGET_IDEMPOTENCY_CONFLICT", "The analysis target IP differs")
         if explicit_traffic_selection and saved.get("reanalysis_request_binding") is None:
             raise ApiError(
                 409,
                 "REANALYSIS_REQUEST_IDEMPOTENCY_CONFLICT",
-                "A legacy request cannot adopt traffic selection",
+                "A legacy request cannot adopt an explicit input selection",
             )
         if saved.get("reanalysis_request_binding") is not None:
             if saved["reanalysis_request_binding"] != reanalysis_binding:
@@ -2726,6 +2730,7 @@ def create_app(
         binding: str | None,
         selection: Any,
         *,
+        target_ip: str | None = None,
         inherit_reference: bool = False,
         reanalysis_binding: str | None = None,
         explicit_traffic_selection: bool = False,
@@ -2736,12 +2741,15 @@ def create_app(
         if saved is not None and (
             saved.get("reanalysis_request_binding") is not None
             or explicit_traffic_selection
+            or target_ip is not None
+            or saved.get("analysis", {}).get("target_ip") is not None
             or (binding is not None and saved.get("ddos_request_binding") is not None)
         ):
             check_request_replay(
                 saved,
                 binding,
                 selection,
+                target_ip=target_ip,
                 inherit_reference=inherit_reference,
                 reanalysis_binding=reanalysis_binding,
                 explicit_traffic_selection=explicit_traffic_selection,
@@ -2802,7 +2810,12 @@ def create_app(
             if payload.analysis.module == "ddos_attack"
             else None
         )
-        replay = replay_request(payload.idempotency_key, binding, payload.ddos_normal_reference)
+        replay = replay_request(
+            payload.idempotency_key,
+            binding,
+            payload.ddos_normal_reference,
+            target_ip=payload.analysis.target_ip,
+        )
         if replay is not None:
             return replay
         missing = [
@@ -2832,7 +2845,9 @@ def create_app(
         requested_job["allowlist"] = allowlist_snapshot()
         job, created = reserve_analysis(requested_job)
         if not created:
-            check_request_replay(job, binding, payload.ddos_normal_reference)
+            check_request_replay(
+                job, binding, payload.ddos_normal_reference, target_ip=payload.analysis.target_ip
+            )
             check_reference_replay(job, reference_snapshot)
             return _public_job(job)
         if payload.flow_records:
@@ -2850,7 +2865,12 @@ def create_app(
             if payload.analysis_module == "ddos_attack"
             else None
         )
-        replay = replay_request(payload.idempotency_key, binding, payload.ddos_normal_reference)
+        replay = replay_request(
+            payload.idempotency_key,
+            binding,
+            payload.ddos_normal_reference,
+            target_ip=payload.analysis.target_ip,
+        )
         if replay is not None:
             return replay
         reference_snapshot = selected_ddos_reference(payload.ddos_normal_reference, request)
@@ -2897,7 +2917,9 @@ def create_app(
         }
         saved, created = reserve_analysis(job)
         if not created:
-            check_request_replay(saved, binding, payload.ddos_normal_reference)
+            check_request_replay(
+                saved, binding, payload.ddos_normal_reference, target_ip=payload.analysis.target_ip
+            )
             check_reference_replay(saved, reference_snapshot)
         return _public_job(saved)
 
@@ -3034,6 +3056,7 @@ def create_app(
         max_candidates: int = Query(default=100, ge=1, le=10000),
         minimum_distinct_clients: int = Query(default=3, ge=2, le=100000),
         single_host_detection_enabled: bool = Query(default=False),
+        target_ip: str | None = Query(default=None, min_length=1, max_length=45),
         periodicity_min_samples: int = Query(default=5, ge=3, le=100000),
         detector_weights: str | None = Query(default=None, max_length=2000),
         ml_anomaly_enabled: bool = Query(default=False),
@@ -3066,6 +3089,12 @@ def create_app(
             default=None, min_length=1, max_length=200
         ),
     ) -> dict[str, Any]:
+        try:
+            target_ip = AnalysisParameters(module=analysis_module, target_ip=target_ip).target_ip
+        except ValidationError as exc:
+            raise ApiError(
+                422, "INVALID_PCAP_ANALYSIS_PARAMETER", "target_ip must be an exact C2 endpoint IP"
+            ) from exc
         selection = None
         if ddos_normal_reference_job_id is not None or ddos_normal_reference_dataset_id is not None:
             if (
@@ -3151,6 +3180,7 @@ def create_app(
             "max_candidates": max_candidates,
             "minimum_distinct_clients": minimum_distinct_clients,
             "single_host_detection_enabled": single_host_detection_enabled,
+            "target_ip": target_ip,
             "periodicity_min_samples": periodicity_min_samples,
             "detector_weights": normalized_detector_weights,
             "ml_anomaly_enabled": ml_anomaly_enabled,
@@ -3206,7 +3236,7 @@ def create_app(
                     "capture_sha256": digest,
                 },
             )
-        replay = replay_request(idempotency_key, binding, selection)
+        replay = replay_request(idempotency_key, binding, selection, target_ip=target_ip)
         if replay is not None:
             return replay
         if detector_weights is None:
@@ -3279,7 +3309,7 @@ def create_app(
         attach_network_coverage_context(job)
         job, created = await run_in_threadpool(reserve_analysis, job)
         if not created:
-            check_request_replay(job, binding, selection)
+            check_request_replay(job, binding, selection, target_ip=target_ip)
             check_reference_replay(job, reference_snapshot)
             return _public_job(job)
         try:
@@ -3839,6 +3869,7 @@ def create_app(
     @app.get("/api/v1/analysis-jobs/{job_id}/flows")
     def list_analysis_flows(
         job_id: str,
+        analysis_scope: bool = Query(default=False),
         page: int = Query(1, ge=1),
         page_size: int = Query(50, ge=1, le=200),
         candidate_ip: str | None = Query(default=None, max_length=49),
@@ -3858,6 +3889,14 @@ def create_app(
         if job is None:
             raise ApiError(404, "JOB_NOT_FOUND", "분석 작업을 찾을 수 없습니다")
         try:
+            if analysis_scope:
+                # Candidate drilldown is opt-in; ordinary browsing stays the retained source.
+                job = {
+                    **job,
+                    "flow_records": select_target_records(
+                        job.get("flow_records", []), job.get("analysis", {})
+                    ),
+                }
             matched = filter_flows(
                 job,
                 labels=repo.list_flow_labels(job_id),
@@ -4194,6 +4233,9 @@ def create_app(
         inherit_reference = "ddos_normal_reference" not in payload.model_fields_set
         inherit_traffic = "traffic_selection" not in payload.model_fields_set
         intent_payload = payload.model_dump(mode="json")
+        if "target_ip" not in payload.model_fields_set:
+            # Omission inherits and keeps old request hashes; explicit null clears.
+            intent_payload.pop("target_ip")
         if inherit_traffic:
             # Preserve legacy DDoS hashes by removing ONLY the new omitted sentinel.
             intent_payload.pop("traffic_selection")
@@ -4228,7 +4270,8 @@ def create_app(
             payload.ddos_normal_reference,
             inherit_reference=inherit_reference,
             reanalysis_binding=reanalysis_binding,
-            explicit_traffic_selection=not inherit_traffic,
+            explicit_traffic_selection=not inherit_traffic
+            or "target_ip" in payload.model_fields_set,
         )
         if replay is not None:
             return replay
@@ -4258,6 +4301,16 @@ def create_app(
             ) from exc
         parameters = dict(source["analysis"])
         module = parameters.get("module", "c2")
+        if "target_ip" in payload.model_fields_set:
+            if module != "c2":
+                raise ApiError(
+                    422,
+                    "INVALID_DDOS_REANALYSIS_PARAMETER"
+                    if module == "ddos_attack"
+                    else "INVALID_C2_REANALYSIS_PARAMETER",
+                    "target_ip is available only for C2 reanalysis",
+                )
+            parameters["target_ip"] = payload.target_ip
         if module != "c2" and not inherit_traffic:
             raise ApiError(
                 422,
@@ -4391,7 +4444,8 @@ def create_app(
                 payload.ddos_normal_reference,
                 inherit_reference=inherit_reference,
                 reanalysis_binding=reanalysis_binding,
-                explicit_traffic_selection=not inherit_traffic,
+                explicit_traffic_selection=not inherit_traffic
+                or "target_ip" in payload.model_fields_set,
             )
             check_reference_replay(job, reference_snapshot)
             return _public_job(job)
