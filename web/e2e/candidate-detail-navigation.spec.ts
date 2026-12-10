@@ -247,7 +247,7 @@ for (const width of [1280, 390]) {
           await expect(page.getByText('Selected flow is not available on this source page. Select a retained flow explicitly.')).toBeVisible();
           await expect(page.getByRole('button', { name: 'Mark benign flow-b' })).toHaveCount(0);
         }
-        expect(reads).toEqual([`?candidate_ip=${encodeURIComponent(candidate.candidate_ip)}&page=2&page_size=50`]);
+        expect(reads).toEqual([`?candidate_ip=${encodeURIComponent(candidate.candidate_ip)}&page=2&page_size=50&analysis_scope=true`]);
       }
       const expandedDOM = await page.evaluate(() => document.querySelectorAll('*').length);
       expect(expandedDOM).toBeLessThanOrEqual(2500);
