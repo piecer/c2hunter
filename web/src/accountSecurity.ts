@@ -9,12 +9,12 @@ export function validAccountPassword(value: string): boolean {
 export function useSecurityText() { const language = useReportLanguage(); return (en: string, ko: string) => language === 'ko' ? ko : en; }
 export function safeAccountError(error: unknown): string {
   const code = error instanceof ApiError ? error.code : 'SECURITY_UNAVAILABLE';
-  return ['AUTH_REQUIRED','INVALID_CREDENTIALS','INSUFFICIENT_ROLE','CSRF_INVALID','ORIGIN_INVALID','PASSWORD_CHANGE_REQUIRED','LAST_ADMIN','USER_EXISTS','RATE_LIMIT_EXCEEDED','ACCOUNT_SETUP_REQUIRED','SECURITY_UNAVAILABLE'].includes(code) ? code : 'REQUEST_REJECTED';
+  return ['AUTH_REQUIRED','INVALID_CREDENTIALS','INSUFFICIENT_ROLE','CSRF_INVALID','ORIGIN_INVALID','PASSWORD_CHANGE_REQUIRED','LAST_ADMIN','USER_EXISTS','RATE_LIMIT_EXCEEDED','ACCOUNT_SETUP_REQUIRED','SECURITY_UNAVAILABLE','SESSION_POLICY_CONFLICT'].includes(code) ? code : 'REQUEST_REJECTED';
 }
 export async function accountRequest<T>(path: string, method='GET', body?: unknown): Promise<T> {
   const captured = captureAuthentication();
   if (captured.authKind !== 'session' || !captured.csrfToken || !captured.user?.active) throw new ApiError('Named session required',403,'INSUFFICIENT_ROLE');
-  const value = method === 'GET' ? await api.boundedRequest(path) : method === 'PATCH' ? await api.patch(path, body) : await api.post(path, body);
+  const value = method === 'GET' ? await api.boundedRequest(path) : method === 'PUT' ? await api.put(path, body) : method === 'PATCH' ? await api.patch(path, body) : await api.post(path, body);
   if (!currentAuthentication(captured)) throw new DOMException('Retired account request','AbortError');
   return value as T;
 }

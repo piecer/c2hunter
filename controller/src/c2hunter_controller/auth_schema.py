@@ -15,8 +15,16 @@ import psycopg
 from psycopg.rows import dict_row
 
 from .auth_models import AuthError
+from .auth_session_policy import SessionTimeouts
 
-VERSION = "1"
+VERSION = "2"
+POLICY_DDL = """CREATE TABLE auth_session_policy (
+    id INTEGER PRIMARY KEY CHECK (id=1), revision BIGINT NOT NULL CHECK (revision>=1),
+    idle_timeout_seconds INTEGER NOT NULL CHECK (idle_timeout_seconds BETWEEN 900 AND 28800),
+    absolute_timeout_seconds INTEGER NOT NULL
+        CHECK (absolute_timeout_seconds BETWEEN 3600 AND 172800),
+    source TEXT NOT NULL CHECK (source IN ('bootstrap','saved')),
+    CHECK (idle_timeout_seconds<=absolute_timeout_seconds))"""
 DDL = (
     "CREATE TABLE IF NOT EXISTS auth_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     """CREATE TABLE IF NOT EXISTS auth_users (
@@ -33,6 +41,7 @@ DDL = (
         id TEXT PRIMARY KEY, digest TEXT NOT NULL UNIQUE, user_id TEXT NOT NULL,
         generation INTEGER NOT NULL, created_at DOUBLE PRECISION NOT NULL,
         last_seen_at DOUBLE PRECISION NOT NULL, expires_at DOUBLE PRECISION NOT NULL,
+        idle_timeout_seconds INTEGER NOT NULL CHECK (idle_timeout_seconds BETWEEN 900 AND 28800),
         FOREIGN KEY(user_id) REFERENCES auth_users(id))""",
     "CREATE INDEX IF NOT EXISTS auth_sessions_user ON auth_sessions(user_id)",
     """CREATE TABLE IF NOT EXISTS auth_job_links (
@@ -46,6 +55,7 @@ DDL = (
         ON auth_audit(request_id,action,target,timestamp)""",
     """CREATE TABLE IF NOT EXISTS auth_throttle (
         key TEXT PRIMARY KEY, entries TEXT NOT NULL, updated_at DOUBLE PRECISION NOT NULL)""",
+    POLICY_DDL.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1),
 )
 
 
@@ -54,7 +64,7 @@ READINESS_QUERIES = (
     "FROM auth_users LIMIT 0",
     """SELECT id,timestamp,actor_id,actor_name,actor_role,auth_kind,action,target,outcome,
         request_id,source_ip,status,job_id,details FROM auth_audit LIMIT 0""",
-    """SELECT id,digest,user_id,generation,created_at,last_seen_at,expires_at
+    """SELECT id,digest,user_id,generation,created_at,last_seen_at,expires_at,idle_timeout_seconds
         FROM auth_sessions LIMIT 0""",
     "SELECT key,entries,updated_at FROM auth_throttle LIMIT 0",
     """SELECT id,family,resource_id,actor_id,actor_name,actor_role,auth_kind,request_id,
@@ -81,7 +91,7 @@ POSTGRES_WRITE_READINESS = """
          'id,username,role,active,must_change_password,password_hash,generation'),
         ('auth_users', 'UPDATE', 'role,active,must_change_password,password_hash,generation'),
         ('auth_sessions', 'INSERT',
-         'id,digest,user_id,generation,created_at,last_seen_at,expires_at'),
+         'id,digest,user_id,generation,created_at,last_seen_at,expires_at,idle_timeout_seconds'),
         ('auth_sessions', 'UPDATE', 'last_seen_at'),
         ('auth_sessions', 'DELETE', NULL),
         ('auth_audit', 'INSERT',
@@ -92,7 +102,9 @@ POSTGRES_WRITE_READINESS = """
         ('auth_throttle', 'DELETE', NULL),
         ('auth_job_links', 'INSERT',
          'id,family,resource_id,actor_id,actor_name,actor_role,auth_kind,request_id,intent_id'),
-        ('auth_job_links', 'UPDATE', 'terminal_status,event_id')
+        ('auth_job_links', 'UPDATE', 'terminal_status,event_id'),
+        ('auth_session_policy', 'UPDATE',
+         'revision,idle_timeout_seconds,absolute_timeout_seconds,source')
     ) AS required(relation, privilege, columns)
 """
 
@@ -167,28 +179,7 @@ class Database:
                 connection.execute("BEGIN IMMEDIATE")
             sql = SQL(connection, self.dsn is not None)
             if not initialize:
-                try:
-                    version = sql.execute(
-                        "SELECT value FROM auth_meta WHERE key='version'"
-                    ).fetchone()
-                    key = sql.execute("SELECT value FROM auth_meta WHERE key='hmac_key'").fetchone()
-                    if not key or not isinstance(key["value"], str) or len(key["value"]) != 64:
-                        raise AuthError("ACCOUNT_SETUP_REQUIRED")
-                    try:
-                        if len(bytes.fromhex(key["value"])) != 32:
-                            raise ValueError
-                    except ValueError:
-                        raise AuthError("ACCOUNT_SETUP_REQUIRED") from None
-                    for query in READINESS_QUERIES:
-                        sql.execute(query)
-                except sqlite3.OperationalError as exc:
-                    if exc.sqlite_errorcode != sqlite3.SQLITE_ERROR:
-                        raise
-                    raise AuthError("ACCOUNT_SETUP_REQUIRED") from None
-                except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
-                    raise AuthError("ACCOUNT_SETUP_REQUIRED") from None
-                if not version or version["value"] != VERSION:
-                    raise AuthError("ACCOUNT_SETUP_REQUIRED")
+                self._check_schema(sql)
             yield sql
             connection.commit()
         except AuthError:
@@ -205,16 +196,91 @@ class Database:
             if connection is not None:
                 connection.close()
 
-    def initialize(self, sql: SQL) -> bool:
-        for statement in DDL:
-            sql.execute(statement)
-        version = sql.execute("SELECT value FROM auth_meta WHERE key='version'").fetchone()
-        if version:
-            if version["value"] != VERSION:
+    @staticmethod
+    def _check_schema(
+        sql: SQL, *, migrating: bool = False, allow_empty_policy: bool = False
+    ) -> str:
+        """Read-only shape/key/policy validation, before any initializer DDL."""
+        try:
+            meta = {
+                row["key"]: row["value"]
+                for row in sql.execute(
+                    "SELECT key,value FROM auth_meta WHERE key IN ('version','hmac_key')"
+                ).fetchall()
+            }
+            version = meta.get("version")
+            if version not in (("1", VERSION) if migrating else (VERSION,)):
                 raise AuthError("ACCOUNT_SETUP_REQUIRED")
-            return False
-        sql.execute("INSERT INTO auth_meta(key,value) VALUES (?,?)", ("version", VERSION))
-        sql.execute(
-            "INSERT INTO auth_meta(key,value) VALUES (?,?)", ("hmac_key", secrets.token_hex(32))
-        )
+            key = meta.get("hmac_key")
+            if not isinstance(key, str) or len(key) != 64 or len(bytes.fromhex(key)) != 32:
+                raise ValueError
+            for query in READINESS_QUERIES:
+                sql.execute(query.replace(",idle_timeout_seconds", "") if version == "1" else query)
+            if version == VERSION:
+                rows = sql.execute(
+                    """SELECT id,revision,idle_timeout_seconds,absolute_timeout_seconds,source
+                    FROM auth_session_policy LIMIT 2"""
+                ).fetchall()
+                if not rows and allow_empty_policy:
+                    return str(version)
+                if len(rows) != 1:
+                    raise ValueError
+                policy = rows[0]
+                if (
+                    policy["id"] != 1
+                    or type(policy["revision"]) is not int
+                    or not 1 <= policy["revision"] < 2**63
+                    or policy["source"] not in ("bootstrap", "saved")
+                ):
+                    raise ValueError
+                SessionTimeouts(policy["idle_timeout_seconds"], policy["absolute_timeout_seconds"])
+            return str(version)
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_ERROR:
+                raise
+            raise AuthError("ACCOUNT_SETUP_REQUIRED") from None
+        except (
+            ValueError,
+            TypeError,
+            psycopg.errors.UndefinedTable,
+            psycopg.errors.UndefinedColumn,
+        ):
+            raise AuthError("ACCOUNT_SETUP_REQUIRED") from None
+
+    def initialize(self, sql: SQL) -> bool:
+        if sql.postgres:
+            existing = sql.execute(
+                """SELECT table_name AS name FROM information_schema.tables
+                WHERE table_schema=current_schema() AND left(table_name,5)='auth_'"""
+            ).fetchall()
+        else:
+            existing = sql.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'auth_*'"
+            ).fetchall()
+        if existing:
+            version = self._check_schema(sql, migrating=True, allow_empty_policy=True)
+            # Explicit init also provisions maintenance indexes on valid existing
+            # schemas. Runtime readiness must remain read-only, as before v2.
+            for statement in DDL:
+                if statement.startswith("CREATE INDEX"):
+                    sql.execute(statement)
+            if version == VERSION:
+                return False
+            # Only this explicit initializer upgrades v1. ALTER/backfill, singleton
+            # seeding, version and the caller's audit all share the enclosing transaction.
+            if any(row["name"] == "auth_session_policy" for row in existing):
+                raise AuthError("ACCOUNT_SETUP_REQUIRED")
+            sql.execute(
+                """ALTER TABLE auth_sessions ADD COLUMN idle_timeout_seconds
+                INTEGER NOT NULL DEFAULT 1800 CHECK (idle_timeout_seconds BETWEEN 900 AND 28800)"""
+            )
+            sql.execute(POLICY_DDL)
+            sql.execute("UPDATE auth_meta SET value=? WHERE key='version'", (VERSION,))
+        else:
+            for statement in DDL:
+                sql.execute(statement)
+            sql.execute("INSERT INTO auth_meta(key,value) VALUES (?,?)", ("version", VERSION))
+            sql.execute(
+                "INSERT INTO auth_meta(key,value) VALUES (?,?)", ("hmac_key", secrets.token_hex(32))
+            )
         return True

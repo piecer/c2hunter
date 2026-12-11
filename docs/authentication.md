@@ -21,6 +21,8 @@ MFA, SSO, or account rename/delete operation.
 | `C2HUNTER_DATABASE_URL` | Compose supplies the same PostgreSQL DSN to controller-image consumers. Auth has separately versioned tables in that database; no SQLite fallback on failure. |
 | `C2HUNTER_AUTH_DATABASE_PATH` | Non-Compose `memory://` application deployments use private persistent SQLite, default `data/security/auth.sqlite3`. Not a PostgreSQL fallback or a Compose per-worker database. |
 | `C2HUNTER_AUTH_AUDIT_RETENTION_DAYS` | Defaults to `180`; integer range `1`–`3650`. Compose propagates it to the controller, which owns maintenance. Empty Compose values use `180`; invalid values fail settings validation. |
+| `C2HUNTER_AUTH_SESSION_IDLE_TIMEOUT_SECONDS` | Bootstrap policy only: default `1800`, integer range `900`–`28800` seconds. |
+| `C2HUNTER_AUTH_SESSION_ABSOLUTE_TIMEOUT_SECONDS` | Bootstrap policy only: default `43200`, integer range `3600`–`172800` seconds; must be at least the idle timeout. |
 
 Use HTTPS in production, terminate TLS at a maintained reverse proxy, and expose
 only that frontend. Keep the controller and storage private; the development
@@ -133,7 +135,8 @@ forced to change the password just chosen locally.
   the original actor.
 - Users can list/revoke their own sessions; administrators can revoke all sessions
   for a selected user. Logout revokes the current session. Server expiry is
-  30 minutes idle and 12 hours absolute, not an indefinitely renewable cookie.
+  configurable (default 30 minutes idle and 12 hours absolute), never an
+  indefinitely renewable cookie. Each login retains its issued policy.
 - The last active administrator cannot be disabled or demoted (`LAST_ADMIN`, 409).
   Keep another trusted administrator for operational continuity.
 - For local password recovery, use the same deployment and database configuration:
@@ -147,6 +150,75 @@ forced to change the password just chosen locally.
 
   This uses confirmed hidden prompts, revokes old sessions and forces password
   change at next login. It does not create or reactivate an account.
+
+## Session policy / 세션 유지 시간
+
+Named administrators can open **Session policy** in account navigation
+(`/admin/session-policy`). Choose an idle timeout and absolute lifetime, then
+save. The **2h idle / 24h absolute** extended profile changes the draft only;
+it does not silently save or change upgrade defaults. Korean and English labels
+are available. A longer lifetime also increases the useful lifetime of a stolen
+session; choose it explicitly for your environment, particularly on shared devices.
+
+- Idle measures time since the last authenticated API request, not keyboard or
+  mouse inactivity. Background API polling counts as activity; there is no new
+  unconditional keepalive. Absolute expiry remains fixed even during activity.
+- **Changes apply only to new logins.** Existing sessions keep their idle snapshot
+  and absolute deadline; widening the policy cannot revive an expired session.
+  To use a newly saved policy yourself, log out and sign in again. Use explicit
+  session revocation when immediate reauthentication is required.
+- The session list distinguishes inactivity deadline and absolute expiry. The
+  earlier one ends the session. The idle deadline is a server snapshot, not a
+  cross-tab countdown; successful requests can advance it, never absolute expiry.
+- `GET /api/v1/admin/session-policy` returns `revision`, `idle_timeout_seconds`,
+  `absolute_timeout_seconds`, `source` (`bootstrap` or `saved`) and
+  `applies_to: "new_sessions"`. `PUT` accepts only `expected_revision` and the two
+  integer timeout fields. Named ADMIN, Origin and session-bound CSRF protections
+  apply; static administrator bearer credentials cannot edit this policy.
+- A stale revision returns `409 SESSION_POLICY_CONFLICT`. Reload/review the new
+  server policy before resubmitting; do not blindly retry. Save and the
+  `session.policy.update` audit event are atomic. Invalid values or unavailable
+  audit/storage leave the previous policy intact.
+- The persistent database row wins over environment defaults, including on restart
+  and repeated `auth_cli init`. Defaults seed the row only when it is absent during
+  explicit initialization/upgrade. Compose passes both settings to all
+  controller-image consumers; empty Compose values use the documented defaults.
+  Outside Compose, the CLI reads these exported variables without loading `.env`.
+- This policy does not change legacy development-token TTL or static bearer
+  credentials. A legacy process-memory session is lost on process restart
+  regardless of its TTL; first resolve unhealthy services rather than increasing
+  timeout to hide a restart loop.
+
+### Upgrading an existing authentication database
+
+This release uses auth schema **2**. Schedule a maintenance window, stop the old
+application consumers and back up the authentication database. Using the new
+image and the same privately configured database, explicitly run:
+
+```sh
+docker compose --env-file .env run --rm --no-deps controller \
+  python -m c2hunter_controller.auth_cli init
+```
+
+`init` transactionally upgrades schema 1, preserves users, HMAC key, audit/job
+links and original absolute session deadlines, and backfills existing sessions'
+idle timeout to 1800 seconds. It seeds the new-login policy from bootstrap
+configuration. Re-running it does not replace a saved policy. Runtime startup
+never migrates; missing, unsupported or malformed schema fails closed.
+
+For restricted PostgreSQL runtime roles, explicitly add SELECT on
+`auth_session_policy` and UPDATE on its `revision`, `idle_timeout_seconds`,
+`absolute_timeout_seconds` and `source` columns. Column-level INSERT grants on
+`auth_sessions` must also cover `idle_timeout_seconds`. Runtime needs neither
+INSERT/DELETE on the policy table nor write access to `auth_meta`; initialization
+uses a separately authorized DDL role. Missing required grants fail readiness.
+
+Deploy matching API/workers/frontend after initialization and verify readiness,
+named-admin login, policy save/readback and a fresh login's cookie/deadlines.
+Old images reject schema 2: rollback requires restoring a compatible backup in a
+maintenance window, not just relabelling the schema version or starting old code
+against the upgraded database. Do not run migrations on a different local store
+to bypass an unavailable deployment database.
 
 ## Audit and incomplete work
 

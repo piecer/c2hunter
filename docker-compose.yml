@@ -31,6 +31,8 @@ services:
     build: { context: ., dockerfile: scripts/controller.Dockerfile }
     command: [python, -m, c2hunter_controller.migrate]
     environment:
+      C2HUNTER_AUTH_SESSION_IDLE_TIMEOUT_SECONDS: "${C2HUNTER_AUTH_SESSION_IDLE_TIMEOUT_SECONDS:-1800}"
+      C2HUNTER_AUTH_SESSION_ABSOLUTE_TIMEOUT_SECONDS: "${C2HUNTER_AUTH_SESSION_ABSOLUTE_TIMEOUT_SECONDS:-43200}"
       C2HUNTER_ACCOUNT_AUTH_ENABLED: "${C2HUNTER_ACCOUNT_AUTH_ENABLED:-true}"
       C2HUNTER_DATABASE_URL: "postgresql://${POSTGRES_USER:-c2hunter}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-c2hunter}"
     depends_on: { postgres: { condition: service_healthy } }
@@ -41,6 +43,8 @@ services:
       - "host.docker.internal:host-gateway"
     environment:
       C2HUNTER_AUTH_AUDIT_RETENTION_DAYS: "${C2HUNTER_AUTH_AUDIT_RETENTION_DAYS:-180}"
+      C2HUNTER_AUTH_SESSION_IDLE_TIMEOUT_SECONDS: "${C2HUNTER_AUTH_SESSION_IDLE_TIMEOUT_SECONDS:-1800}"
+      C2HUNTER_AUTH_SESSION_ABSOLUTE_TIMEOUT_SECONDS: "${C2HUNTER_AUTH_SESSION_ABSOLUTE_TIMEOUT_SECONDS:-43200}"
       C2HUNTER_ENVIRONMENT: "${C2HUNTER_ENVIRONMENT:-development}"
       C2HUNTER_ACCOUNT_AUTH_ENABLED: "${C2HUNTER_ACCOUNT_AUTH_ENABLED:-true}"
       C2HUNTER_DATABASE_URL: "postgresql://${POSTGRES_USER:-c2hunter}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-c2hunter}"
@@ -146,6 +150,8 @@ services:
     build: { context: ., dockerfile: scripts/controller.Dockerfile }
     command: [python, -m, c2hunter_controller.pcap_export_worker, run]
     environment:
+      C2HUNTER_AUTH_SESSION_IDLE_TIMEOUT_SECONDS: "${C2HUNTER_AUTH_SESSION_IDLE_TIMEOUT_SECONDS:-1800}"
+      C2HUNTER_AUTH_SESSION_ABSOLUTE_TIMEOUT_SECONDS: "${C2HUNTER_AUTH_SESSION_ABSOLUTE_TIMEOUT_SECONDS:-43200}"
       C2HUNTER_ENVIRONMENT: "${C2HUNTER_ENVIRONMENT:-development}"
       C2HUNTER_ACCOUNT_AUTH_ENABLED: "${C2HUNTER_ACCOUNT_AUTH_ENABLED:-true}"
       C2HUNTER_DATABASE_URL: "postgresql://${POSTGRES_USER:-c2hunter}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-c2hunter}"
@@ -186,6 +192,8 @@ services:
     build: { context: ., dockerfile: scripts/controller.Dockerfile }
     command: [python, -m, c2hunter_controller.pcap_offset_index_worker, run]
     environment:
+      C2HUNTER_AUTH_SESSION_IDLE_TIMEOUT_SECONDS: "${C2HUNTER_AUTH_SESSION_IDLE_TIMEOUT_SECONDS:-1800}"
+      C2HUNTER_AUTH_SESSION_ABSOLUTE_TIMEOUT_SECONDS: "${C2HUNTER_AUTH_SESSION_ABSOLUTE_TIMEOUT_SECONDS:-43200}"
       C2HUNTER_ENVIRONMENT: "${C2HUNTER_ENVIRONMENT:-development}"
       C2HUNTER_ACCOUNT_AUTH_ENABLED: "${C2HUNTER_ACCOUNT_AUTH_ENABLED:-true}"
       C2HUNTER_DATABASE_URL: "postgresql://${POSTGRES_USER:-c2hunter}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-c2hunter}"
@@ -250,6 +258,8 @@ services:
     build: { context: ., dockerfile: scripts/controller.Dockerfile }
     command: [python, -m, c2hunter_controller.ai_worker, run]
     environment:
+      C2HUNTER_AUTH_SESSION_IDLE_TIMEOUT_SECONDS: "${C2HUNTER_AUTH_SESSION_IDLE_TIMEOUT_SECONDS:-1800}"
+      C2HUNTER_AUTH_SESSION_ABSOLUTE_TIMEOUT_SECONDS: "${C2HUNTER_AUTH_SESSION_ABSOLUTE_TIMEOUT_SECONDS:-43200}"
       C2HUNTER_ENVIRONMENT: "${C2HUNTER_ENVIRONMENT:-development}"
       C2HUNTER_ACCOUNT_AUTH_ENABLED: "${C2HUNTER_ACCOUNT_AUTH_ENABLED:-true}"
       C2HUNTER_DATABASE_URL: "postgresql://${POSTGRES_USER:-c2hunter}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-c2hunter}"

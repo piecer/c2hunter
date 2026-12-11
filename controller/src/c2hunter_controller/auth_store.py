@@ -10,6 +10,7 @@ import secrets
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from . import auth_store_jobs
 from .auth_models import Actor, AuditExport, AuthError, AuthSession, JobLink, LoginResult, SafeUser
 from .auth_passwords import PasswordBusy, PasswordError, Passwords
 from .auth_schema import POSTGRES_WRITE_READINESS, SQL, Database
+from .auth_session_policy import DEFAULT_SESSION_TIMEOUTS, SessionTimeouts
 from .auth_store_audit import query as audit_query
 from .auth_store_audit import validate as validate_audit
 from .security import Role
@@ -31,16 +33,27 @@ class AuthStore:
         database_url: str | None = None,
         passwords: Passwords | None = None,
         clock: Callable[[], float] = time.time,
+        session_policy_defaults: SessionTimeouts = DEFAULT_SESSION_TIMEOUTS,
     ) -> None:
         self.db = Database(sqlite_path=sqlite_path, database_url=database_url)
         self.sqlite_path = self.db.path
         self.passwords = passwords or Passwords()
         self.clock = clock
+        self.session_policy_defaults = session_policy_defaults
 
     def initialize(self) -> None:
         with self.db.transaction(initialize=True) as sql:
             if self.db.initialize(sql):
                 self._audit(sql, Actor(), "schema.init", "auth", "succeeded")
+            sql.execute(
+                """INSERT INTO auth_session_policy
+                (id,revision,idle_timeout_seconds,absolute_timeout_seconds,source)
+                VALUES (1,1,?,?,'bootstrap') ON CONFLICT(id) DO NOTHING""",
+                (
+                    self.session_policy_defaults.idle_timeout_seconds,
+                    self.session_policy_defaults.absolute_timeout_seconds,
+                ),
+            )
 
     def ready(self) -> bool:
         try:
@@ -181,20 +194,21 @@ class AuthStore:
             raise AuthError("AUTH_REQUIRED", 401)
         return hashlib.sha256(token.encode("ascii")).hexdigest()
 
-    def _session(self, sql: SQL, token: str) -> AuthSession:
+    def _session(self, sql: SQL, token: str, *, now: float | None = None) -> AuthSession:
         row = sql.execute(
             """SELECT u.*,s.id AS session_id,s.created_at,s.last_seen_at,
-            s.expires_at,s.generation AS session_generation FROM auth_sessions s
+            s.expires_at,s.idle_timeout_seconds,s.generation AS session_generation
+            FROM auth_sessions s
             JOIN auth_users u ON u.id=s.user_id WHERE s.digest=?""",
             (self._digest(token),),
         ).fetchone()
-        now = self.clock()
+        now = self.clock() if now is None else now
         if (
             not row
             or not row["active"]
             or row["generation"] != row["session_generation"]
             or row["expires_at"] <= now
-            or row["last_seen_at"] + 1800 <= now
+            or row["last_seen_at"] + row["idle_timeout_seconds"] <= now
         ):
             raise AuthError("AUTH_REQUIRED", 401)
         return AuthSession(
@@ -203,16 +217,18 @@ class AuthStore:
             row["created_at"],
             row["last_seen_at"],
             row["expires_at"],
+            idle_timeout_seconds=row["idle_timeout_seconds"],
         )
 
     def authenticate(self, token: str) -> AuthSession:
         with self.db.transaction() as sql:
-            session = self._session(sql, token)
+            now = self.clock()
+            session = self._session(sql, token, now=now)
             sql.execute(
                 "UPDATE auth_sessions SET last_seen_at=? WHERE id=?",
-                (self.clock(), session.session_id),
+                (now, session.session_id),
             )
-            return session
+            return replace(session, last_seen_at=now)
 
     def _throttle(self, sql: SQL, keys: list[str], attempt: str) -> bool:
         now = self.clock()
@@ -328,13 +344,18 @@ class AuthStore:
                     sql.execute("DELETE FROM auth_sessions WHERE digest=?", (digest,))
                 now = self.clock()
                 sql.execute(
-                    "DELETE FROM auth_sessions WHERE expires_at<=? OR last_seen_at<=?",
-                    (now, now - 1800),
+                    """DELETE FROM auth_sessions
+                    WHERE expires_at<=? OR last_seen_at+idle_timeout_seconds<=?""",
+                    (now, now),
                 )
+                policy = self._session_policy(sql)
+                expires_at = now + policy["absolute_timeout_seconds"]
                 token = secrets.token_urlsafe(32)
                 session_id = secrets.token_hex(16)
                 sql.execute(
-                    "INSERT INTO auth_sessions VALUES (?,?,?,?,?,?,?)",
+                    """INSERT INTO auth_sessions
+                    (id,digest,user_id,generation,created_at,last_seen_at,expires_at,
+                     idle_timeout_seconds) VALUES (?,?,?,?,?,?,?,?)""",
                     (
                         session_id,
                         self._digest(token),
@@ -342,10 +363,19 @@ class AuthStore:
                         current["generation"],
                         now,
                         now,
-                        now + 43200,
+                        expires_at,
+                        policy["idle_timeout_seconds"],
                     ),
                 )
-                result = LoginResult(self._user(current), session_id, now, now, now + 43200, token)
+                result = LoginResult(
+                    self._user(current),
+                    session_id,
+                    now,
+                    now,
+                    expires_at,
+                    token,
+                    idle_timeout_seconds=policy["idle_timeout_seconds"],
+                )
         if result is None:
             raise AuthError(failure, 429 if failure == "RATE_LIMIT_EXCEEDED" else 401)
         return result
@@ -366,12 +396,12 @@ class AuthStore:
 
     @contextmanager
     def _authorized(
-        self, token: str, *, admin: bool = False, forced: bool = False
+        self, token: str, *, admin: bool = False, forced: bool = False, now: float | None = None
     ) -> Iterator[tuple[SQL, AuthSession]]:
         actor = Actor(auth_kind="unauthenticated")
         try:
             with self.db.transaction() as sql:
-                session = self._session(sql, token)
+                session = self._session(sql, token, now=now)
                 actor = session.actor
                 if session.user.must_change_password and not forced:
                     raise AuthError("PASSWORD_CHANGE_REQUIRED", 403)
@@ -401,6 +431,64 @@ class AuthStore:
             raise AuthError("INVALID_PASSWORD", 422) from None
         except PasswordBusy:
             raise AuthError("RATE_LIMIT_EXCEEDED", 429) from None
+
+    @staticmethod
+    def _session_policy(sql: SQL) -> dict[str, Any]:
+        row = sql.execute(
+            """SELECT revision,idle_timeout_seconds,absolute_timeout_seconds,source
+            FROM auth_session_policy WHERE id=1"""
+        ).fetchone()
+        if row is None:
+            raise AuthError("ACCOUNT_SETUP_REQUIRED")
+        return dict(row, applies_to="new_sessions")
+
+    def get_session_policy(self, token: str) -> dict[str, Any]:
+        with self._authorized(token, admin=True) as (sql, _):
+            return self._session_policy(sql)
+
+    def update_session_policy(
+        self,
+        token: str,
+        *,
+        expected_revision: int,
+        idle_timeout_seconds: int,
+        absolute_timeout_seconds: int,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._authorized(token, admin=True) as (sql, session):
+            try:
+                policy = SessionTimeouts(idle_timeout_seconds, absolute_timeout_seconds)
+                if type(expected_revision) is not int or not 1 <= expected_revision < 2**63 - 1:
+                    raise ValueError
+            except ValueError:
+                raise AuthError("VALIDATION_ERROR", 422) from None
+            old = self._session_policy(sql)
+            updated = sql.execute(
+                """UPDATE auth_session_policy SET revision=revision+1,
+                idle_timeout_seconds=?,absolute_timeout_seconds=?,source='saved'
+                WHERE id=1 AND revision=? RETURNING revision""",
+                (policy.idle_timeout_seconds, policy.absolute_timeout_seconds, expected_revision),
+            ).fetchone()
+            if updated is None:
+                raise AuthError("SESSION_POLICY_CONFLICT", 409)
+            new = self._session_policy(sql)
+            self._audit(
+                sql,
+                session.actor,
+                "session.policy.update",
+                "/admin/session-policy",
+                "succeeded",
+                request_id=request_id,
+                details={
+                    "old_revision": old["revision"],
+                    "revision": new["revision"],
+                    "old_idle_timeout_seconds": old["idle_timeout_seconds"],
+                    "old_absolute_timeout_seconds": old["absolute_timeout_seconds"],
+                    "idle_timeout_seconds": new["idle_timeout_seconds"],
+                    "absolute_timeout_seconds": new["absolute_timeout_seconds"],
+                },
+            )
+            return new
 
     def list_users(self, token: str, *, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         self._page(limit, offset)
@@ -553,19 +641,22 @@ class AuthStore:
 
     def list_sessions(self, token: str, *, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         self._page(limit, offset)
-        with self._authorized(token) as (sql, session):
-            args = (session.user.id, session.user.id, self.clock(), self.clock() - 1800)
+        now = self.clock()
+        with self._authorized(token, now=now) as (sql, session):
+            args = (session.user.id, session.user.id, now, now)
             rows = sql.execute(
-                """SELECT id,created_at,last_seen_at,expires_at FROM auth_sessions
+                """SELECT id,created_at,last_seen_at,expires_at,idle_timeout_seconds,
+                expires_at-created_at AS absolute_timeout_seconds,
+                last_seen_at+idle_timeout_seconds AS idle_expires_at FROM auth_sessions
                 WHERE user_id=? AND generation=(SELECT generation FROM auth_users WHERE id=?)
-                AND expires_at>? AND last_seen_at>?
+                AND expires_at>? AND last_seen_at+idle_timeout_seconds>?
                 ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?""",
                 (*args, limit, offset),
             ).fetchall()
             total = sql.execute(
                 """SELECT count(*) AS n FROM auth_sessions
                 WHERE user_id=? AND generation=(SELECT generation FROM auth_users WHERE id=?)
-                AND expires_at>? AND last_seen_at>?""",
+                AND expires_at>? AND last_seen_at+idle_timeout_seconds>?""",
                 args,
             ).fetchone()["n"]
             return dict(

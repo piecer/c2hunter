@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .security import Role
@@ -53,6 +53,15 @@ class AuthSession:
     created_at: float
     last_seen_at: float
     expires_at: float
+    idle_timeout_seconds: int = field(default=1800, kw_only=True)
+
+    def timeout_metadata(self) -> dict[str, int | float]:
+        return dict(
+            idle_timeout_seconds=self.idle_timeout_seconds,
+            absolute_timeout_seconds=self.expires_at - self.created_at,
+            idle_expires_at=self.last_seen_at + self.idle_timeout_seconds,
+            expires_at=self.expires_at,
+        )
 
     @property
     def identity_scope(self) -> str:

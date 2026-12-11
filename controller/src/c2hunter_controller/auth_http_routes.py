@@ -34,6 +34,12 @@ class PasswordBody(EmptyBody):
     new_password: StrictStr
 
 
+class SessionPolicyBody(EmptyBody):
+    expected_revision: int = Field(ge=1)
+    idle_timeout_seconds: int = Field(ge=900, le=28800)
+    absolute_timeout_seconds: int = Field(ge=3600, le=172800)
+
+
 class CreateBody(LoginBody):
     role: Literal["VIEWER", "ANALYST", "ADMIN"]
 
@@ -114,6 +120,23 @@ def account_router(settings: Settings, store: AuthStore | None) -> APIRouter:
             raise AuthError("ACCOUNT_SETUP_REQUIRED")
         return store
 
+    @router.get("/admin/session-policy")
+    async def session_policy(request: Request) -> dict[str, Any]:
+        return await run_in_threadpool(
+            require_store().get_session_policy, request.state.auth_cookie
+        )
+
+    @router.put("/admin/session-policy")
+    async def save_session_policy(request: Request) -> dict[str, Any]:
+        active_store = require_store()
+        body = await json_model(request, SessionPolicyBody)
+        return await run_in_threadpool(
+            active_store.update_session_policy,
+            request.state.auth_cookie,
+            **body.model_dump(),
+            request_id=request.state.request_id,
+        )
+
     @router.get("/auth/csrf")
     async def csrf(request: Request, response: Response) -> dict[str, Any]:
         if not settings.account_auth_enabled:
@@ -159,7 +182,13 @@ def account_router(settings: Settings, store: AuthStore | None) -> APIRouter:
                 details={"reason": "rate_limited"},
             )
             raise
-        set_cookie(response, SESSION_COOKIE, result.token, secure=secure, age=43200)
+        set_cookie(
+            response,
+            SESSION_COOKIE,
+            result.token,
+            secure=secure,
+            age=int(result.expires_at - result.created_at),
+        )
         set_cookie(response, PRELOGIN_COOKIE, "", secure=secure, age=0)
         return {
             "user": result.user.to_dict(),
@@ -191,6 +220,7 @@ def account_router(settings: Settings, store: AuthStore | None) -> APIRouter:
             "identity_scope": session.identity_scope,
             "audit_available": available,
             "auth_kind": "session",
+            "session_timeouts": session.timeout_metadata(),
         }
 
     def empty_response(*, expire: bool = False) -> Response:

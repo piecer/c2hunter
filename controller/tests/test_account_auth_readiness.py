@@ -28,6 +28,7 @@ WRITES = {
     "auth_audit": ("INSERT",),
     "auth_throttle": ("INSERT", "UPDATE", "DELETE"),
     "auth_job_links": ("INSERT", "UPDATE"),
+    "auth_session_policy": ("UPDATE",),
 }
 COLUMNS = {
     ("auth_users", "INSERT"): (
@@ -54,6 +55,7 @@ COLUMNS = {
         "created_at",
         "last_seen_at",
         "expires_at",
+        "idle_timeout_seconds",
     ),
     ("auth_sessions", "UPDATE"): ("last_seen_at",),
     ("auth_audit", "INSERT"): (
@@ -86,6 +88,12 @@ COLUMNS = {
         "intent_id",
     ),
     ("auth_job_links", "UPDATE"): ("terminal_status", "event_id"),
+    ("auth_session_policy", "UPDATE"): (
+        "revision",
+        "idle_timeout_seconds",
+        "absolute_timeout_seconds",
+        "source",
+    ),
 }
 
 
@@ -285,6 +293,14 @@ def test_least_privilege_role_can_use_runtime_operations(pg: OwnedPostgres, mode
     store.bootstrap("admin", password)
     admin = store.login("admin", password)
     assert store.authenticate(admin.token).user.id == admin.user.id
+    assert store.get_session_policy(admin.token)["revision"] == 1
+    saved = store.update_session_policy(
+        admin.token, expected_revision=1, idle_timeout_seconds=7200, absolute_timeout_seconds=86400
+    )
+    assert saved["revision"] == 2
+    fresh = store.login("admin", password)
+    assert fresh.idle_timeout_seconds == 7200
+    assert fresh.expires_at - fresh.created_at == 86400
     user = store.create_user(admin.token, "member", password, Role.VIEWER)
     store.update_user(admin.token, user.id, role=Role.ANALYST)
     store.reset_password(admin.token, user.id, password + " reset")
@@ -327,3 +343,99 @@ def test_readiness_is_bounded_observation_not_a_write(
     assert len(statements) <= 10
     with psycopg.connect(pg.dsn) as connection:
         assert connection.execute("SELECT * FROM auth_audit").fetchall() == before
+
+
+def test_postgres_policy_migration_rolls_back_then_preserves_issued_authority(
+    pg: OwnedPostgres,
+) -> None:
+    from c2hunter_controller.auth_session_policy import SessionTimeouts
+
+    now = [100000.0]
+    store = AuthStore(database_url=pg.dsn, clock=lambda: now[0])
+    password = "Generated policy password " + secrets.token_hex(16)
+    store.bootstrap("admin", password)
+    original = store.login("admin", password)
+    key = store.hmac_key()
+    with psycopg.connect(pg.dsn) as connection:
+        connection.execute("ALTER TABLE auth_sessions DROP COLUMN idle_timeout_seconds")
+        connection.execute("DROP TABLE auth_session_policy")
+        connection.execute("UPDATE auth_meta SET value='1' WHERE key='version'")
+        before = connection.execute("SELECT * FROM auth_sessions").fetchall()
+        connection.execute("""CREATE FUNCTION deny_policy_migration() RETURNS trigger
+            LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'denied'; END $$""")
+        connection.execute("""CREATE TRIGGER deny_audit BEFORE INSERT ON auth_audit
+            FOR EACH ROW EXECUTE FUNCTION deny_policy_migration()""")
+    upgrader = AuthStore(
+        database_url=pg.dsn,
+        clock=lambda: now[0],
+        session_policy_defaults=SessionTimeouts(7200, 86400),
+    )
+    assert not upgrader.ready()
+    with pytest.raises(AuthError, match="SECURITY_UNAVAILABLE"):
+        upgrader.initialize()
+    with psycopg.connect(pg.dsn) as connection:
+        assert connection.execute("SELECT value FROM auth_meta WHERE key='version'").fetchone() == (
+            "1",
+        )
+        assert connection.execute("SELECT * FROM auth_sessions").fetchall() == before
+        assert connection.execute("SELECT to_regclass('auth_session_policy')").fetchone() == (None,)
+        connection.execute("DROP TRIGGER deny_audit ON auth_audit")
+    upgrader.initialize()
+    upgrader.initialize()
+    assert upgrader.hmac_key() == key
+    preserved = upgrader.authenticate(original.token)
+    assert preserved.expires_at == original.expires_at
+    assert preserved.idle_timeout_seconds == 1800
+    pg.grant_runtime(columns=True)
+    runtime = AuthStore(database_url=pg.role_dsn(), clock=lambda: now[0])
+    assert runtime.ready()
+    assert runtime.get_session_policy(original.token)["idle_timeout_seconds"] == 7200
+    now[0] += 1800
+    with pytest.raises(AuthError, match="AUTH_REQUIRED"):
+        runtime.authenticate(original.token)
+    assert runtime.login("admin", password).idle_timeout_seconds == 7200
+
+
+def test_postgres_policy_cas_and_audit_denial_are_atomic(pg: OwnedPostgres) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    owner = AuthStore(database_url=pg.dsn)
+    password = "Generated policy password " + secrets.token_hex(16)
+    owner.bootstrap("admin", password)
+    admin = owner.login("admin", password)
+    pg.grant_runtime(columns=True)
+    runtime = AuthStore(database_url=pg.role_dsn())
+
+    def save(idle: int) -> str:
+        try:
+            runtime.update_session_policy(
+                admin.token,
+                expected_revision=1,
+                idle_timeout_seconds=idle,
+                absolute_timeout_seconds=86400,
+            )
+            return "saved"
+        except AuthError as exc:
+            return exc.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(save, [3600, 7200]))
+    assert sorted(results) == ["SESSION_POLICY_CONFLICT", "saved"]
+    assert owner.list_audit(admin.token, action="session.policy.update")["total"] == 1
+    before = runtime.get_session_policy(admin.token)
+    pg.execute(sql.SQL("REVOKE INSERT ON auth_audit FROM {}").format(sql.Identifier(pg.role)))
+    pg.execute(
+        sql.SQL("REVOKE INSERT ({}) ON auth_audit FROM {}").format(
+            sql.SQL(",").join(map(sql.Identifier, COLUMNS["auth_audit", "INSERT"])),
+            sql.Identifier(pg.role),
+        )
+    )
+    with pytest.raises(AuthError, match="SECURITY_UNAVAILABLE"):
+        runtime.update_session_policy(
+            admin.token,
+            expected_revision=2,
+            idle_timeout_seconds=900,
+            absolute_timeout_seconds=3600,
+        )
+    assert runtime.get_session_policy(admin.token) == before
+    assert owner.list_audit(admin.token, action="session.policy.update")["total"] == 1

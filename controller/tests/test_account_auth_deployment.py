@@ -53,6 +53,18 @@ def test_controller_propagates_explicit_origin_and_safe_loopback_default() -> No
     )
 
 
+@pytest.mark.parametrize("value", [None, "", "7200"])
+def test_session_policy_bootstrap_defaults_reach_all_controller_consumers(tmp_path, value):
+    idle = "C2HUNTER_AUTH_SESSION_IDLE_TIMEOUT_SECONDS"
+    absolute = "C2HUNTER_AUTH_SESSION_ABSOLUTE_TIMEOUT_SECONDS"
+    overrides = {} if value is None else {idle: value, absolute: "86400"}
+    services = _rendered_compose(tmp_path, overrides)
+    for name in CONTROLLER_SERVICES:
+        env = services[name]["environment"]
+        assert env[idle] == (value or "1800")
+        assert env[absolute] == ("43200" if value is None else "86400")
+
+
 def _rendered_compose(tmp_path: Path, overrides: dict[str, str]) -> dict[str, Any]:
     # Same daemon-free `compose config --format json` interface as posting deployment
     # tests, but never read the operator's .env or template credential values.

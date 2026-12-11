@@ -11,22 +11,32 @@ import argparse
 import getpass
 import json
 import os
+import re
 import sys
 import warnings
 from collections.abc import Callable
 from typing import Any, NoReturn
 
 from .auth_models import Actor, AuthError, JobLink
+from .auth_session_policy import SessionTimeouts
 from .auth_store import AuthStore
 
 
 def configured_store() -> AuthStore:
+    values = [
+        os.environ.get("C2HUNTER_AUTH_SESSION_IDLE_TIMEOUT_SECONDS", "1800"),
+        os.environ.get("C2HUNTER_AUTH_SESSION_ABSOLUTE_TIMEOUT_SECONDS", "43200"),
+    ]
+    if any(re.fullmatch(r"[0-9]+", value) is None for value in values):
+        raise ValueError("Invalid session timeout configuration")
+    defaults = SessionTimeouts(*(int(value) for value in values))
     dsn = os.environ.get("C2HUNTER_DATABASE_URL", "memory://")
     if dsn == "memory://":
         return AuthStore(
-            sqlite_path=os.environ.get("C2HUNTER_AUTH_DATABASE_PATH", "data/security/auth.sqlite3")
+            sqlite_path=os.environ.get("C2HUNTER_AUTH_DATABASE_PATH", "data/security/auth.sqlite3"),
+            session_policy_defaults=defaults,
         )
-    return AuthStore(database_url=dsn)
+    return AuthStore(database_url=dsn, session_policy_defaults=defaults)
 
 
 def _password() -> str:
