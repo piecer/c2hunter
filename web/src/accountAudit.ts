@@ -3,7 +3,7 @@ import { authenticationHeaders, captureAuthentication, currentAuthentication, in
 export type AuditFilters = {user_id?:string;action?:string;outcome?:string;target?:string;since?:number;until?:number;limit:number;offset:number};
 export type AuditItem = {id:string;timestamp:number;actor_id:string|null;actor_name:string|null;actor_role:string|null;auth_kind:string;action:string;target:string;outcome:string;request_id:string|null;source_ip:string|null;status:number|null;job_id:string|null;details:Record<string,unknown>};
 export const auditOutcomes=['started','succeeded','failed','denied','cancelled','unknown'];
-export const auditActions=['account.bootstrap','account.create','account.update','account.reset','account.password_change','account.local_reset','auth.login','auth.login_limited','auth.logout','session.revoke','access.denied','audit.export','http.operation','job.lifecycle'];
+export const auditActions=['account.bootstrap','account.create','account.update','account.reset','account.password_change','account.local_reset','auth.login','auth.login_limited','auth.logout','session.revoke','session.policy.update','access.denied','audit.export','http.operation','job.lifecycle'];
 const text=(v:unknown,max=200):v is string=>typeof v==='string'&&v.length<=max;
 const nullable=(v:unknown)=>v===null||text(v);
 export function isAuditItem(v:unknown):v is AuditItem {
@@ -15,6 +15,9 @@ export function isAuditItem(v:unknown):v is AuditItem {
   if(k==='role')return typeof value==='string'&&['VIEWER','ANALYST','ADMIN'].includes(value);
   if(k==='active'||k==='must_change_password')return typeof value==='boolean';
   if(k==='count')return Number.isSafeInteger(value)&&Number(value)>=0;
+  if(k==='old_revision'||k==='revision')return Number.isSafeInteger(value)&&Number(value)>=1;
+  if(k==='old_idle_timeout_seconds'||k==='idle_timeout_seconds')return Number.isSafeInteger(value)&&Number(value)>=900&&Number(value)<=28800;
+  if(k==='old_absolute_timeout_seconds'||k==='absolute_timeout_seconds')return Number.isSafeInteger(value)&&Number(value)>=3600&&Number(value)<=172800;
   if(k==='intent_id')return text(value,32)&&/^[a-f0-9]{32}$/.test(value);
   if(k==='family')return typeof value==='string'&&['analysis','pcap_export','ai_run','ip_investigation','job_investigation'].includes(value);
   return (k==='domain_status'||k==='reason')&&text(value,80)&&/^[A-Za-z0-9_:-]+$/.test(value);

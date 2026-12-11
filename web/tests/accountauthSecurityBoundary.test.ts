@@ -1,5 +1,5 @@
 import { beforeEach, expect, it, vi } from 'vitest';
-import { exportAuditPage, isAuditItem } from '../src/accountAudit';
+import { auditActions, exportAuditPage, isAuditItem } from '../src/accountAudit';
 import { accountPage, accountRequest, isAccountUser, safeAccountError } from '../src/accountSecurity';
 import { ApiError } from '../src/api';
 import * as auth from '../src/authentication';
@@ -11,6 +11,14 @@ async function identify(id='alice'){
 }
 beforeEach(()=>{auth.setAuthentication(null);URL.createObjectURL=vi.fn(()=>'blob:owned');URL.revokeObjectURL=vi.fn();vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{});});
 it('accepts the full closed audit details vocabulary',()=>expect(isAuditItem(event)).toBe(true));
+const policyDetails = { old_revision: 1, revision: 2, old_idle_timeout_seconds: 1800, old_absolute_timeout_seconds: 43200, idle_timeout_seconds: 7200, absolute_timeout_seconds: 86400 };
+it('accepts closed numeric session-policy audit details while keeping generic action display', () => {
+ expect(isAuditItem({ ...event, action: 'session.policy.update', target: '/admin/session-policy', details: policyDetails })).toBe(true);
+ expect(auditActions).toContain('session.policy.update');
+});
+it.each([{ revision: true }, { old_revision: 0 }, { idle_timeout_seconds: 899 }, { old_idle_timeout_seconds: 28801 }, { absolute_timeout_seconds: 172801 }, { old_absolute_timeout_seconds: 3599 }, { revision: 1.5 }, { idle_timeout_seconds: '1800' }, { cookie: 'secret' }])('rejects malformed session-policy audit detail %j', change => {
+ expect(isAuditItem({ ...event, details: { ...policyDetails, ...change } })).toBe(false);
+});
 it.each([
  {password:'must-not-export'}, {id:'not-an-id'}, {timestamp:NaN}, {actor_id:1}, {actor_name:1}, {actor_role:'OWNER'}, {auth_kind:'anonymous-admin'}, {action:'a'.repeat(81)}, {target:'x'.repeat(301)}, {outcome:'success'}, {request_id:1}, {source_ip:1}, {job_id:1}, {status:600}, {details:null}, {details:[]}, {details:{cookie:'secret'}}, {details:{count:-1}}, {details:{intent_id:'wrong'}}, {details:{family:'other'}}, {details:{reason:'raw exception with credentials'}}, {details:{role:['ADMIN']}},
 ])('rejects malformed or secret-bearing audit wire %#',change=>expect(isAuditItem({...event,...change})).toBe(false));

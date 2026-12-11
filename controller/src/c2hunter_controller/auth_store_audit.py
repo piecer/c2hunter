@@ -12,6 +12,7 @@ from uuid import UUID
 
 from .auth_models import Actor, AuthError
 from .auth_schema import SQL
+from .auth_session_policy import SessionTimeouts
 from .security import Role
 
 ACTIONS = {
@@ -28,6 +29,14 @@ ACTIONS = {
     "auth.login_limited": {"reason"},
     "auth.logout": set(),
     "session.revoke": {"count"},
+    "session.policy.update": {
+        "old_revision",
+        "revision",
+        "old_idle_timeout_seconds",
+        "old_absolute_timeout_seconds",
+        "idle_timeout_seconds",
+        "absolute_timeout_seconds",
+    },
     "access.denied": {"reason"},
     "audit.export": {"count"},
     "http.operation": {"reason"},
@@ -119,6 +128,12 @@ def validate(
                 "active": lambda v: type(v) is bool,
                 "must_change_password": lambda v: type(v) is bool,
                 "count": lambda v: type(v) is int and v >= 0,
+                "old_revision": lambda v: type(v) is int and 1 <= v < 2**63,
+                "revision": lambda v: type(v) is int and 1 <= v < 2**63,
+                "old_idle_timeout_seconds": lambda v: type(v) is int and 900 <= v <= 28800,
+                "idle_timeout_seconds": lambda v: type(v) is int and 900 <= v <= 28800,
+                "old_absolute_timeout_seconds": lambda v: type(v) is int and 3600 <= v <= 172800,
+                "absolute_timeout_seconds": lambda v: type(v) is int and 3600 <= v <= 172800,
                 "family": lambda v: v in FAMILIES,
                 "intent_id": lambda v: bool(re.fullmatch(r"[a-f0-9]{32}", v)),
                 "reason": lambda v: v in REASONS,
@@ -131,6 +146,16 @@ def validate(
                 valid = terminal_outcome(details.get("family", ""), value) is not None
             if not valid:
                 raise ValueError
+        if action == "session.policy.update":
+            if (
+                set(details) != ACTIONS[action]
+                or details["revision"] != details["old_revision"] + 1
+            ):
+                raise ValueError
+            SessionTimeouts(details["idle_timeout_seconds"], details["absolute_timeout_seconds"])
+            SessionTimeouts(
+                details["old_idle_timeout_seconds"], details["old_absolute_timeout_seconds"]
+            )
     except (ValueError, TypeError, KeyError):
         raise AuthError("INVALID_AUDIT", 422) from None
 

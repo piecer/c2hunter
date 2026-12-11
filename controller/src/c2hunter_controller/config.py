@@ -142,6 +142,8 @@ class Settings(BaseSettings):
     account_auth_enabled: bool | None = None
     auth_database_path: str = "data/security/auth.sqlite3"
     auth_audit_retention_days: int = Field(default=180, ge=1, le=3650)
+    auth_session_idle_timeout_seconds: int = Field(default=1800, ge=900, le=28800)
+    auth_session_absolute_timeout_seconds: int = Field(default=43200, ge=3600, le=172800)
     auth_public_origin: str | None = None
     auth_insecure_loopback_http: bool = False
     viewer_token_sha256: str = Field(default="", pattern=r"^(?:|[0-9a-f]{64})$")
@@ -305,8 +307,21 @@ class Settings(BaseSettings):
             raise ValueError("Audit retention must be 1..3650 days")
         return value
 
+    @field_validator(
+        "auth_session_idle_timeout_seconds", "auth_session_absolute_timeout_seconds", mode="before"
+    )
+    @classmethod
+    def validate_session_timeout_integer(cls, value: object) -> int:
+        if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+            return int(value)
+        if type(value) is not int:
+            raise ValueError("Session timeout must be an integer number of seconds")
+        return value
+
     @model_validator(mode="after")
     def validate_account_security(self) -> "Settings":
+        if self.auth_session_idle_timeout_seconds > self.auth_session_absolute_timeout_seconds:
+            raise ValueError("Session idle timeout cannot exceed its absolute timeout")
         if self.account_auth_enabled is None:
             self.account_auth_enabled = self.environment != "test"
         if self.account_auth_enabled and (not self.api_auth_required or self.dev_login_enabled):

@@ -26,6 +26,8 @@ class RouteRule:
 
 
 RULES: tuple[RouteRule, ...] = (
+    RouteRule("GET", "/api/v1/admin/session-policy", "session", Role.ADMIN),
+    RouteRule("PUT", "/api/v1/admin/session-policy", "session", Role.ADMIN),
     RouteRule(
         "GET",
         "/api/v1/ai-artifacts/{artifact_id}",
