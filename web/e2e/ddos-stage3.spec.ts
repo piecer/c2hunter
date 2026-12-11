@@ -162,6 +162,9 @@ async function activate(button: Locator, initiallyCollapsed = false) {
   await button.press('Enter', { noWaitAfter: true });
 }
 for (const named of [false, true]) for (const width of [1280, 390]) for (const language of ['ko', 'en']) test(`maximum cumulative every-finding selection ${width} ${language} retains one report owner${named ? ' named-cookie' : ''}`, async ({ page }, info) => {
+  // Allow one minute for the complete 100-finding journey, without changing
+  // individual assertion deadlines or the default timeout for other tests.
+  test.setTimeout(60_000);
   await page.setViewportSize({ width, height: 900 });
   const { errors, writes } = await install(page, language);
   const checkSession = named ? await installNamedSession(page) : undefined;
