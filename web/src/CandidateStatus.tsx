@@ -43,7 +43,7 @@ export function CandidateThreatIntel({ assessment }: { assessment?: ThreatIntelA
   </div>;
 }
 
-export function CandidateWorkflowSummary({ counts, onSelect }: { counts: WorkflowCounts; onSelect?: (workflowStatus: string) => void }) {
+export function CandidateWorkflowSummary({ counts, onSelect, active }: { counts: WorkflowCounts; active?: string; onSelect?: (workflowStatus: string) => void }) {
   const entries = [
     ['NEEDS_REVIEW', '미분석', counts.needs_review, 'needs-review'],
     ['IN_REVIEW', '분석 중', counts.in_review, 'in-review'],
@@ -55,7 +55,7 @@ export function CandidateWorkflowSummary({ counts, onSelect }: { counts: Workflo
   return <section className="workflow-summary" aria-label="Candidate 처리 현황">{entries.map(([workflowStatus, label, count, className]) => {
     const content = <><span>{label}</span><strong>{count}</strong></>;
     return onSelect
-      ? <button type="button" className={className} key={workflowStatus} onClick={() => onSelect(workflowStatus)}>{content}</button>
+      ? <button type="button" className={className} key={workflowStatus} aria-pressed={active === workflowStatus} onClick={() => onSelect(workflowStatus)}>{content}</button>
       : <article className={className} key={workflowStatus}>{content}</article>;
   })}</section>;
 }

@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import { api } from './api';
 import { hasRole } from './authentication';
 import RoleControl from './RoleControl';
+import { Icon } from './ConsoleIcons';
 import { listEnum, listPage, useListReturn, useResultSelection } from './useResultSelection';
 import { terminalStatuses, type Job } from './analysis';
 import AsyncState from './AsyncState';
@@ -32,7 +33,14 @@ function AnalysisResult({ job }: { job: Job }) {
 }
 
 const historyStatuses = ['CREATED', 'WAITING_FOR_SENSOR', 'CAPTURING', 'UPLOADING', 'INGESTING', 'ANALYZING', 'COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'CANCELLED'];
-const historySorts = ['-created_at', 'created_at', '-updated_at', 'updated_at', 'name', '-name', 'status', '-status', 'source_type', '-source_type'];
+const historySortLabels: Record<string, string> = {
+  '-created_at': 'Newest first', created_at: 'Oldest first',
+  '-updated_at': 'Recently updated', updated_at: 'Least recently updated',
+  name: 'Name: A to Z', '-name': 'Name: Z to A',
+  status: 'Status: A to Z', '-status': 'Status: Z to A',
+  source_type: 'Source: A to Z', '-source_type': 'Source: Z to A',
+};
+const historySorts = Object.keys(historySortLabels);
 type HistoryListState = { page: number; search: string; status: string; source: string; sort: string };
 function readHistoryList(params: URLSearchParams): HistoryListState {
   return { page: listPage(params), search: params.get('search') ?? '', status: listEnum(params, 'status', ['', ...historyStatuses]), source: listEnum(params, 'source_type', ['', 'SENSOR_CAPTURE', 'PCAP_UPLOAD']), sort: listEnum(params, 'sort', historySorts, '-created_at') };
@@ -90,8 +98,8 @@ export default function AnalysisHistory() {
         <p className="muted">Review, rename, annotate, or remove completed investigations. Captured evidence and detector settings remain immutable.</p>
       </div>
       <div className="actions">
-        {hasRole('ANALYST') && <Link className="button-link secondary-link" to="/analyses/upload">Upload PCAP</Link>}
-        {hasRole('ANALYST') && <Link className="button-link" to="/analyses/new">New analysis</Link>}
+        {hasRole('ANALYST') && <Link className="button-link secondary-link" to="/analyses/upload"><Icon name="upload"/>Upload PCAP</Link>}
+        {hasRole('ANALYST') && <Link className="button-link" to="/analyses/new"><Icon name="plus"/>New analysis</Link>}
       </div>
     </header>
     <form className="panel history-filters" onSubmit={event => { event.preventDefault(); navigation.apply({ ...draft, search: draft.search.trim(), page: 1 }); }}>
@@ -106,7 +114,7 @@ export default function AnalysisHistory() {
         <option value="PCAP_UPLOAD">PCAP upload</option>
       </select></label>
       <label>Sort analyses<select value={draft.sort} onChange={event => setDraft({ ...draft, sort: event.target.value })}>
-        {historySorts.map(value => <option key={value}>{value}</option>)}
+        {historySorts.map(value => <option key={value} value={value}>{historySortLabels[value]}</option>)}
       </select></label>
       <button>Apply history filters</button>
     </form>

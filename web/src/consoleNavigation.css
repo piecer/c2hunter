@@ -1,0 +1,76 @@
+/* The same links serve the wide sidebar, compact rail and mobile disclosure. */
+.console-icon { width: 18px; height: 18px; flex: none; vertical-align: middle; }
+.shell > aside {
+  background: #0d1625;
+  padding: 1.35rem .75rem .85rem;
+  scrollbar-width: thin;
+  scrollbar-color: #30455e transparent;
+}
+.brand {
+  display: flex; align-items: center; gap: .6rem; padding: 0 .4rem;
+  font-size: 1.25rem; font-weight: 700; letter-spacing: -.045em;
+}
+.brand .brand-mark {
+  display: grid; place-items: center; width: 34px; height: 34px; flex: none;
+  border-radius: 10px; background: linear-gradient(135deg, #a1f6d2, #43cfc4); color: #092c32;
+  box-shadow: 0 4px 18px #3fe6b720;
+}
+.brand-mark svg { width: 25px; height: 25px; stroke-width: 2; }
+.brand .brand-name { color: var(--text); min-width: 0; overflow-wrap: anywhere; }
+.sidebar-toggle { margin-left: auto; display: grid; place-items: center; background: transparent; color: var(--muted); padding: 6px; }
+.sidebar-toggle:hover { color: var(--text); background: var(--surface-raised); }
+.sidebar-toggle[aria-expanded="false"] .console-icon { transform: scaleX(-1); }
+.shell-navigation nav { gap: .15rem; margin-top: 1.65rem; }
+.shell-navigation .navigation-label { margin: 0 .65rem .45rem; color: #95abc5; font-size: .72rem; font-weight: 600; letter-spacing: .055em; }
+.shell-navigation nav a, .shell-navigation .quiet {
+  display: flex; align-items: center; gap: .65rem; padding: .52rem .65rem; color: #c1cfe2;
+  font-size: .875rem; border: 1px solid transparent; border-radius: 8px;
+}
+.shell-navigation nav a::before {
+  content: ''; width: 18px; height: 18px; flex: none; background: currentColor;
+  color: #91a7c4; mask: var(--link-icon) center / contain no-repeat;
+}
+.shell-navigation nav a:hover { background: var(--surface-raised); color: var(--text); }
+.shell-navigation nav a[aria-current="page"] {
+  background: #16373b; border-color: #26514f; color: #a1f6d2;
+  font-weight: 600; box-shadow: inset 3px 0 var(--accent);
+}
+.shell-navigation nav a:is(:hover, [aria-current="page"])::before { color: var(--accent); }
+@media (forced-colors: active) {
+  .shell-navigation nav a::before { forced-color-adjust: none; background: LinkText; }
+}
+.shell-navigation .account-identity { padding: .85rem 0 0; border-top: 1px solid var(--border); font-size: .8rem; }
+.shell-navigation .account-identity nav { margin: 0 0 .6rem; }
+.shell-navigation .account-identity p { margin: .4rem .65rem; overflow-wrap: anywhere; }
+.shell-navigation .account-identity .quiet { width: 100%; text-align: left; font-size: .82rem; border-color: var(--border); }
+
+@media (min-width: 801px) {
+  .shell { grid-template-columns: 218px minmax(0, 1fr); }
+  .shell > aside { height: 100vh; height: 100svh; }
+  .shell-navigation { display: flex; flex-direction: column; flex: 1; gap: 1rem; }
+  .shell-navigation nav + nav { margin-top: .45rem; }
+  .shell-navigation .account-identity { margin-top: auto; }
+  .compact-navigation { grid-template-columns: 72px minmax(0, 1fr); }
+  .compact-navigation > aside { padding-inline: 10px; }
+  .compact-navigation .brand { flex-direction: column; }
+  .compact-navigation .sidebar-toggle { margin: 0; }
+  .compact-navigation .brand-name, .compact-navigation .navigation-label,
+  .compact-navigation .account-identity p:not([role]), .compact-navigation .shell-navigation .quiet span { display: none; }
+  .compact-navigation .shell-navigation nav a { font-size: 0; gap: 0; }
+  .compact-navigation .shell-navigation nav { margin-top: 1rem; }
+  .compact-navigation .shell-navigation nav + nav { margin-top: 0; border-top: 1px solid var(--border); padding-top: 1rem; }
+  .compact-navigation .shell-navigation :is(nav a, .quiet) { justify-content: center; min-height: 40px; padding-inline: 0; }
+  .compact-navigation .account-identity [role="alert"] {
+    position: fixed; bottom: 1rem; left: 72px; max-width: 24rem; padding: 1rem;
+    background: var(--panel); border: 1px solid var(--danger); z-index: 1;
+  }
+}
+@media (max-width: 800px) {
+  .shell > aside { padding: .7rem 1rem; }
+  .brand { padding: 0; font-size: 1.1rem; }
+  .sidebar-toggle { display: none; }
+  .navigation-toggle { display: flex; justify-self: end; align-items: center; gap: .5rem; }
+  .shell-navigation nav { grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr)); margin-top: .8rem; }
+  .shell-navigation nav a { gap: .45rem; padding-inline: .45rem; min-height: 44px; }
+  .shell-navigation .account-identity { margin-top: 1rem; }
+}
