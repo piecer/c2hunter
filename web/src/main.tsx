@@ -5,6 +5,7 @@ import { BrowserRouter } from 'react-router-dom';
 import App from './App';
 import { initializeAccountAuthentication } from './authentication';
 import './consoleTheme.css';
+import './consoleNavigation.css';
 import './consoleAnalysis.css';
 // Start the fail-closed identity bootstrap before any protected UI mounts.
 void initializeAccountAuthentication();

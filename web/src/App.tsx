@@ -1,6 +1,6 @@
 import CandidateDetail from './CandidateDetail';
 import { CandidateWorkflowBadge, CandidateTypeBadge, CandidateThreatIntel, CandidateWorkflowSummary } from './CandidateStatus';
-import MiniChart from './MiniChart';
+import DashboardTrend from './DashboardTrend';
 import { JobFlowReviewPanel } from './FlowReview';
 import { idempotencyKey } from './idempotencyKey';
 import { detectorDefinitions, evidenceLabel } from './detectionLabels';
@@ -8,7 +8,8 @@ import { type PayloadSignature } from './payloadSignature';
 import { type CandidateVerdict, type Candidate, candidateHosts, candidateSensors, candidateEvidence } from './candidate';
 import { Fragment, FormEvent, ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { Link, Navigate, Route, Routes, useLocation, useMatch, useNavigate, useParams } from 'react-router-dom';
+import { ConsoleLink, Icon, Wordmark } from './ConsoleIcons';
 import { api } from './api';
 import AnalysisHistory from './AnalysisHistory';
 import { terminalStatuses, directions, type Job, type DetectorWeights, type AIRun } from './analysis';
@@ -154,19 +155,37 @@ function DetectorWeightFields({ weights, setWeights, applyDefault = true, enable
 
 function Shell({ children }: { children: ReactNode }) {
   const forced = captureAuthentication().user?.must_change_password;
+  const [compact, setCompact] = useState(false);
+  const analysis = useMatch('/analyses/:id');
+  const creating = ['new', 'upload'].includes(analysis?.params.id?.toLowerCase() ?? '');
   const [navigationOpen, setNavigationOpen] = useState(false);
   const navigationButton = useRef<HTMLButtonElement>(null);
-  return <div className="shell"><a className="skip-to-content" href="#main-content">본문으로 건너뛰기 / Skip to content</a><aside onKeyDown={event => { if (event.key === 'Escape' && navigationOpen) { setNavigationOpen(false); navigationButton.current?.focus(); } }}>
-    <div className="brand"><span className="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M9 5 3 12l6 7M15 5l6 7-6 7M14 9l-4 6" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/></svg></span><span className="brand-name">C2<span>Hunter</span></span></div>
-    <button ref={navigationButton} type="button" className="navigation-toggle secondary" aria-expanded={navigationOpen} aria-controls="shell-navigation" onClick={() => setNavigationOpen(!navigationOpen)}>메뉴 / Menu</button>
+  const toggleLabel = compact ? '사이드바 펼치기 / Expand sidebar' : '사이드바 접기 / Collapse sidebar';
+  return <div className={`shell${compact ? ' compact-navigation' : ''}`}><a className="skip-to-content" href="#main-content">본문으로 건너뛰기 / Skip to content</a><aside onKeyDown={event => { if (event.key === 'Escape' && navigationOpen) { setNavigationOpen(false); navigationButton.current?.focus(); } }}>
+    <div className="brand"><Wordmark/>
+      <button type="button" className="sidebar-toggle" title={toggleLabel} aria-label={toggleLabel} aria-expanded={!compact} aria-controls="shell-navigation" onClick={() => setCompact(!compact)}><Icon name="sidebar"/></button>
+    </div>
+    <button ref={navigationButton} type="button" className="navigation-toggle secondary" aria-expanded={navigationOpen} aria-controls="shell-navigation" onClick={() => setNavigationOpen(!navigationOpen)}><Icon name={navigationOpen ? 'close' : 'menu'}/>메뉴 / Menu</button>
     <div id="shell-navigation" className={`shell-navigation${navigationOpen ? ' is-open' : ''}`} onClick={event => { if ((event.target as HTMLElement).closest('a')) { setNavigationOpen(false); if (window.matchMedia('(max-width: 800px)').matches) navigationButton.current?.focus(); } }}>
       {!forced && <><nav aria-label="Primary">
         <h2 className="navigation-label">분석 / Analysis</h2>
-        <NavLink end to="/">Dashboard</NavLink><NavLink to="/candidates">Candidates</NavLink><NavLink to="/analyses">Analysis history</NavLink>{hasRole('ANALYST') && <NavLink className="nav-child" to="/analyses/new">New analysis</NavLink>}{hasRole('ANALYST') && <NavLink className="nav-child" to="/analyses/upload">Upload PCAP</NavLink>}<NavLink to="/sensor-pcaps">Sensor PCAPs</NavLink>
+        <ConsoleLink end to="/" icon="dashboard">Dashboard</ConsoleLink>
+        <ConsoleLink to="/candidates" icon="radar">Candidates</ConsoleLink>
+        <ConsoleLink end={creating} to="/analyses" icon="history">Analysis history</ConsoleLink>
+        {hasRole('ANALYST') && <>
+          <ConsoleLink to="/analyses/new" icon="plus">New analysis</ConsoleLink>
+          <ConsoleLink to="/analyses/upload" icon="upload">Upload PCAP</ConsoleLink>
+        </>}
+        <ConsoleLink to="/sensor-pcaps" icon="archive">Sensor PCAPs</ConsoleLink>
       </nav>
       <nav aria-label="Management">
         <h2 className="navigation-label">관리 / Management</h2>
-        <NavLink to="/sensors">Sensors</NavLink><NavLink to="/external-sensors">External sensors</NavLink>{hasRole('ADMIN') && <NavLink className="nav-child" to="/external-sensors/enroll">Enroll sensor</NavLink>}<NavLink to="/payload-signatures">Payload signatures</NavLink><NavLink to="/allowlist">Allowlist</NavLink>{hasRole('ADMIN') && <NavLink to="/settings/integrations">Integration settings</NavLink>}
+        <ConsoleLink to="/sensors" icon="sensor">Sensors</ConsoleLink>
+        <ConsoleLink end to="/external-sensors" icon="network">External sensors</ConsoleLink>
+        {hasRole('ADMIN') && <ConsoleLink to="/external-sensors/enroll" icon="enroll">Enroll sensor</ConsoleLink>}
+        <ConsoleLink to="/payload-signatures" icon="activity">Payload signatures</ConsoleLink>
+        <ConsoleLink to="/allowlist" icon="shield">Allowlist</ConsoleLink>
+        {hasRole('ADMIN') && <ConsoleLink to="/settings/integrations" icon="settings">Integration settings</ConsoleLink>}
       </nav>
       </>}<AccountNavigation/>
     </div>
@@ -184,17 +203,53 @@ function Dashboard() {
 <div>
 <p className="eyebrow">OPERATIONS OVERVIEW</p>
 <h1>Dashboard</h1>
-<p className="muted">센서 상태와 탐지 결과를 한눈에 확인하고 우선 조사 대상을 바로 처리합니다.</p>
+{query.data && <p className="dashboard-updated"><Icon name="clock"/>마지막 집계 <time dateTime={query.data.generated_at}>{fmt(query.data.generated_at)}</time> · 30초마다 자동 갱신</p>}
 </div>
 <div className="actions">
-{hasRole('ANALYST') && <Link className="button-link secondary-link" to="/analyses/upload">PCAP 업로드</Link>}
-{hasRole('ANALYST') && <Link className="button-link" to="/analyses/new">새 분석</Link>}
+{hasRole('ANALYST') && <Link className="button-link secondary-link" to="/analyses/upload"><Icon name="upload"/>PCAP 업로드</Link>}
+{hasRole('ANALYST') && <Link className="button-link" to="/analyses/new"><Icon name="plus"/>새 분석</Link>}
 </div>
 </header>
 <AsyncState query={query}>{d => <div className="dashboard">
-<p className="dashboard-updated">마지막 집계 <time dateTime={d.generated_at}>{fmt(d.generated_at)}</time> · 30초마다 자동 갱신</p>
+<section className="metrics dashboard-metrics" aria-label="운영 핵심 지표">
+<article className="metric">
+<span><Icon name="sensor"/>온라인 센서</span>
+<strong>{d.fleet.online} / {d.fleet.total}</strong>
+<small>오프라인 {d.fleet.offline} · 성능 저하 {d.fleet.degraded}</small>
+</article>
+<article className="metric">
+<span><Icon name="activity"/>통신 상태</span>
+<strong>{d.candidates.communication_status ?? '미보고'}</strong>
+<small>C2 위협과 별도 집계</small>
+</article>
+<article className={`metric ${d.candidates.action_required + (d.candidates.action_in_progress ?? 0) ? 'threat' : ''}`}>
+<span><Icon name="shield"/>조치 필요</span>
+<strong>{d.candidates.action_required + (d.candidates.action_in_progress ?? 0)}</strong>
+<small>대기 {d.candidates.action_required} · 진행 중 {d.candidates.action_in_progress ?? 0}</small>
+</article>
+<article className="metric">
+<span><Icon name="radar"/>분석 필요</span>
+<strong>{d.candidates.needs_review}</strong>
+<small>최근 24시간 신규 {d.candidates.new_24h}</small>
+</article>
+<article className="metric">
+<span><Icon name="network"/>진행 중 분석</span>
+<strong>{d.analyses.active}</strong>
+<small>24시간 내 완료 {d.analyses.completed_24h}</small>
+</article>
+<article className={`metric ${d.analyses.failed_24h ? 'warning' : ''}`}>
+<span><Icon name="history"/>24시간 내 실패</span>
+<strong>{d.analyses.failed_24h}</strong>
+<small>전체 분석 {d.analyses.total}</small>
+</article>
+<article className={`metric ${d.fleet.dropped_packets ? 'warning' : ''}`}>
+<span><Icon name="archive"/>센서 누락 패킷</span>
+<strong>{d.fleet.dropped_packets.toLocaleString()}</strong>
+<small>전체 센서 누적 보고값</small>
+</article>
+</section>
 <section className="dashboard-trust" aria-labelledby="dashboard-trust-heading">
-<h2 id="dashboard-trust-heading">집계 범위 및 수집 제한</h2>
+<h2 id="dashboard-trust-heading"><Icon name="shield"/>집계 범위 및 수집 제한</h2>
 <p>
 <Link to="/sensors">오프라인 {d.fleet.offline} · 성능 저하 {d.fleet.degraded} · 누락 패킷 {d.fleet.dropped_packets.toLocaleString()}</Link> (전체 센서 누적 보고값)</p>
 <p>
@@ -209,23 +264,35 @@ function Dashboard() {
 <p className="eyebrow">REVIEW QUEUE</p>
 <h2>분석 및 조치 필요 후보</h2>
 </div>
-<span className="queue-summary">분석 필요 {d.candidates.needs_review} · 분석 중 {d.candidates.in_review} · 조치 필요 {d.candidates.action_required}</span>
-<Link to="/candidates">후보 목록</Link>
-</div>{d.priority_candidates.length ? <ul className="dashboard-list candidates" aria-label="분석 및 조치 필요 후보">{d.priority_candidates.map(candidate => <li key={candidate.id}>
+<Link to="/candidates">후보 목록 →</Link>
+<div className="queue-summary" role="group" aria-label="처리 상태별 후보 보기" aria-describedby="queue-scope">
+  {([
+    ['NEEDS_REVIEW', '분석 필요', d.candidates.needs_review],
+    ['IN_REVIEW', '분석 중', d.candidates.in_review],
+    ['ACTION_REQUIRED', '조치 필요', d.candidates.action_required],
+    ['ACTION_IN_PROGRESS', '조치 중', d.candidates.action_in_progress ?? 0],
+  ] as const).map(([status, label, count]) => <Link key={status} to={`/candidates?workflow_status=${status}`}>
+    {label} <strong>{count}</strong>
+  </Link>)}
+</div>
+</div>
+<p id="queue-scope" className="queue-scope">건수는 C2 탐지만 집계합니다. 후보 목록은 통신 상태도 포함하며 중복 탐지를 통합합니다.</p>
+{d.priority_candidates.length ? <ul className="dashboard-list candidates" aria-label="분석 및 조치 필요 후보">{d.priority_candidates.map(candidate => <li key={candidate.id}>
 <Link to={`/candidates/${candidate.id}`}>
 <span className={`badge ${candidate.severity.toLowerCase()}`}>{candidate.severity}</span>
 <strong>{candidate.candidate_ip}</strong>
 <small className="dashboard-workflow">{candidate.workflow_status ? <CandidateWorkflowBadge candidate={candidate}/> : '처리 상태 미보고'}</small>
 <small>점수 {candidate.score} · 근거 {candidate.evidence_count ?? candidate.evidence?.length ?? 0}개 · 마지막 관측 {fmt(candidate.last_seen)}</small>
 </Link>
-</li>)}</ul> : <div className="state compact-state">분석이 필요한 Candidate가 없습니다.</div>}</article>
+</li>)}</ul> : <div className="state compact-state">검토 또는 조치가 필요한 C2 후보가 없습니다.</div>}
+</article>
 <article className="panel attention-panel">
 <div className="section-heading">
 <div>
 <p className="eyebrow">ACTION QUEUE</p>
 <h2>지금 확인할 항목</h2>
 </div>
-<strong>{d.attention.length}</strong>
+<strong className="attention-count">{d.attention.length}</strong>
 </div>{d.attention.length ? <ul className="dashboard-list">{d.attention.map((item, index) => <li key={`${item.kind}-${item.href}-${index}`}>
 <Link to={item.href}>
 <span className={`badge ${item.severity.toLowerCase()}`}>{item.severity}</span>
@@ -245,7 +312,7 @@ function Dashboard() {
 </div>
 <div className="pipeline-status-grid">{([['WAITING_FOR_SENSOR', '센서 대기'], ['CAPTURING', '캡처'], ['UPLOADING', '업로드'], ['INGESTING', '적재'], ['ANALYZING', '분석']] as const).map(([status, label]) => <div key={status}>
 <span>{label}</span>
-<strong>{d.analyses.by_status[status] ?? 0}</strong>
+<strong className={d.analyses.by_status[status] ? 'active-stage' : undefined}>{d.analyses.by_status[status] ?? 0}</strong>
 </div>)}</div>
 <p className="muted">최근 24시간 부분 완료 {d.analyses.partially_completed_24h}건 · 실패 {d.analyses.failed_24h}건</p>
 </article>
@@ -294,43 +361,6 @@ function Dashboard() {
 </tr>)}</tbody>
 </table>
 </div> : <div className="state compact-state">아직 생성된 분석이 없습니다.</div>}</section>
-<section className="metrics dashboard-metrics" aria-label="운영 핵심 지표">
-<article className="metric">
-<span>온라인 센서</span>
-<strong>{d.fleet.online} / {d.fleet.total}</strong>
-<small>오프라인 {d.fleet.offline} · 성능 저하 {d.fleet.degraded}</small>
-</article>
-<article className="metric">
-<span>통신 상태</span>
-<strong>{d.candidates.communication_status}</strong>
-<small>C2 위협 점수와 분리된 운영 관측</small>
-</article>
-<article className={`metric ${d.candidates.action_required + (d.candidates.action_in_progress ?? 0) ? 'threat' : ''}`}>
-<span>조치 필요</span>
-<strong>{d.candidates.action_required + (d.candidates.action_in_progress ?? 0)}</strong>
-<small>대기 {d.candidates.action_required} · 진행 중 {d.candidates.action_in_progress ?? 0}</small>
-</article>
-<article className="metric">
-<span>분석 필요</span>
-<strong>{d.candidates.needs_review}</strong>
-<small>최근 24시간 신규 {d.candidates.new_24h}</small>
-</article>
-<article className="metric">
-<span>진행 중 분석</span>
-<strong>{d.analyses.active}</strong>
-<small>24시간 내 완료 {d.analyses.completed_24h}</small>
-</article>
-<article className={`metric ${d.analyses.failed_24h ? 'warning' : ''}`}>
-<span>24시간 내 실패</span>
-<strong>{d.analyses.failed_24h}</strong>
-<small>전체 분석 {d.analyses.total}</small>
-</article>
-<article className={`metric ${d.fleet.dropped_packets ? 'warning' : ''}`}>
-<span>센서 누락 패킷</span>
-<strong>{d.fleet.dropped_packets.toLocaleString()}</strong>
-<small>전체 센서 누적 보고값</small>
-</article>
-</section>
 <section className="dashboard-overview-grid">
 <article className="panel">
 <div className="section-heading">
@@ -340,7 +370,7 @@ function Dashboard() {
 </div>
 <Link to="/candidates">전체 후보 보기</Link>
 </div>
-<MiniChart values={d.candidate_trend.map(bucket => bucket.count)} label="최근 24시간 시간별 신규 후보" />
+<DashboardTrend buckets={d.candidate_trend}/>
 </article>
 <article className="panel">
 <div className="section-heading">
@@ -1171,7 +1201,7 @@ function Candidates() {
     setDraft(selected);
     setFilters(selected);
   };
-  return <><header><p className="eyebrow">DETECTION RESULTS</p><h1 {...listReturn.headingProps}>Candidates</h1><p className="muted">내부 탐지 점수와 외부 TI 근거를 분리해 비교하고 우선 조사 대상을 선택합니다.</p></header>{q.data?.workflow_counts && <CandidateWorkflowSummary counts={q.data.workflow_counts} onSelect={selectWorkflow} />}<form className="candidate-filters" onSubmit={applyFilters}><label>Severity<select value={draft.severity} onChange={event => setDraft({ ...draft, severity: event.target.value })}><option value="">Any</option><option>CRITICAL</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option></select></label><label>처리 상태<select value={draft.workflowStatus} onChange={event => setDraft({ ...draft, workflowStatus: event.target.value })}><option value="">전체 상태</option><option value="NEEDS_REVIEW">미분석</option><option value="IN_REVIEW">분석 중</option><option value="ACTION_REQUIRED">조치 필요</option><option value="ACTION_IN_PROGRESS">조치 중</option><option value="ACTION_COMPLETED">조치 완료</option><option value="FALSE_POSITIVE">오탐 처리 완료</option></select></label><label>Minimum score<input type="number" min="0" max="100" value={draft.minimumScore} onChange={event => setDraft({ ...draft, minimumScore: event.target.value })} /></label><label>External TI<select value={draft.tiFilter} onChange={event => setDraft({ ...draft, tiFilter: event.target.value })}><option value="">전체</option><option value="POSITIVE">양성 신호만</option><option value="MISP_MATCH">MISP 일치만</option><option value="INCOMPLETE">정보 부족만</option></select></label><label>Sort candidates<select value={draft.sort} onChange={event => setDraft({ ...draft, sort: event.target.value })}><option value="-ti_priority">외부 TI 근거 강한 순</option><option value="-score">Score: high to low</option><option value="score">Score: low to high</option><option value="candidate_ip">IP address</option><option value="-last_seen">Most recently seen</option><option value="first_seen">First seen</option></select></label><label className="check"><input type="checkbox" checked={draft.includeSuppressed} onChange={event => setDraft({ ...draft, includeSuppressed: event.target.checked })} />Include suppressed candidates</label><button>Apply filters</button><button type="button" className="secondary" onClick={resetFilters}>Reset</button></form>{(selected.size > 0 || bulk.isPending || bulk.error) && <RoleControl minimum="ANALYST"><form className="panel compact bulk-toolbar" aria-label="Candidate 일괄 처리" onSubmit={event => { event.preventDefault(); if (valid && selected.size && !bulk.isPending) bulk.mutate({ selection, command: bulkCommand, note: bulkNote }); }}><strong>{selected.size}개 선택</strong><label>빠른 판정<select value={bulkCommand} onChange={event => setBulkCommand(event.target.value as CandidateVerdict['verdict'])}><option value="UNDER_REVIEW">검토 시작</option><option value="CONFIRMED_C2">확정 C2</option><option value="FALSE_POSITIVE">오탐</option></select></label><label>공통 메모<input required maxLength={5000} value={bulkNote} onChange={event => setBulkNote(event.target.value)} /></label><RoleControl minimum="ANALYST"><button disabled={!valid || !selected.size || !bulkNote.trim() || bulk.isPending}>{bulk.isPending ? '처리 중…' : '선택 처리'}</button></RoleControl><button type="button" className="secondary" onClick={clearSelection}>선택 해제</button>{bulk.error && <p role="alert" className="error-text">{bulk.error.message}</p>}</form></RoleControl>}{bulkNotice && <p role="status">{bulkNotice}</p>}<div className={`candidate-queue${preview.selected ? ' is-selected' : ''}`}><div>{!valid ? <p role="alert">Invalid list filters. Correct the filters or reset the list.</p> : <AsyncState query={q} empty={data => items(data).length === 0}>{data => <><div className="table-wrap"><table aria-label="C2 candidates"><thead><tr><th><input type="checkbox" aria-label="현재 페이지 전체 선택" checked={items(data).length > 0 && items(data).every(candidate => selected.has(candidate.id))} onChange={event => setSelected(event.target.checked ? new Set(items(data).map(candidate => candidate.id)) : new Set())} /></th><th>Candidate</th><th>Score</th><th>External TI</th><th>처리 상태</th><th>Protocol / port · Hosts / sensors</th><th>Primary evidence</th></tr></thead><tbody>{items(data).map(candidate => { const hosts = candidateHosts(candidate); const sensors = candidateSensors(candidate); const protocols = strings(candidate.protocols); const ports = numbers(candidate.ports); const evidence = candidateEvidence(candidate); return <tr key={candidate.id}><td><input type="checkbox" aria-label={`${candidate.candidate_ip} 선택`} checked={selected.has(candidate.id)} onChange={event => setSelected(current => { const next = new Set(current); if (event.target.checked) next.add(candidate.id); else next.delete(candidate.id); return next; })} /></td><td><Link {...listReturn.linkProps(candidate.id)} to={`/candidates/${encodeURIComponent(candidate.id)}`}>{candidate.candidate_ip}</Link><button type="button" className="secondary" aria-label={`Preview candidate ${candidate.candidate_ip}`} {...preview.buttonProps(candidate.id)}>Preview</button><CandidateTypeBadge candidate={candidate}/><small className={candidate.severity.toLowerCase()}>{candidate.severity}</small>{(candidate.occurrence_count ?? 1) > 1 && <small>{candidate.occurrence_count}회 탐지 · 중복 {candidate.duplicate_count ?? (candidate.occurrence_count ?? 1) - 1}건 통합</small>}</td><td className="queue-score">{candidate.score}</td><td className="queue-ti"><CandidateQueueTI assessment={candidate.ti_assessment} /></td><td><CandidateWorkflowBadge candidate={candidate} /></td><td>{protocols.length ? protocols.join(', ') : 'Unknown'}<small>{ports.length ? `Ports ${ports.join(', ')}` : 'No ports reported'} · Hosts {hosts.length || candidate.distinct_internal_hosts || 0} · Sensors {sensors.length} · {evidence.length}건의 탐지 신호 · Observed {fmt(candidate.first_seen)} to {fmt(candidate.last_seen)}</small></td><td title={evidence[0]?.type}>{evidenceLabel(evidence[0]?.type)}</td></tr>; })}</tbody></table></div></>}</AsyncState>}{valid && q.data && (q.data.total === undefined || q.data.page === undefined || q.data.page_size === undefined ? <p className="muted">Candidate total not reported</p> : <div className="pagination"><span>Candidates {q.data.items.length ? (q.data.page - 1) * q.data.page_size + 1 : 0}–{q.data.items.length ? Math.min(q.data.page * q.data.page_size, q.data.total) : 0} of {q.data.total}</span><div className="row-actions"><button type="button" className="secondary" disabled={q.data.page <= 1} onClick={() => setPage(Math.max(1, q.data!.page! - 1))}>Previous candidates</button><button type="button" className="secondary" disabled={q.data.page * q.data.page_size >= q.data.total} onClick={() => setPage(q.data!.page! + 1)}>Next candidates</button></div></div>)}</div>{preview.opened && <ResultDetailPanel focusOnSelection={!preview.restoring} selection={preview.selected} onClose={preview.close} returnFocus={preview.returnFocus}>{preview.selected && <CandidateQueuePreview key={preview.selected} id={preview.selected} onOpenFull={preview.depart}/>}</ResultDetailPanel>}</div></>;
+  return <><header><p className="eyebrow">DETECTION RESULTS</p><h1 {...listReturn.headingProps}>Candidates</h1><p className="muted">내부 탐지 점수와 외부 TI 근거를 분리해 비교하고 우선 조사 대상을 선택합니다.</p></header>{q.data?.workflow_counts && <CandidateWorkflowSummary counts={q.data.workflow_counts} onSelect={selectWorkflow} active={filters.workflowStatus} />}<form className="candidate-filters" onSubmit={applyFilters}><label>Severity<select value={draft.severity} onChange={event => setDraft({ ...draft, severity: event.target.value })}><option value="">Any</option><option>CRITICAL</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option></select></label><label>처리 상태<select value={draft.workflowStatus} onChange={event => setDraft({ ...draft, workflowStatus: event.target.value })}><option value="">전체 상태</option><option value="NEEDS_REVIEW">미분석</option><option value="IN_REVIEW">분석 중</option><option value="ACTION_REQUIRED">조치 필요</option><option value="ACTION_IN_PROGRESS">조치 중</option><option value="ACTION_COMPLETED">조치 완료</option><option value="FALSE_POSITIVE">오탐 처리 완료</option></select></label><label>Minimum score<input type="number" min="0" max="100" value={draft.minimumScore} onChange={event => setDraft({ ...draft, minimumScore: event.target.value })} /></label><label>External TI<select value={draft.tiFilter} onChange={event => setDraft({ ...draft, tiFilter: event.target.value })}><option value="">전체</option><option value="POSITIVE">양성 신호만</option><option value="MISP_MATCH">MISP 일치만</option><option value="INCOMPLETE">정보 부족만</option></select></label><label>Sort candidates<select value={draft.sort} onChange={event => setDraft({ ...draft, sort: event.target.value })}><option value="-ti_priority">외부 TI 근거 강한 순</option><option value="-score">Score: high to low</option><option value="score">Score: low to high</option><option value="candidate_ip">IP address</option><option value="-last_seen">Most recently seen</option><option value="first_seen">First seen</option></select></label><label className="check"><input type="checkbox" checked={draft.includeSuppressed} onChange={event => setDraft({ ...draft, includeSuppressed: event.target.checked })} />Include suppressed candidates</label><button>Apply filters</button><button type="button" className="secondary" onClick={resetFilters}>Reset</button></form>{(selected.size > 0 || bulk.isPending || bulk.error) && <RoleControl minimum="ANALYST"><form className="panel compact bulk-toolbar" aria-label="Candidate 일괄 처리" onSubmit={event => { event.preventDefault(); if (valid && selected.size && !bulk.isPending) bulk.mutate({ selection, command: bulkCommand, note: bulkNote }); }}><strong>{selected.size}개 선택</strong><label>빠른 판정<select value={bulkCommand} onChange={event => setBulkCommand(event.target.value as CandidateVerdict['verdict'])}><option value="UNDER_REVIEW">검토 시작</option><option value="CONFIRMED_C2">확정 C2</option><option value="FALSE_POSITIVE">오탐</option></select></label><label>공통 메모<input required maxLength={5000} value={bulkNote} onChange={event => setBulkNote(event.target.value)} /></label><RoleControl minimum="ANALYST"><button disabled={!valid || !selected.size || !bulkNote.trim() || bulk.isPending}>{bulk.isPending ? '처리 중…' : '선택 처리'}</button></RoleControl><button type="button" className="secondary" onClick={clearSelection}>선택 해제</button>{bulk.error && <p role="alert" className="error-text">{bulk.error.message}</p>}</form></RoleControl>}{bulkNotice && <p role="status">{bulkNotice}</p>}<div className={`candidate-queue${preview.selected ? ' is-selected' : ''}`}><div>{!valid ? <p role="alert">Invalid list filters. Correct the filters or reset the list.</p> : <AsyncState query={q} empty={data => items(data).length === 0}>{data => <><div className="table-wrap"><table aria-label="C2 candidates"><thead><tr><th><input type="checkbox" aria-label="현재 페이지 전체 선택" checked={items(data).length > 0 && items(data).every(candidate => selected.has(candidate.id))} onChange={event => setSelected(event.target.checked ? new Set(items(data).map(candidate => candidate.id)) : new Set())} /></th><th>Candidate</th><th>Score</th><th>External TI</th><th>처리 상태</th><th>Protocol / port · Hosts / sensors</th><th>Primary evidence</th></tr></thead><tbody>{items(data).map(candidate => { const hosts = candidateHosts(candidate); const sensors = candidateSensors(candidate); const protocols = strings(candidate.protocols); const ports = numbers(candidate.ports); const evidence = candidateEvidence(candidate); return <tr key={candidate.id}><td><input type="checkbox" aria-label={`${candidate.candidate_ip} 선택`} checked={selected.has(candidate.id)} onChange={event => setSelected(current => { const next = new Set(current); if (event.target.checked) next.add(candidate.id); else next.delete(candidate.id); return next; })} /></td><td><Link {...listReturn.linkProps(candidate.id)} to={`/candidates/${encodeURIComponent(candidate.id)}`}>{candidate.candidate_ip}</Link><button type="button" className="secondary" aria-label={`Preview candidate ${candidate.candidate_ip}`} {...preview.buttonProps(candidate.id)}>Preview</button><CandidateTypeBadge candidate={candidate}/><small className={candidate.severity.toLowerCase()}>{candidate.severity}</small>{(candidate.occurrence_count ?? 1) > 1 && <small>{candidate.occurrence_count}회 탐지 · 중복 {candidate.duplicate_count ?? (candidate.occurrence_count ?? 1) - 1}건 통합</small>}</td><td className="queue-score">{candidate.score}</td><td className="queue-ti"><CandidateQueueTI assessment={candidate.ti_assessment} /></td><td><CandidateWorkflowBadge candidate={candidate} /></td><td>{protocols.length ? protocols.join(', ') : 'Unknown'}<small>{ports.length ? `Ports ${ports.join(', ')}` : 'No ports reported'} · Hosts {hosts.length || candidate.distinct_internal_hosts || 0} · Sensors {sensors.length} · {evidence.length}건의 탐지 신호 · Observed {fmt(candidate.first_seen)} to {fmt(candidate.last_seen)}</small></td><td title={evidence[0]?.type}>{evidenceLabel(evidence[0]?.type)}</td></tr>; })}</tbody></table></div></>}</AsyncState>}{valid && q.data && (q.data.total === undefined || q.data.page === undefined || q.data.page_size === undefined ? <p className="muted">Candidate total not reported</p> : <div className="pagination"><span>Candidates {q.data.items.length ? (q.data.page - 1) * q.data.page_size + 1 : 0}–{q.data.items.length ? Math.min(q.data.page * q.data.page_size, q.data.total) : 0} of {q.data.total}</span><div className="row-actions"><button type="button" className="secondary" disabled={q.data.page <= 1} onClick={() => setPage(Math.max(1, q.data!.page! - 1))}>Previous candidates</button><button type="button" className="secondary" disabled={q.data.page * q.data.page_size >= q.data.total} onClick={() => setPage(q.data!.page! + 1)}>Next candidates</button></div></div>)}</div>{preview.opened && <ResultDetailPanel focusOnSelection={!preview.restoring} selection={preview.selected} onClose={preview.close} returnFocus={preview.returnFocus}>{preview.selected && <CandidateQueuePreview key={preview.selected} id={preview.selected} onOpenFull={preview.depart}/>}</ResultDetailPanel>}</div></>;
 }
 
 function CandidatePagination({ data, page, onPage, language = 'en' }: { language?: 'en' | 'ko'; data: Page<Candidate>; page: number; onPage: (page: number) => void }) {

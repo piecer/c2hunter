@@ -5,8 +5,46 @@
 .account-form label { display: grid; gap: .4rem; min-width: 0; }
 .account-form input, .account-form select { width: 100%; box-sizing: border-box; }
 .account-form h2, .account-form p { margin: 0; }
-.account-login { min-height: 75vh; }
-.account-login .panel { width: min(100%, 460px); }
+.login.account-login {
+  min-height: 100svh; padding: 1rem; grid-template-columns: minmax(0, 1fr);
+  background: radial-gradient(ellipse at 24% 35%, #10313d, transparent 58%), var(--bg);
+}
+.login-workspace {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); width: min(100%, 58rem);
+  background: var(--panel); border: 1px solid #33465e; border-radius: 22px;
+  box-shadow: 0 25px 80px #03071588; overflow-wrap: anywhere;
+}
+.login-visual {
+  display: flex; flex-direction: column; justify-content: space-between; padding: 2rem;
+  border-radius: 21px 0 0 21px; border-right: 1px solid var(--border);
+  background: radial-gradient(circle at 50% 50%, #17535a88, transparent 65%),
+    linear-gradient(#76dfd00a 1px, transparent 1px) center / 32px 32px,
+    linear-gradient(90deg, #76dfd00a 1px, transparent 1px) center / 32px 32px, #0a1b2c;
+}
+.login-visual .brand { padding: 0; font-size: 1.45rem; }
+.login-visual p { text-align: center; color: #a8d6df; margin: 0; font-size: .9rem; }
+.login-radar { width: 100%; margin: 1rem 0; }
+.login-controls { padding: clamp(1.25rem, 4vw, 3rem); align-self: center; min-width: 0; }
+.login-controls .network-report-language label {
+  display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap;
+  gap: .6rem; margin-bottom: 1.5rem; font-size: .8rem; color: var(--muted);
+}
+.login-controls select { padding: .5rem; min-height: 44px; }
+.login-controls p { word-break: keep-all; text-wrap: pretty; }
+.login-controls .account-form { width: 100%; grid-template-columns: minmax(0, 1fr); }
+.login-controls .account-form :is(p, label) { font-size: .9rem; }
+.login-controls .account-form [role="alert"] { color: var(--danger); }
+.login-controls .account-form h1 { margin: 0; }
+.login-controls .account-form :is(input, button) { min-height: 46px; min-width: 0; }
+.login-controls .account-form .quiet { border: 0; }
+.login-controls .quiet svg { margin-right: .5rem; }
+@media (max-width: 800px) {
+  .login-workspace { grid-template-columns: minmax(0, 1fr); width: min(100%, 28rem); }
+  .login-visual { padding: 1.25rem; border-radius: 21px 21px 0 0; border: 0; border-bottom: 1px solid var(--border); }
+  .login-visual p, .login-radar { display: none; }
+  .login-controls .network-report-language label { margin-bottom: 1rem; }
+  .login-controls .account-form { padding: 0; }
+}
 .account-identity { padding-block: 1rem; overflow-wrap: anywhere; }
 .account-list { list-style: none; padding: 0; display: grid; gap: 1rem; }
 .account-list > li { border: 1px solid #34465b; border-radius: 10px; padding: 1rem; overflow-wrap: anywhere; }
