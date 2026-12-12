@@ -2,7 +2,8 @@
 
 ## Milestone 1 실행
 
-기본값은 비활성이다. FakeGateway 수직 슬라이스를 실행하려면 `.env`에 다음을 설정한다.
+기본값은 비활성이다. 실제 로컬 Ollama 기반 AI 실행을 활성화하려면 아래 Compose
+명령이 읽을 `.env`에 다음을 설정한다. FakeGateway는 별도의 네트워크 없는 테스트 경로다.
 
 ```bash
 # AI Run API를 활성화한다.
@@ -26,7 +27,7 @@ AI worker는 시작 시 provider의 model 목록을 조회해 readiness를 확�
 
 ## 장애 격리
 
-- `C2HUNTER_AI_ANALYSIS_ENABLED=false`로 Controller의 AI Run 생성을 즉시 중지할 수 있다.
+- `C2HUNTER_AI_ANALYSIS_ENABLED=false`를 적용한 환경으로 Controller를 재시작하면 신규 AI Run 생성을 중지한다. Compose 환경 변경은 컨테이너 재생성이 필요하며 `.env` 편집이나 단순 `restart`만으로 적용되지 않는다. 이미 수락한 Run을 취소하는 설정은 아니다.
 - AI worker 중지/장애는 기존 Analysis Job 상태와 Candidate를 바꾸지 않는다.
 - 모델 timeout은 AI Run만 `FAILED/MODEL_TIMEOUT`으로 만든다.
 - schema/evidence validator 실패는 AI Run만 `FAILED/MODEL_OUTPUT_INVALID`로 만든다.
@@ -111,22 +112,36 @@ docker compose --env-file .env --profile ai ps ai-worker
 
 ## DB migration/rollback
 
-Controller 시작 시 additive `CREATE TABLE IF NOT EXISTS`로 다음 객체를 만든다.
+PostgreSQL schema는 명시적 `python -m c2hunter_controller.migrate`로 초기화한다.
+일반 Controller 연결은 schema 준비 상태만 확인한다. 위 Compose 구성은 별도
+`postgres-migrate` 서비스가 성공한 뒤 소비자를 시작한다. SQLite는 repository 초기화 시
+additive DDL을 수행한다. 다음은 legacy AI 저장 객체이며 IP/JOB 조사 저장소 전체 목록이 아니다.
 
 - `ai_analysis_runs`
 - `ai_candidate_assessments`
-- Job/Run 및 Run/assessment 조회 index
+- `ai_generated_artifacts`
+- `ai_feedback`
+- Job/Run, Run/assessment 및 assessment/artifact·feedback 조회 index
 
-rollback은 먼저 `C2HUNTER_AI_ANALYSIS_ENABLED=false`로 신규 요청을 중지하고 AI worker를 내린 뒤, 보존 정책에 따라 백업 후 다음 순서로 수행한다.
+아래 SQL은 **legacy AI 테이블만 영구 삭제하는 파괴적 rollback**이며 전체 AI 기능이나
+IP/JOB 조사·historical baseline 저장소의 rollback 절차가 아니다. 먼저 비활성 설정을
+적용해 신규 요청을 막고, Controller와 AI worker를 포함해 해당 DB/AI 저장소를 사용하는
+모든 소비자를 중지하고 실행 종료를 확인한다. 보존 정책에 따른 백업과 복구 가능 여부를
+확인한 뒤 운영자 승인하에 의존 테이블부터 삭제한다. `CASCADE`나 광범위한 schema 삭제로
+대체하지 않는다.
 
 ```sql
--- AI 전용 데이터만 제거한다. 기존 Analysis Job/Candidate 테이블은 건드리지 않는다.
+-- 중지·백업·승인 후 legacy AI 테이블만 삭제한다. Analysis Job/Candidate는 유지한다.
+DROP TABLE IF EXISTS ai_feedback;
+DROP TABLE IF EXISTS ai_generated_artifacts;
 DROP TABLE IF EXISTS ai_candidate_assessments;
 DROP TABLE IF EXISTS ai_analysis_runs;
 ```
 
-SQLite도 같은 이름의 두 테이블과 index를 제거한다. 감사 이벤트는 보존 의무 때문에 rollback 시 자동 삭제하지 않는다.
+SQLite도 같은 전제하에 위 네 테이블과 해당 index를 제거한다. 감사 이벤트와 다른
+조사·baseline 저장소는 이 절차로 삭제하지 않는다. 소비자 재개 전 schema 복구와
+보존 데이터의 일관성은 별도로 확인해야 한다.
 
 ## 현재 제한
 
-Ollama structured grammar는 backend/model 조합에 따라 복잡한 schema와 큰 output budget을 동시에 거부할 수 있다. 현재 Ollama adapter는 normalized schema를 마지막 trusted instruction으로 전달하고 JSON mode 출력에 동일한 strict validator를 적용한다. OpenAI-compatible adapter는 native `json_schema`를 사용한다. SPL/MISP draft는 후속 Phase에서 추가한다.
+Ollama structured grammar는 backend/model 조합에 따라 복잡한 schema와 큰 output budget을 동시에 거부할 수 있다. 현재 Ollama adapter는 normalized schema를 마지막 trusted instruction으로 전달하고 JSON mode 출력에 동일한 strict validator를 적용한다. OpenAI-compatible adapter는 native `json_schema`를 사용한다. SPL/MISP draft 생성·검토는 구현되어 있으며 외부 publish/deploy는 수행하지 않는다.

@@ -329,9 +329,10 @@ Benchmark는 양의 bounded record 수, 3회 실행 시간, source revision, run
 
 ## v3 independent evidence axes / 독립 근거 축
 
-New results use `ddos-attack-report-v3` with `ddos-taxonomy-v3`. Saved v1/v2
-reports retain their historical semantics and closed validators; they are not
-rewritten or relabelled. Unknown versions and malformed-present metadata fail
+v3 introduced the independent evidence axes described below. Current new results
+use `ddos-attack-report-v4` / `ddos-taxonomy-v4`, retaining these classification
+semantics. Saved v1/v2/v3 reports retain their version-specific contracts and are
+not rewritten or relabelled. Unknown versions and malformed-present metadata fail
 closed. Classification adds `evidence` and `axes` to the four historical keys.
 Each axis contains `confidence`, `supporting_codes`, `counter_codes`, and
 `unknown_codes`; the backend and Web derive the exact labels/reasons from the

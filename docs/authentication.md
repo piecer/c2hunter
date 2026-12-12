@@ -222,6 +222,15 @@ to bypass an unavailable deployment database.
 
 ## Audit and incomplete work
 
+### Named-login throttling
+
+Named-account login uses database-backed rolling 900-second windows per normalized
+username and, when available, source IP. Each key permits at most ten outstanding
+or failed attempts in that window. A successful login removes only its own attempt,
+not earlier failures. Throttle-key storage is bounded to 10,000 keys; exhausted
+attempt/key capacity refuses login with `429 RATE_LIMIT_EXCEEDED`. These controls
+are separate from the legacy development-login environment settings.
+
 Users read their own activity at `GET /api/v1/auth/activity`; administrators read
 team security events at `GET /api/v1/admin/audit`. Filters include user, action,
 outcome, target and finite UTC epoch `since`/`until` values. Own activity cannot be
@@ -274,12 +283,11 @@ wait. No unbounded result set is loaded into Python.
 
 Existing `auth_audit_order` and `auth_job_pending` indexes support age ordering and
 terminal-link checks. Explicit `auth_cli init` additionally creates the
-`auth_job_intent` and `auth_audit_http_terminal` lookup indexes, including on an
-already-initialized version-1 store, without changing users or the HMAC key. Run
-that explicit initialization step when upgrading to install the indexes. HTTP
-startup, readiness and retention **never execute DDL** or initialize missing
-storage; an old version-1 store remains compatible but may scan more without the
-new indexes.
+`auth_job_intent` and `auth_audit_http_terminal` lookup indexes. For a valid
+version-1 store, that explicit initialization also upgrades to schema 2 while
+preserving users and the HMAC key, as described above. Runtime requires schema 2;
+an unupgraded version-1 store fails readiness. HTTP startup, readiness and retention
+**never execute DDL** or initialize missing storage.
 
 PostgreSQL maintenance needs **DELETE on `auth_audit` in addition to the existing
 runtime SELECT/INSERT rights**. It needs no DELETE on `auth_job_links` and no DDL

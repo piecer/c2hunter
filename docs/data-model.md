@@ -1,10 +1,16 @@
 # C2Hunter 데이터 모델
 
+이 문서는 논리 설계와 현재 물리 저장 구조를 함께 설명한다. 아래 논리 엔터티 표는
+동일 이름의 SQL table이나 모든 필드/보관 자동화가 구현되었다는 뜻이 아니다.
+현재 PostgreSQL은 `controller_objects`, `candidate_records`, job snapshot table과
+개별 lifecycle/auth table을 사용한다. ClickHouse의 실제 table은 3절 첫머리에 구분한다.
+
 ## 1. 모델링 원칙
 
 - 모든 시각은 UTC `timestamptz`/고정밀 timestamp로 저장하고 원 센서 시각과 보정 offset을 함께 보존한다.
 - 외부 API ID는 UUID/ULID, Sensor ID는 사용자가 제공하는 전역 고유 문자열을 사용한다.
-- IP는 문자열이 아니라 PostgreSQL `inet`/ClickHouse IPv4·IPv6 타입으로 정규화한다.
+- IP/CIDR 값은 입력 경계에서 검증·정규화한다. 현재 Flow JSON의 IP는 문자열이며,
+  모든 주소를 PostgreSQL `inet`/ClickHouse native IP column으로 저장하지는 않는다.
 - 분석 재현성을 위해 job의 센서 선택, 내부 CIDR, detector 버전, threshold, allowlist를 snapshot으로 고정한다.
 - Flow 대용량 행은 ClickHouse, 관계·상태·권한·감사는 PostgreSQL, binary는 MinIO에 둔다.
 - soft reference인 PCAP은 만료될 수 있으며 결과에는 `AVAILABLE/EXPIRED/DELETED/FAILED`를 명시한다.
@@ -15,12 +21,11 @@
 
 | 엔터티 | 핵심 필드/제약 |
 |---|---|
-| `users` | `id`, unique `username`, `password_hash` 또는 OIDC subject, `active`, timestamps; 평문 비밀번호 금지 |
-| `roles` | enum `ADMIN, ANALYST, VIEWER, SENSOR` |
-| `user_roles` | `(user_id, role)` unique |
+| `auth_users` (물리 table) | `id`, unique `username`, `password_hash`, 단일 `role`, `active`, generation/timestamps; 로컬 비밀번호 계정, OIDC 미구현 |
+| 사람 역할 | enum `ADMIN, ANALYST, VIEWER`; sensor credential은 별도이며 `SENSOR` 역할이나 `user_roles` table은 사용하지 않음 |
 | `sensor_credentials` (논리 레코드) | `sensor_id`, `token_hash`, `created_at`, `rotated_at`, `revoked_at`; agent token 원문/개인키 저장 금지. 인증서 serial/fingerprint 또는 agent-token expiry 필드는 없음(ADR-0003) |
 
-위 표의 엔터티는 논리 모델이며 독립 SQL table의 존재를 의미하지 않는다. 현재 Sensor credential은
+논리 모델로 표시한 엔터티는 독립 SQL table의 존재를 의미하지 않는다. 현재 Sensor credential은
 repository의 `sensor_credential` 객체로 저장된다. 일회성 enrollment의 `expires_at`과 agent token의
 회전/폐기는 서로 다른 수명주기다. 현재 named-account 물리 스키마와 세션/감사 계약은
 `auth_schema.py`, `authentication.md`를 따른다.
@@ -43,14 +48,15 @@ repository의 `sensor_credential` 객체로 저장된다. 일회성 enrollment�
 
 | 엔터티 | 핵심 필드/제약 |
 |---|---|
-| `analysis_jobs` | id, owner, name/analyst note, unique `(owner,idempotency_key)`, mode(`LIVE/HISTORICAL/REANALYSIS/PCAP_UPLOAD`), source type/upload metadata, current_status, capture/analysis parameter snapshot JSON, dataset FK, created/updated/started/completed time, cancellation, partial/failure summary |
+| `analysis_jobs` | id, owner, name/analyst note, 전역 unique `idempotency_key`, mode(`LIVE/HISTORICAL/REANALYSIS/PCAP_UPLOAD`), source type/upload metadata, current_status, capture/analysis parameter snapshot JSON, dataset FK, created/updated/started/completed time, cancellation, partial/failure summary |
 | `analysis_job_sensors` | `(job_id,sensor_id)` unique, source group, command/status, packet/byte/flow counts, loss count, capture/upload/ingest times, failure code/detail |
 | `job_state_transitions` | id, job FK, from/to status, occurred_at, actor type/id, reason/error code; append-only |
 | `capture_datasets` | id, start/end, immutable flag, selected sensors, completeness, flow watermark, pcap availability |
 | `analysis_runs` | id, job/dataset FK, profile and detector-version snapshot, internal networks, allowlist snapshot timestamp/hash, started/completed time, warning JSON |
-| `ingest_batches` | unique `(sensor_id,batch_id)`, job/dataset, schema version, checksum, row count, byte count, status, received/committed time; 중복 ACK ledger |
-| `job_flow_records` | job ID PK, immutable normalized flow-record payload JSONB. job metadata와 물리적으로 분리하며 분석 Worker만 job ID로 로드 |
-| `job_payload_signatures` | job ID PK, 해당 run에 고정한 활성 Payload signature snapshot JSONB. compact job metadata와 분리하며 Worker만 분석 시작 시 로드 |
+| `ingest_batches` (논리 모델) | 현재 batch 재전송 ledger는 PostgreSQL이 아니라 ClickHouse의 `flow_batch_ledger`를 사용함(3절) |
+| `job_flow_record_chunks` (현재 PostgreSQL) | `(job_id,chunk_no)`별 normalized flow-record 배열 JSONB. 순서대로 읽어 job snapshot을 구성하며 compact metadata와 분리 |
+| `job_flow_records` (legacy) | job ID별 단일 JSONB payload; 명시적 migration이 chunk table로 옮기고 이전 행을 제거하며 읽기 fallback만 유지 |
+| `job_payload_signatures` | job ID PK, 해당 run에 고정한 활성 Payload signature snapshot JSONB. compact metadata와 분리하며 분석·명시적 evidence 작업에서 로드 |
 
 `analysis.module=ddos_attack` 작업은 job metadata에 bounded `ddos_attack` 상세 report와
 `ddos_attack_summary` 목록 projection을 저장한다. 별도 Candidate row를 만들지 않는다. full report는
@@ -90,7 +96,9 @@ Evidence `metrics`에는 detector 입력값을 machine-readable 형태로 보존
 라벨 정정은 기존 행 수정이 아니라 새 라벨 append이며 가장 최근 라벨이 현재 판정이다.
 Signature 조건 변경은 version을 증가시키고 비활성화해도 provenance는 삭제하지 않는다.
 동일 Payload hash에 대한 최신 `BENIGN` 라벨이 있으면 새 C2 signature 생성을 거부한다.
-Payload 원문과 미리보기는 라벨, signature, job snapshot, 감사 로그에 저장하지 않는다.
+Payload 원문은 라벨/signature snapshot과 감사 로그에 저장하지 않는다. 다만 Sensor의
+선택형 `payload_sample_hex`는 최대 256 bytes이며 job flow snapshot에 남을 수 있다.
+일반 Flow 응답은 이를 제외하고 명시적 preview API가 저장 sample 또는 보존 PCAP을 사용한다.
 
 ### 2.6 Allowlist
 
@@ -134,9 +142,23 @@ Export 필터는 candidate/internal host IP, time range, port, protocol, directi
 
 `audit_logs`: actor user/sensor, occurred_at, source IP, action, target type/id, result, request ID, safe detail JSON. 로그인, 분석 생성/취소, download, allowlist 변경, sensor 등록/해제, 설정/권한 변경, 삭제를 기록하며 secret/payload는 넣지 않는다.
 
-`retention_policies`: data type별 days와 enabled. 기본값은 Raw PCAP 7일, Flow 30일, 분석 결과 180일, 감사 365일, heartbeat 30일이다. `cleanup_runs`는 policy, cutoff, scanned/deleted/error count를 기록한다.
+`retention_policies`/`cleanup_runs`는 논리 설계다. 일반 정책 기본값은 Raw PCAP 7일,
+Flow 30일, 분석 결과 180일, 감사 365일, heartbeat 30일이지만 상수만으로 전 영역 자동
+삭제를 보장하지 않는다. 별도 account-security `auth_audit`는 기본 180일의 실제 maintenance
+경로와 lifecycle 예외가 있으며 [authentication.md](authentication.md)를 따른다.
 
 ## 3. ClickHouse 분석 모델
+
+현재 `ClickHouseFlowStore`가 생성하는 물리 table은 다음 두 개다.
+
+- `flow_records`: `sensor_id`, `batch_id`, `record_index`, `timestamp`, `data String`,
+  `ingested_at`. 정규화 Flow/프로토콜 특징은 `data` 안의 JSON에 보존한다.
+- `flow_batch_ledger`: `sensor_id`, `batch_id`, `record_count`, `ingested_at`.
+
+둘 다 `ReplacingMergeTree(ingested_at)`를 사용한다. 데이터와 ledger는 별도 insert이므로
+단일 원자적 PostgreSQL ingest transaction이 아니다. Snapshot은 센서/시간 조건으로
+조회해 JSON을 Python 객체로 복원한다. 아래 3.1–3.3은 확장 논리/목표 모델이며,
+별도 `flows`, `dns_events`, `packet_observations` table 등의 현재 구현 명세가 아니다.
 
 ### 3.1 `flows`
 
@@ -194,15 +216,18 @@ Flow logical key:
 - 60–79 `HIGH`
 - 80–100 `CRITICAL`
 
-### 비동기 export/ingest 상태
-`PENDING, RUNNING, COMPLETED, FAILED, CANCELLED`를 공통으로 쓰되 각 리소스의 허용 전이를 서비스 계층에서 제한한다.
+### 비동기 리소스 상태
+Durable export는 `QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED`를 사용한다.
+Index intent의 `PENDING/DEFERRED/...`와 analysis job 상태는 별도 계약이다.
+모든 export/ingest 리소스에 하나의 공통 상태 enum을 적용하지 않는다.
 
 ## 5. 불변식
 
 1. `candidate.score`는 0~100이며 evidence와 adjustments의 재계산으로 설명 가능해야 한다.
 2. Candidate는 하나의 immutable analysis run에 속한다.
-3. 동일 owner/idempotency key는 하나의 analysis job만 가리킨다.
-4. 동일 sensor/batch ID는 한 번만 commit된다.
+3. 동일 전역 idempotency key는 하나의 analysis job만 가리킨다. Export의 principal-scoped key와 구분한다.
+4. 동일 sensor/batch ID의 재전송은 ingest ledger로 식별한다. ClickHouse data/ledger의
+   별도 insert를 cross-store exactly-once commit 보장으로 확대하지 않는다.
 5. `UNKNOWN` 방향을 추정값으로 변경하지 않는다.
 6. dedup 후에도 관찰 센서 집합은 손실하지 않는다.
 7. terminal job 상태 이후 새 state transition은 취소/재시도로 변경되지 않는다.
@@ -211,7 +236,12 @@ Flow logical key:
 
 ## 6. API read model
 
-후보 상세 응답은 Candidate + Evidence + InternalHost + SensorObservation + AttackTarget + PcapObject availability를 조합한다. Job 목록·상세·상태 전환과 live-job scheduler는 PostgreSQL의 compact metadata만 사용하며 `job_flow_records`를 hydrate하지 않는다. 분석 queue에는 job ID만 전달하고 Worker가 분석 시작 시 payload를 한 번 로드한다. 목록은 PostgreSQL summary를 사용하고 Flow 목록/차트만 ClickHouse를 조회하여 일반 응답 5초 목표를 지킨다. 모든 목록은 cursor 또는 page pagination, allowlisted filter, deterministic sorting을 적용한다.
+후보 상세는 저장된 Candidate/evidence에 workflow·TI 등의 public projection을 결합한다.
+Job 목록·일반 상세·상태 경로는 compact metadata를 사용하고 분석 queue에는 job reference를 전달한다.
+Worker뿐 아니라 명시적 Flow review와 일부 evidence 작업도 `repo.get_job()`을 통해 저장된
+flow/signature snapshot을 hydrate한다. PostgreSQL Flow 목록은 `job_flow_record_chunks`를
+읽고 필터링하며 ClickHouse를 직접 조회하지 않는다. Pagination은 응답 크기를 제한하지만
+해당 job snapshot 전체 로드나 5초 이내 응답을 자동 보장하지 않는다.
 
 ## 7. 마이그레이션·보관
 

@@ -1,17 +1,25 @@
 # Candidate 대량 선별 및 MISP 자동화 기능 명세
 
-상태: 검토 요청(Draft)
+상태: 부분 구현 — 잔여 요구사항은 검토 요청(Draft)
+
+> **현재 구현 경계**: 목록의 세 가지 수동 판정(`UNDER_REVIEW`, `CONFIRMED_C2`,
+> `FALSE_POSITIVE`) 일괄 동기 처리, versioned WebUI 연동 설정, 관리/즉시조치 두 Event
+> 자동화는 구현되어 있다. Durable bulk resource, bulk idempotency key, bulk 조회/실패 재시도 API는
+> 제공하지 않으며 전체 수용 기준도 완료되지 않았다. 이후 절은 현재 동작과 구분해 읽어야 할
+> 원래 요구사항·설계 이력을 보존한다. Endpoint별 구현 여부는 §9를 따른다.
 
 이 문서는 Candidate가 대량 발생하는 환경에서 목록 중심으로 선별·처리하고, 외부 TI 판정과
-MISP Event 등록을 자동화하기 위한 요구사항과 구현 경계를 정의한다. 문서 검토와 승인 전에는
-구현을 시작하지 않는다.
+MISP Event 등록을 자동화하기 위한 요구사항과 구현 경계를 정의한다. 최초 Draft의
+“문서 검토와 승인 전 구현을 시작하지 않는다”는 절차와 전체 요구사항을 보존하되,
+현재는 위에 명시한 부분 구현이 존재한다.
 
 ## 1. 배경과 목표
 
-현재 C2Hunter는 Candidate 목록에서 필터·정렬과 External TI 요약을 제공하지만, 판정·후속 조치·
-MISP 전송은 Candidate 상세 화면에서 개별 수행한다. Candidate가 많으면 화면 전환과 반복 입력이
-분석가의 병목이 된다. 또한 MISP 전송 대상은 하나의 기본 Event로만 취급되어 “관리를 위한 등록”과
-“즉시 차단이 필요한 지표 전달”을 분리할 수 없다.
+최초 Draft 작성 당시 C2Hunter는 Candidate 목록에서 필터·정렬과 External TI 요약을 제공했지만, 판정·후속 조치·
+MISP 전송은 Candidate 상세 화면에서 개별 수행했다. Candidate가 많으면 화면 전환과 반복 입력이
+분석가의 병목이 됐다. 또한 MISP 전송 대상은 하나의 기본 Event로만 취급되어 “관리를 위한 등록”과
+“즉시 차단이 필요한 지표 전달”을 분리할 수 없었다. 현재는 위의 일괄 판정과 두 Event 설정·자동화가
+구현되어 있으므로 이 배경을 현재 기능 제한으로 해석하지 않는다.
 
 이번 기능의 목표는 다음과 같다.
 
@@ -152,6 +160,10 @@ API key는 WebUI/API/DB로 이전하지 않고 기존 `.env` 또는 배포 secre
 
 ### 6.1 Candidate 생성 처리 순서
 
+> 아래 순서는 원래 설계 요구다. 현재 `schedule_candidate_enrichment()`는 관리 Event 등록을
+> 먼저 수행한 뒤 TI 작업을 제출한다. 따라서 §6.2의 “관리 등록보다 먼저 시작된 lookup”은
+> 현재 보장되지 않는다. 현재 정책의 두 Event를 MISP 양성 집계에서 제외하는 처리는 구현되어 있다.
+
 1. detector Candidate 원본을 저장한다.
 2. 설정된 범위 안에서 외부 TI 조회 작업을 생성한다.
 3. 관리 Event 자동 등록 작업을 생성한다.
@@ -200,12 +212,16 @@ ID, provider 활성화, timeout, 조회 기간, 자동 조회와 자동화 기�
 Repository에 저장한다. WebUI에서 provider를 활성화했지만 해당 API key가 배포 설정에 없으면 연결 시험과
 실행은 안전한 `CREDENTIAL_NOT_CONFIGURED` 상태로 실패한다.
 
-현재 `create_app()`에서 `.env` 기반으로 한 번 생성하는 `ThreatIntelService`와 `MispClient`는 동적 설정을
-반영할 수 없다. 구현 시 settings version별 immutable client snapshot/factory로 교체한다. 실행 중 설정이
-바뀌어도 이미 시작된 lookup/export는 시작 당시 version과 client snapshot을 끝까지 사용한다.
-worker 수와 queue capacity도 현재 시작 시 생성되는 `ThreadPoolExecutor`와 `BoundedSemaphore`에 묶여
+최초 Draft는 `create_app()`에서 `.env` 기반으로 한 번 생성하던 `ThreatIntelService`와 `MispClient`의
+동적 설정 한계를 전제로 다음 교체를 요구했다. Settings version별 immutable client snapshot/factory로
+교체하고, 실행 중 설정이 바뀌어도 이미 시작된 lookup/export는 시작 당시 version과 client
+snapshot을 끝까지 사용한다.
+worker 수와 queue capacity도 당시 시작 시 생성되던 `ThreadPoolExecutor`와 `BoundedSemaphore`에 묶여
 있으므로, 새 설정 version용 scheduler를 원자적으로 교체하고 이전 scheduler는 진행 중 작업이 끝난 뒤
 종료한다. 단순히 `Settings` 필드만 갱신해서 적용된 것처럼 표시하면 안 된다.
+
+현재는 versioned settings 저장, 정책별 client 구성과 enrichment runtime의 worker/queue 재구성이
+구현되어 있다. 위 문단은 원래 설계 경계를 설명하며 전체 scheduler/자동화 수용 기준 완료를 뜻하지 않는다.
 
 최초 실행 시 API key를 제외한 기존 `.env` 운영 값을 version 1 WebUI 설정으로 한 번 가져온다. 이후에는
 DB/WebUI 설정이 비밀이 아닌 운영 정책의 유일한 기준이며 `.env` 변경을 다시 반영하지 않는다. API key는
@@ -339,12 +355,14 @@ ADMIN 전용 설정 API:
 `app.py`와 `App.tsx`가 이미 큰 파일이므로 구현 시 integration settings와 Candidate bulk UI를 별도 모듈로
 추출하되, 이번 기능과 무관한 전면 리팩터링은 하지 않는다.
 
-현재 글로벌 Candidate 목록은 `list_candidate_sets()`로 Job별 Candidate JSON 전체를 메모리에 읽어
+최초 Draft 당시 글로벌 Candidate 목록은 `list_candidate_sets()`로 Job별 Candidate JSON 전체를 메모리에 읽어
 필터·정렬하고, Candidate 갱신도 Job 배열 재저장 경로를 사용한다. 이 방식은 과다 발생 상황의 핵심
 요구와 충돌한다. 구현 시 목록 projection, workflow/TI/automation 상태와 bulk 대상 조회를 후보 단위로
 검색할 수 있는 정규화된 저장 구조 또는 동등한 서버 측 인덱스를 추가한다. API pagination 이후에만
 Candidate 상세 JSON을 합성하고, bulk operation은 200개 ID를 한 번에 원자 갱신하지 말고 항목별
 트랜잭션과 결과를 기록한다. Memory/SQLite/PostgreSQL adapter는 같은 contract를 제공해야 한다.
+
+현재 기본 큐의 정규화 조회와 파생 필터의 잔여 경계는 §12의 구현 상태 메모를 따른다.
 
 ## 12. 수용 기준
 

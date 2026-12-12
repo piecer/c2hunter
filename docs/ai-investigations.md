@@ -13,8 +13,12 @@ single-IP investigation requests.
   transport supports Ollama and OpenAI-compatible providers, not the default fake
   provider. Selecting a provider or enabling inline supervision alone is not enough.
 - The application-owned supervisor is opt-in through
-  `C2HUNTER_AI_INVESTIGATION_INLINE_ENABLED` (default false). The existing AI worker
-  also integrates investigation supervision. Check capability and worker status;
+  `C2HUNTER_AI_INVESTIGATION_INLINE_ENABLED` (default false) in the application process
+  environment. The checked-in Compose configuration does not forward this flag;
+  adding it to a Compose `--env-file` alone does not set the container environment.
+  For PostgreSQL with a non-memory queue configuration, IP dispatch can instead use
+  the existing AI worker's separate durable investigation queue supervision; this
+  does not enable distributed JOB dispatch. Check capability and worker status;
   configuring a model is not proof that a worker or model is ready.
 - The bounded transport rejects unsupported DNS aliases, including
   `host.docker.internal`; do not weaken that policy to make a deployment appear

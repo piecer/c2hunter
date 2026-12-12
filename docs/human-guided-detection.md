@@ -39,11 +39,13 @@ Payload 및 통신 문맥에서 설명 가능한 특징 프로파일을 만든�
    기본 include mode는 지정한 조건을 모두 만족하는 Flow만 반환한다. `exclude_matches=true`는
    같은 조건을 모두 만족하는 Flow를 결과에서 제거하고 나머지를 반환한다. 조건 없는 exclusion은
    전체 Flow를 실수로 숨기는 것을 방지하기 위해 거부한다.
-2. PCAP 원본이 보존된 경우 선택한 Flow의 Payload를 최대 256 bytes까지 명시적으로
-   미리본다. 미리보기는 signature나 job metadata에 저장하지 않는다.
+2. 보존된 Sensor payload sample 또는 source PCAP에서 선택한 Flow의 Payload를 최대
+   256 bytes까지 명시적으로 미리본다. Sensor의 `capture.payload_preview_bytes`를
+   활성화하면 원문 sample이 Flow/job 데이터에 보존될 수 있다. 일반 Flow 조회와
+   label/signature snapshot에는 원문 sample을 포함하지 않는다.
 3. Flow를 `C2` 또는 `BENIGN`으로 라벨링한다.
 4. `C2` 라벨에서 Payload signature를 생성한다.
-5. signature를 조회, 이름/설명 수정, 활성화/비활성화한다.
+5. signature를 조회, 이름/설명 수정, 활성화/비활성화하거나 삭제한다.
 6. 활성 signature snapshot을 새 분석 또는 재분석에 포함한다.
 7. signature 일치 Flow의 외부 상대 IP를 Candidate로 생성한다.
 8. exact와 structural match를 서로 다른 confidence와 점수로 표시한다.
@@ -51,7 +53,7 @@ Payload 및 통신 문맥에서 설명 가능한 특징 프로파일을 만든�
 
 ### 3.2 제외
 
-- Payload 원문 상시 저장
+- Payload 원문 전체의 상시 저장 (명시적으로 활성화한 bounded Sensor sample은 제외)
 - 한 개 라벨을 이용한 확률 모델 또는 온라인 ML 학습
 - C2 접속, 명령 재생, 능동 스캔
 - signature 일치만으로 방화벽/IPS 자동 차단
@@ -61,11 +63,13 @@ Payload 및 통신 문맥에서 설명 가능한 특징 프로파일을 만든�
 
 ## 4. Payload 특징
 
-특징은 첫 번째 non-empty L4 Payload에서 계산한다. 집계 Flow도 동일한 기준을 사용한다.
+구조 특징은 첫 번째 non-empty L4 Payload에서 계산한다. 집계 Flow도 동일한 기준을 사용한다.
+Exact match는 첫 번째 또는 마지막 non-empty Payload hash를 비교한다.
 
 | 필드 | 정의 | 용도 |
 |---|---|---|
 | `payload_hash` | 전체 Payload SHA-256 | exact match |
+| `last_payload_hash` | 마지막 non-empty Payload의 SHA-256 | exact match |
 | `payload_prefix_hash` | 첫 32 bytes의 SHA-256 | 고정 header/prefix |
 | `payload_length` | Payload byte 길이 | 구조 검증 |
 | `payload_entropy` | Shannon entropy, 0~8, 소수점 4자리 | 인코딩/암호화 형태 |
@@ -146,6 +150,8 @@ Flow와 혼용하지 않는다.
 
 - 생성 시 source Flow의 protocol, direction, 외부 service port를 기본 guard로 사용한다.
 - `enabled=false`는 탐지에서 제외하지만 provenance와 과거 결과는 유지한다.
+- 삭제는 현재 signature를 제거하며 UI에서 명시적 확인이 필요하다. 되돌릴 수 없고 기존
+  완료 분석의 snapshot은 변경하지 않는다. 일시 중단에는 비활성화를 사용한다.
 - 조건 변경은 `version`을 증가시키며 기존 분석 snapshot에는 영향을 주지 않는다.
 - signature는 monitor/alert용이다. 별도 검증 없이 block rule로 승격하지 않는다.
 
@@ -160,7 +166,8 @@ Flow와 혼용하지 않는다.
 
 ### 8.2 EXACT
 
-`payload_hash`가 같으면 `EXACT`다.
+Signature hash가 Flow의 `payload_hash` 또는 `last_payload_hash`와 같으면 `EXACT`다.
+Evidence의 `matched_payload_position`에 일치 위치 `FIRST` 또는 `LAST`를 기록한다.
 
 - Evidence confidence: `1.0`
 - 기본 contribution/cap: `80`
@@ -186,8 +193,8 @@ signature ID/version, match mode를 포함한다.
 
 ## 9. 기존 탐지 개선
 
-1. New Analysis UI 기본값을 hunting에 맞게 `minimum score=20`,
-   `minimum internal hosts=3`으로 조정한다.
+1. 현재 New Analysis UI의 기본 최소 점수는 50, PCAP 업로드와 API의 기본값은 0이며
+   최소 내부 호스트 수는 3이다. Hunting에서는 운영자가 최소 점수를 낮춰 사용할 수 있다.
 2. 단일 호스트라도 아래 복합 조건이면 `SINGLE_HOST_BEACON` Evidence를 생성한다.
    - 최소 5회 이상
    - interval CV `<= 0.30`
@@ -202,15 +209,18 @@ signature ID/version, match mode를 포함한다.
 | Method | Path | 목적 |
 |---|---|---|
 | `GET` | `/analysis-jobs/{job_id}/flows` | bounded Flow 조회/필터 |
-| `GET` | `/analysis-jobs/{job_id}/flows/{flow_id}/payload-preview` | PCAP Payload 미리보기 |
+| `GET` | `/analysis-jobs/{job_id}/flows/{flow_id}/payload-preview` | 보존 sample 또는 PCAP Payload 미리보기 |
 | `POST` | `/analysis-jobs/{job_id}/flow-labels` | 라벨 및 선택적 signature 생성 |
 | `GET` | `/analysis-jobs/{job_id}/flow-labels` | Job 라벨 이력 |
 | `GET` | `/payload-signatures` | signature 목록 |
 | `PATCH` | `/payload-signatures/{signature_id}` | 이름/설명/활성 상태/threshold 수정 |
+| `DELETE` | `/payload-signatures/{signature_id}` | 현재 signature 삭제; 완료 분석 snapshot 유지 |
 
 Flow 목록 필터는 `candidate_ip`, `direction`, `protocol`, `port`, `has_payload`를 지원하고
-page size는 최대 200이다. Payload 미리보기는 최대 256 bytes이며 retained source PCAP이
-없으면 `409 PAYLOAD_PREVIEW_UNAVAILABLE`을 반환한다.
+page size는 최대 200이다. Payload 미리보기는 최대 256 bytes이며 보존 sample을 우선 사용하고
+없으면 retained source PCAP에서 읽는다. 사용할 sample과 PCAP이 모두 없거나 일치 Flow의
+Payload가 비어 있으면 `409 PAYLOAD_PREVIEW_UNAVAILABLE`을 반환한다. PCAP에서 일치하는
+Flow 자체를 찾지 못하면 `404 FLOW_NOT_FOUND`다.
 
 ## 11. UI
 
@@ -220,7 +230,7 @@ page size는 최대 200이다. Payload 미리보기는 최대 256 bytes이며 re
 - 각 Flow는 시간, 방향, endpoint, protocol/port, packet/byte, Payload 특징, 현재 라벨을
   표시한다.
 - `Preview payload`, `Mark C2 + create signature`, `Mark benign` 동작을 제공한다.
-- 별도 `Payload signatures` 화면에서 활성화/비활성화와 provenance를 관리한다.
+- 별도 `Payload signatures` 화면에서 활성화/비활성화, 삭제와 provenance를 관리한다.
 - EXACT/STRUCTURAL Evidence를 사람이 읽을 수 있는 설명과 원 비교값으로 표시한다.
 
 ## 12. 수용 기준
@@ -231,8 +241,9 @@ page size는 최대 200이다. Payload 미리보기는 최대 256 bytes이며 re
 - `HGD-004`: BENIGN exact conflict는 활성 signature로 생성되지 않는다.
 - `HGD-005`: 비활성 signature는 새 분석에서 Evidence를 만들지 않는다.
 - `HGD-006`: 라벨과 signature에 source job/flow 및 버전이 남는다.
-- `HGD-007`: Payload 원문은 job, label, signature, audit에 저장되지 않는다.
-- `HGD-008`: retained PCAP 미리보기는 256 bytes 이하이고 응답 외에는 보존되지 않는다.
+- `HGD-007`: 일반 Flow 조회와 label/signature snapshot에는 Payload 원문 sample을 포함하지 않는다.
+- `HGD-008`: 미리보기는 256 bytes 이하이며 보존 Sensor sample 또는 retained PCAP을 사용한다.
+  Sensor sample 수집을 활성화한 경우 Flow/job에 bounded 원문 sample이 보존될 수 있다.
 - `HGD-009`: 기존 Flow는 payload hash만으로 exact signature가 동작한다.
 - `HGD-010`: 완료 Job은 변경되지 않고 reanalysis에서 새 signature가 적용된다.
 - `HGD-011`: 단일 호스트 복합 beacon은 LOW 이상 Candidate로 노출된다.

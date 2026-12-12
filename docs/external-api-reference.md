@@ -16,9 +16,11 @@
 
 ## Candidate 자동 위협 인텔리전스
 
-분석 결과에 Candidate가 저장되면 Controller는 구성된 외부 공급자를 점수 상위 순으로 자동
-조회한다. `C2HUNTER_CANDIDATE_AUTO_ENRICHMENT_LIMIT`은 저장된 후보 중 작업별 자동 조회 대상 수이며 `0`이면
-자동 조회를 끈다. 조회는 worker 수와 전역 in-flight queue capacity가 제한된 executor에서
+분석 결과에 C2 Candidate가 저장되면 Controller는 저장된 Integration settings에 따라
+외부 공급자를 조회한다. `C2HUNTER_CANDIDATE_AUTO_ENRICHMENT_LIMIT`은 정책 최초 생성 시
+일반 자동 조회 대상 수의 초기값이며 이후 DB 정책이 우선한다. 일반 조회의 switch/limit=0은
+별도로 활성화된 MISP 관리/즉시 조치 자동화를 끄지 않는다. 즉시 조치 자동화가 켜지면 일반
+top-N 상한 대신 전체 C2 후보가 조회 대상이다. 조회는 worker 수와 전역 in-flight queue capacity가 제한된 executor에서
 실행되므로 외부 서비스 실패, timeout, backlog가 분석 작업의 `COMPLETED` 전이를 막지 않는다.
 용량을 초과한 조회는 민감한 내부 정보 없이 `FAILED` resource로 기록된다.
 
@@ -58,16 +60,24 @@ AbuseIPDB confidence, detector score, 최근 관측 순서의 설명 가능한 t
 버리지 않고 `PARTIAL`로 반환한다. 모든 연동이 비활성화된 경우 503
 `THREAT_INTELLIGENCE_NOT_CONFIGURED`를 반환한다.
 
-외부 TI 결과는 분석가 판정의 보조 근거다. 시스템은 결과만으로 Candidate를 자동 Confirm하지
-않는다. `POST /api/v1/candidates/{candidate_id}/verdicts`의 `CONFIRMED_C2` 판정과
-`POST /api/v1/candidates/{candidate_id}/misp-exports`의 MISP 쓰기는 기존 RBAC와 명시적 사용자
-동작을 계속 요구한다.
+기본 설정에서 외부 TI는 보조 근거이며 자동 Confirm하지 않는다. 수동 verdict/MISP API는
+기존 RBAC와 명시적 동작을 요구한다. ADMIN이 별도 MISP 자동화를 켜면 관리 Event에는
+미판정 후보도 등록할 수 있고, 즉시 조치 조건 및 Event 등록 성공 뒤에는 자동
+`CONFIRMED_C2`와 `PENDING` 후속 조치가 기록된다. 실제 차단을 실행하는 것은 아니다.
+정책의 기본값·중지 방법은 [배포 가이드](deployment.md)의 Candidate 외부 검증 절을 참조한다.
 
 C2Hunter Controller는 REST API를 제공하며, OpenAPI spec은 `http://localhost:8000/openapi.json` 또는 Swagger UI `http://localhost:8000/docs`에서 확인할 수 있다.
 
 ## 인증
 
-모든 API는 Bearer token을 통해 인증한다. token은 SHA-256 digest 형태로 `.env`에 설정하고 역할을 부여한다.
+기본 배포는 named-account cookie 세션을 사용한다. 외부 자동화는 허용된 API에서 아래의
+정적 Bearer token을 사용할 수 있다. 계정·세션·감사 관리 등 named-session 전용 API에는
+정적 ADMIN token으로도 접근할 수 없다. Cookie 요청의 변경 작업 및 일부 외부 조회는
+정확한 Origin과 `X-CSRF-Token`이 필요하며, cookie와 Bearer를 한 요청에 섞으면 거부된다.
+초기 계정 설정, 역할별 권한과 세션 정책은 [인증 가이드](authentication.md)를 참조한다.
+Sensor 전용 경로는 별도의 `X-Sensor-Token`을 사용하고 health 등 일부 경로는 공개다.
+
+정적 token은 SHA-256 digest 형태로 환경 설정에 등록한다.
 
 ```bash
 # 토큰 생성 및 digest 계산
@@ -88,18 +98,26 @@ Authorization: Bearer <YOUR_TOKEN>
 
 ### 개발 모드
 
-`C2HUNTER_DEV_LOGIN_ENABLED=true`일 때 `POST /api/v1/dev-login`으로 메모리 세션 토큰을 발급할 수 있다. 프로덕션에서는 사용하지 않는다.
+`POST /api/v1/auth/dev-login`은 legacy 개발용 메모리 Bearer 발급 경로다.
+`development` 또는 `test` 환경에서 `C2HUNTER_DEV_LOGIN_ENABLED=true`와
+`C2HUNTER_ACCOUNT_AUTH_ENABLED=false`를 명시한 경우에만 사용할 수 있다.
+기본 named-account 모드 및 production에서는 사용할 수 없다.
 
 ---
 
 ## API 엔드포인트 인벤토리
+
+아래는 주요 분석·센서 API의 요약이다. 계정 API는 [authentication.md](authentication.md),
+AI API는 [ai-c2-analysis-api.md](ai-c2-analysis-api.md),
+[ai-investigations.md](ai-investigations.md), [ai-job-investigations.md](ai-job-investigations.md)를
+참조한다. 전체 mounted route와 요청 schema는 해당 서버의 OpenAPI를 확인한다.
 
 ### Health check
 
 | Method | Path | Status | 설명 |
 |--------|------|--------|------|
 | `GET` | `/api/v1/health` | 200 | 서버 상태 확인 |
-| `GET` | `/api/v1/ready` | 200 | 준비 상태 (DB, Redis, ClickHouse 연결) |
+| `GET` | `/api/v1/ready` | 200/503 | 저장소·queue 준비 상태; PostgreSQL 구성은 PostgreSQL, 객체 저장소, ClickHouse, Redis 확인 |
 | `GET` | `/api/v1/metrics` | 200 | Prometheus metrics |
 
 ### 대시보드 (Dashboard)
@@ -145,7 +163,7 @@ Authorization: Bearer <YOUR_TOKEN>
     {"hour": "2026-08-01T14:00:00Z", "count": 1},
     {"hour": "2026-08-01T15:00:00Z", "count": 3}
   ],
-  "priority_candidates": [...], // Critical/High 우선 후보 (max 5)
+  "priority_candidates": [...], // 분석/조치 필요 상태의 최근 관측 후보 (max 5)
   "recent_analyses": [...],     // 최근 분석 (max 5)
   "sensor_quality": [...],      // sensor 품질 상태 (max 5)
   "attention": [...],           // 주목 필요 항목 (max 8)
@@ -165,48 +183,52 @@ enrichment와 MISP management registration에서 제외한다.
 |--------|------|--------|------|
 | `GET` | `/api/v1/sensors` | 200 | 모든 sensor 목록 |
 | `GET` | `/api/v1/sensors/{sensor_id}` | 200 | Sensor 상세 정보 |
-| `POST` | `/api/v1/sensor-groups` | 201 | Sensor grupo 생성 |
+| `POST` | `/api/v1/sensor-groups` | 201 | Sensor group 생성 |
 | `GET` | `/api/v1/sensor-groups` | 200 | 모든 sensor group 목록 |
 
 #### 응답 필드 (Sensor object)
 
 ```jsonc
 {
-  "sensor_id": "...",           // UUID
+  "sensor_id": "...",           // 등록된 sensor 식별자
   "name": "...",               // 표시명
-  "status": "ONLINE",          // ONLINE/OFFLINE/DEGRADED
+  "reported_status": "ONLINE", // sensor가 보고한 상태
+  "derived_status": "ONLINE",  // Controller가 계산한 상태
   "last_heartbeat_at": "...",   // 마지막 heartbeat 시각
   "received_packets": 0,        // 수신 패킷 수
   "dropped_packets": 0,         // 드롭 패킷 수
-  "drop_rate_percent": 0.0      // 드롭률
+  "clock_offset_ms": 0.0        // Controller와 sensor 시각 차이
 }
 ```
 
 ### 센서 Enrollment & Registration (외부 Sensor Agent용)
 
-다음 API는 외부 sensor agent에서 설치/등록/설정 폴링에 사용한다. ADMIN 토큰 필요.
+Enrollment 생성·목록·상세·취소, 설정 변경, credential 교체·폐기는 ADMIN 권한이 필요하다.
+Claim은 URL의 한 번용 enrollment token으로 인증한다. 등록과 agent-config는 claim에서
+발급된 `X-Sensor-Token`을 사용한다. 사람용 설정 조회는 VIEWER 이상이다.
 
 | Method | Path | Status | 설명 |
 |--------|------|--------|------|
 | `POST` | `/api/v1/sensor-enrollments` | 201 | One-time enrollment 토큰 생성 |
 | `GET` | `/api/v1/sensor-enrollments` | 200 | Enrollment 목록 조회 |
 | `GET` | `/api/v1/sensor-enrollments/{id}` | 200 | Enrollment 상세 조회 |
-| `DELETE` | `/api/v1/sensor-enrollments/{id}` | 204 | Enrollment 취소 |
+| `DELETE` | `/api/v1/sensor-enrollments/{id}` | 200 | 취소된 Enrollment 반환 |
 | `POST` | `/api/v1/sensor-enrollments/{token}/claim` | 201 | Agent가 토큰 claim → 장기 credential 발급 |
 | `POST` | `/api/v1/sensors/register` | 201 | Sensor agent 등록 (claim 후) |
 | `GET` | `/api/v1/sensors/{sensor_id}/configuration` | 200 | Sensor 설정 조회 (CAPTURE 소스 + 내부 네트워크 등) |
 | `PUT` | `/api/v1/sensors/{sensor_id}/configuration` | 200 | Sensor 설정 업데이트 (버전 충돌 체크) |
 | `GET` | `/api/v1/sensors/{sensor_id}/agent-config` | 200 | Agent용 설정 폴링 응답 (`X-Sensor-Token` header 필요) |
 | `POST` | `/api/v1/sensors/{sensor_id}/credentials/rotate` | 200 | Sensor credential 교체 |
-| `POST` | `/api/v1/sensors/{sensor_id}/revoke` | 204 | Sensor 자격 증명 무효화 |
+| `POST` | `/api/v1/sensors/{sensor_id}/revoke` | 200 | Sensor 자격 증명 무효화 결과 반환 |
 
 #### Agent 데이터 전송 (Sensor 내장 에이전트 전용)
 
-Sensor agent가 Controller로 실시간 데이터를 업로드하는 엔드포인트이다. Bearer token이 아닌 `X-Sensor-Token` header를 통해 인증한다.
+Heartbeat·flow batch·PCAP segment 업로드는 `X-Sensor-Token`으로 인증한다.
+아래 `sensor-pcaps` 목록·다운로드는 사람/자동화용 API이며 VIEWER 이상의 cookie/Bearer 인증을 사용한다.
 
 | Method | Path | Status | 설명 |
 |--------|------|--------|------|
-| `POST` | `/api/v1/sensors/{sensor_id}/heartbeat` | 200/202 | Heartbeat 보고 |
+| `POST` | `/api/v1/sensors/{sensor_id}/heartbeat` | 200 | Heartbeat 보고 |
 | `POST` | `/api/v1/sensors/{sensor_id}/flow-batches` | 202 | Flow batch 업로드 |
 | `PUT` | `/api/v1/sensors/{sensor_id}/pcap-segments/{segment_id}` | 201 | PCAP 세그먼트 업로드 |
 | `GET` | `/api/v1/sensor-pcaps` | 200 | 업로드된 PCAP 목록 |
@@ -218,32 +240,34 @@ Flow batch의 `tcp_flags`는 FIN/SYN/RST/ACK 등의 uint64 count와 `rst_ratio`,
 
 #### Enrollment 토큰 생성 (예시)
 
-```bash
+```http
 # 1. 한 번용 enrollment 토큰 요청
 POST /api/v1/sensor-enrollments
 Authorization: Bearer <ADMIN_TOKEN>
 Content-Type: application/json
 
-{"name": "server-alpha"}
+{
+  "name": "server-alpha",
+  "expires_in_seconds": 3600,
+  "capture_sources": [
+    {"interface": "ens2f0", "direction": "OUTBOUND", "bpf_filter": "", "enabled": true, "store_pcap": false}
+  ],
+  "internal_networks": ["10.0.0.0/8"]
+}
 
-# 응답: {"enrollment_id": "...", "token": "<ONE_TIME_TOKEN>", "controller_url": "https://c2hunter.example.com"}
+# 응답에는 enrollment_id, enrollment_token, install_command, expires_at이 포함된다.
 
 # 2. Agent side에서 토큰으로 long-lived credential claim
 POST /api/v1/sensor-enrollments/<TOKEN>/claim
 Content-Type: application/json
 
 {
-    "interfaces": [
-        {
-            "name": "ens2f0",
-            "direction": "INBOUND",
-            "bpf_filter": "",
-            "pcap_retention_enabled": false,
-            "active": true
-        }
-    ],
-    "internal_networks": ["10.0.0.0/8"],
-    "description": ""
+    "hostname": "server-alpha",
+    "agent_version": "dev",
+    "os_version": "Linux",
+    "kernel_version": "6.8.0",
+    "capabilities": ["AF_PACKET"],
+    "discovered_interfaces": [{"name": "ens2f0"}]
 }
 
 # 응답: {"agent_token": "<LONG_LIVED_TOKEN>", ...}
@@ -253,8 +277,23 @@ POST /api/v1/sensors/register
 X-Sensor-Token: <LONG_LIVED_TOKEN>
 Content-Type: application/json
 
-{"os": "Linux", "kernel": "7.0.0-28-generic", ...}
+{
+  "sensor_id": "REPLACE_WITH_CLAIMED_SENSOR_ID",
+  "name": "server-alpha",
+  "hostname": "server-alpha",
+  "agent_version": "dev",
+  "os_version": "Linux",
+  "kernel_version": "6.8.0",
+  "interfaces": [{"name": "ens2f0", "direction": "OUTBOUND"}],
+  "capabilities": ["AF_PACKET"],
+  "current_time": "2026-12-12T00:00:00Z",
+  "available_disk_bytes": 1073741824,
+  "received_packets": 0,
+  "dropped_packets": 0
+}
 ```
+
+`sensor_id`는 claim 응답값, `current_time`은 실제 보고 시각으로 바꾼다.
 
 **참고**: Sensor agent는 HTTP `X-Sensor-Token` header를 통해 인증하며 Bearer token으로는 접근하지 않는다.
 
@@ -274,14 +313,22 @@ Content-Type: application/json
 
 ```jsonc
 {
-  "mode": "LIVE",              // LIVE 또는 HISTORICAL
-  "sensor_ids": ["uuid-1"],    // 대상 sensor UUID 목록
+  "name": "Live C2 review",
+  "idempotency_key": "live-review-unique-key",
+  "mode": "LIVE",              // 센서 실시간 분석
+  "sensor_ids": ["sensor-1"],  // 실제 등록된 sensor ID로 교체
+  "start_time": "2026-12-12T00:00:00Z",
+  "end_time": "2026-12-12T00:10:00Z",
+  "internal_networks": ["10.0.0.0/8"],
+  "capture": {
+    "directions": ["OUTBOUND"],
+    "bpf_filter": "",
+    "max_packets": 500000,
+    "duration_seconds": 600,
+    "store_pcap": false
+  },
   "analysis": {
-    "directions": ["OUTBOUND"], // 방향 필터 (INBOUND/OUTBOUND/BIDIRECTIONAL)
-    "bpf_filter": "",           // BPF 필터 문자열
-    "capture_packets_limit": 500000, // 패킷 제한
-    "duration_minutes": 10,     // 캡처 기간 (분)
-    "pcap_retention_enabled": false,  // PCAP 보존 여부
+    "module": "c2",
     "minimum_candidate_score": 20,   // 최소 후보 점수
     "minimum_distinct_clients": 3,   // 최소 distinct client 수
     "periodicity_min_samples": 5,    // 주기성 검출 최소 샘플
@@ -289,7 +336,7 @@ Content-Type: application/json
     "tcp_syn_retry_min_intervals": 3,
     "tcp_syn_retry_min_interval_ms": 500,
     "tcp_syn_retry_max_interval_ms": 120000,
-    "detector_weights": {       //探测器가중치 (선택)
+    "detector_weights": {       // 탐지기 가중치 (선택)
       "common_destination": 1.0,
       "periodic_beacon": 2.0
     },
@@ -300,7 +347,11 @@ Content-Type: application/json
 }
 ```
 
-**응답**: `AnalysisJobCreate`에서 `flow_records`를 직접 전달할 경우 inline 분석 즉시 실행하고 결과를 반환한다. 그렇지 않으면 queue에排队되고 job ID가 반환된다.
+시각은 실제 조사 구간으로 바꾸고 `end_time > start_time`을 유지한다.
+`capture`와 `analysis`는 별도 객체이며 알 수 없는 필드는 거부한다.
+**응답**: `201`과 작업 객체를 반환한다. 일반 배포의 LIVE는 센서 capture를 시작하고,
+그 밖의 분석은 queue에 제출한다. `flow_records` 직접 입력은 기본적으로 test 환경에서만
+허용되며 비활성화 상태에서는 `409 INLINE_FLOWS_DISABLED`다.
 
 #### PCAP 파일 업로드 분석
 
@@ -334,7 +385,7 @@ Content-Type: application/vnd.tcpdump.pcap
 
 원본이 immutable storage에 저장되고 preparation intent가 job metadata에 반영된 뒤 두 번째
 요청은 `202 Accepted`와 `processing.phase=UPLOAD_STORED`를 반환한다. 이후 phase는
-공개 phase는 `PARSING → ANALYSIS_QUEUED → ANALYSIS_RUNNING → COMPLETED|FAILED|CANCELLED`로 진행한다.
+`PARSING → ANALYSIS_QUEUED → ANALYSIS_RUNNING → COMPLETED|FAILED|CANCELLED`로 진행한다.
 내부 queue 조정과 worker 선점 단계는 각각 `PARSING`, `ANALYSIS_QUEUED`로 투영된다. 준비된
 flow는 queue 공개 전에 durable storage에 commit되며, 준비 lease는 처리 중 주기적으로 갱신된다.
 `C2HUNTER_PCAP_PREPARATION_LEASE_SECONDS`,
@@ -356,9 +407,9 @@ parameter는 이 legacy 경로에만 적용된다.
 | `internal_networks` | `10.0.0.0/8` | 내부 네트워크 CIDR 목록 (쉼표 분리) |
 | `description` | `""` | 설명 |
 | `idempotency_key` | - | 동일 키 재전송 방지 |
-| `minimum_candidate_score` | `20` | 후보 점수 임계 (1-100) |
+| `minimum_candidate_score` | `0` | 후보 점수 임계 (0-100) |
 | `minimum_distinct_clients` | `3` | 최소 distinct client 수 |
-| `detector_weights` | - | JSON 문자열 형태가 중 치 |
+| `detector_weights` | - | JSON 문자열 형태의 가중치 |
 | `ml_anomaly_enabled` | `false` | ML 이상탐지 활성화 |
 | `ddos_min_source_count` | `20` | DDoS 분산 source 최소값 |
 | `ddos_min_packet_count` | `1000` | DDoS 최소 packet 수 |
@@ -399,7 +450,7 @@ worker 결과 게시 실패는 `INVALID_DDOS_RESULT`와 FAILED 상태이며 해�
 각각 closed warning code로 report coverage에 반영되며 불완전한 coverage에서는
 `no_clear_attack` 또는 high-confidence 판정을 반환하지 않는다.
 
-**업로드 제한**: `C2HUNTER_PCAP_UPLOAD_MAX_BYTES` (기본 500MB), `C2HUNTER_PCAP_UPLOAD_MAX_PACKETS` (기본 2,000,000)
+**업로드 제한**: `C2HUNTER_PCAP_UPLOAD_MAX_BYTES` (기본 500 MiB), `C2HUNTER_PCAP_UPLOAD_MAX_PACKETS` (기본 2,000,000)
 
 #### 작업 관리
 
@@ -426,24 +477,31 @@ worker 결과 게시 실패는 `INVALID_DDOS_RESULT`와 FAILED 상태이며 해�
 ```jsonc
 {
   "flow_id": "...",            // deterministic hash
-  "src_ip": "192.168.0.10",    // source IP
-  "dst_ip": "203.0.113.50",   // destination IP (C2 candidate)
+  "source_ip": "192.168.0.10",
+  "destination_ip": "203.0.113.50",
   "protocol": "TCP",           // L4 프로토콜
-  "src_port": 54321,           // source port
-  "dst_port": 8443,            // destination port
-  "packets": 150,             // 패킷 수
-  "bytes": 25600,             // 바이트 수
-  "duration_seconds": 60,      // 지속 시간
-  "first_seen": "...",         // 첫 관측 시각
-  "last_seen": "...",          // 마지막 관측 시각
+  "source_port": 54321,
+  "destination_port": 8443,
+  "packet_count": 150,
+  "total_bytes": 25600,
+  "timestamp": "2026-12-12T00:00:00Z",
   "direction": "OUTBOUND",     // 방향
-  "payload_hash_sha256": "...",  // first payload SHA-256
+  "payload_hash": "...",       // payload SHA-256 (관측된 경우)
   "payload_entropy": 5.2,      // Shannon entropy
-  "labels": [...]              // flow labels (C2/BENIGN)
+  "external_ip": "203.0.113.50",
+  "internal_ip": "192.168.0.10",
+  "service_port": 8443,
+  "has_payload": true,
+  "current_label": null        // 최신 라벨; 전체 이력은 flow-labels API
 }
 ```
 
-**Flow 필터**: `?direction=OUTBOUND&protocol=TCP&dst_ip=...&src_port_range=1024-65535&page_size=100`
+**Flow 필터**: `?direction=OUTBOUND&protocol=TCP&candidate_ip=203.0.113.50&destination_port=8443&page_size=100`
+
+`source_port`/`destination_port`는 개별 포트이며 범위 문자열을 받지 않는다.
+`include_filter`/`exclude_filter`는 JSON group을 반복 query parameter로 전달한다.
+일반 조회는 보존 원본을 대상으로 하며 `analysis_scope=true`는 분석의 target-IP 범위를 적용한다.
+그룹 조건과 텍스트 재사용은 [flow-filter-reuse.md](flow-filter-reuse.md)를 참조한다.
 
 ---
 
@@ -469,9 +527,9 @@ worker 결과 게시 실패는 `INVALID_DDOS_RESULT`와 FAILED 상태이며 해�
       "metrics": { "cv": 0.12, "sample_count": 37 }
     }
   ],
-  "score_adjustments": [       // 점수 조정 내역
+  "adjustments": [             // 점수 조정 내역
     {
-      "type": "DETECTOR_WEIGHT_PERIODIC_BEACON",
+      "kind": "DETECTOR_WEIGHT_PERIODIC_BEACON",
       "points": 5,
       "explanation": "detector weight 적용: periodic_beacon x2.0"
     }
@@ -492,7 +550,7 @@ Connection별 분석 예산을 초과하면 기존 C2 입력을 보존하고
 | `GET` | `/api/v1/candidates` | 200 | 모든 후보 (paginated, filtered) |
 | `GET` | `/api/v1/candidates/{id}` | 200 | Candidate 상세 |
 | `PATCH` | `/api/v1/candidates/{id}` | 200 | 메모/명 표시 수정 |
-| `DELETE` | `/api/v1/candidates/{id}` | 204 | 삭제 |
+| `DELETE` | `/api/v1/candidates/{id}` | 200 | 삭제 결과 반환 |
 | `GET` | `/api/v1/analysis-jobs/{job_id}/candidates` | 200 | 특정 분석의 후보 |
 | `GET` | `/api/v1/analysis-jobs/{job_id}/candidates/{id}` | 200 | 분석 기반 candidate |
 
@@ -522,15 +580,15 @@ Connection별 분석 예산을 초과하면 기존 C2 입력을 보존하고
   "type": "IP",
   "value": "203.0.113.10",
   "description": "Temporary trusted infrastructure",
-  "expires_at": "2026-08-20T01:30:00Z",
   "enabled": true
 }
 ```
 
-`type`은 `IP`, `CIDR`, `DOMAIN_SUFFIX`, `TLS_FINGERPRINT`,
+위 예시는 만료 시각을 생략한다. `type`은 `IP`, `CIDR`, `DOMAIN_SUFFIX`, `TLS_FINGERPRINT`,
 `CERT_FINGERPRINT`, `TRUSTED_DNS`, `TRUSTED_NTP` 중 하나다. `expires_at`은 생략할 수
 있지만, 지정할 때는 반드시 미래의 ISO 8601 절대 시각이어야 하며 `Z` 또는 UTC offset을
-포함해야 한다. 예를 들어 `2026-08-20T10:30:00+09:00`은 저장·응답 시
+포함해야 한다. 아래 날짜는 시간대 변환 예시이며 실행 시 미래 시각으로 바꿔야 한다.
+`2026-08-20T10:30:00+09:00`은 저장·응답 시
 `2026-08-20T01:30:00Z`에 해당하는 UTC 시각으로 정규화된다. timezone 없는
 `2026-08-20T10:30`, 날짜만 있는 값, 이미 만료된 시각은 `422`로 거부된다.
 
@@ -544,7 +602,7 @@ Connection별 분석 예산을 초과하면 기존 C2 입력을 보존하고
 |--------|------|--------|------|
 | `GET` | `/api/v1/payload-signatures` | 200 | 모든 시그니처 목록 |
 | `PATCH` | `/api/v1/payload-signatures/{id}` | 200 | 활성화/임계값 수정 |
-| `DELETE` | `/api/v1/payload-signatures/{id}` | 204 | 삭제 |
+| `DELETE` | `/api/v1/payload-signatures/{id}` | 200 | 삭제 결과 반환 |
 
 **Request body (`PayloadSignatureUpdate`)**:
 
@@ -574,10 +632,11 @@ Connection별 분석 예산을 초과하면 기존 C2 입력을 보존하고
 
 ```jsonc
 {
-  "flow_ids": ["hash-1", "hash-2"],  // 대상 flow ID 목록
+  "flow_id": "0123456789abcdef01234567", // Flow 조회에서 받은 24자리 소문자 hex ID
   "verdict": "C2",                   // C2 또는 BENIGN
-  "confidence": "HIGH",             // HIGH/MEDIUM/LOW
-  "note": ""                        // 분석가 메모
+  "confidence": "HIGH",             // CONFIRMED/HIGH/MEDIUM
+  "note": "반복 payload와 통신 패턴을 검토함", // 비어 있지 않은 메모
+  "create_signature": false
 }
 ```
 
@@ -591,34 +650,46 @@ Connection별 분석 예산을 초과하면 기존 C2 입력을 보존하고
 |--------|------|--------|------|
 | `GET` | `/api/v1/analysis-jobs/{job_id}/flows/{flow_id}/detection-guidance` | 200 | 탐지 실패 원인 + 수정 권장 |
 
-**응답 구조**:
+**응답 필드** (실제 값과 추천 종류는 flow 및 정책에 따라 달라진다):
 
 ```jsonc
 {
+  "flow_id": "0123456789abcdef01234567",
+  "candidate_ip": "203.0.113.50",
+  "initially_detected": false,
+  "suppressed_by_policy": false,
   "conditions": [              // 실제 성립한 탐지 조건
     {
-      "type": "COMMON_DESTINATION",
+      "evidence_type": "COMMON_DESTINATION",
       "detector": "common_destination",
+      "description": "...",
+      "raw_score": 12,
       "contribution": 12,
-      "weighted_contribution": 15,
+      "current_weight": 1.0,
+      "weighted_contribution": 12,
       "metrics": { ... }
     }
   ],
-  "score_adjustments": [...],  // 감점 내역
+  "adjustments": [...],        // 점수 조정 내역
   "current_score": 38,         // 현재 점수
-  "minimum_candidate_score": 20, // 임계값
-  "score_gap": -5,             // 부족 점수 (부호 포함)
+  "minimum_candidate_score": 40, // 임계값
+  "score_gap": 2,              // max(0, 임계값 - 현재 점수)
   "recommendations": [          // 권장 변경안
     {
+      "kind": "DETECTOR_WEIGHT",
       "detector": "common_destination",
-      "current_weight": 1.0,
-      "suggested_weight": 1.75,
-      "expected_score": 42,
-      "risk_level": "MEDIUM"
+      "current_value": 1.0,
+      "recommended_value": 1.25,
+      "projected_score": 41,
+      "score_gain": 3,
+      "risk": "MEDIUM",
+      "rationale": "...",
+      "risk_note": "..."
     }
   ],
   "recommended_reanalysis": {  // 재분석 payload (예시)
-    "detector_weights": {"common_destination": 1.75}
+    "minimum_candidate_score": 40,
+    "detector_weights": {"common_destination": 1.25}
   },
   "warnings": [                // 주의 사항
     "동일 데이터셋에서 계산된 점수는 새 데이터 집합과는 다를 수 있습니다"
@@ -635,7 +706,7 @@ Connection별 분석 예산을 초과하면 기존 C2 입력을 보존하고
 | `GET` | `/api/v1/detector-weight-presets` | 200 | preset 목록 |
 | `POST` | `/api/v1/detector-weight-presets` | 201 | 새 preset 생성 |
 | `PATCH` | `/api/v1/detector-weight-presets/{id}` | 200 | preset 이름/값 수정 |
-| `DELETE` | `/api/v1/detector-weight-presets/{id}` | 204 | preset 삭제 |
+| `DELETE` | `/api/v1/detector-weight-presets/{id}` | 200 | 삭제 결과 반환 |
 
 **Request body (`DetectorWeightPresetCreate`)**:
 
@@ -646,8 +717,7 @@ Connection별 분석 예산을 초과하면 기존 C2 입력을 보존하고
   "detector_weights": {
     "common_destination": 1.5,
     "periodic_beacon": 2.0,
-    "non_well_known_port": 1.0,
-    // ...
+    "non_well_known_port": 1.0
   }
 }
 ```
@@ -698,33 +768,40 @@ Download는 `COMPLETED`만 Stage 7 validated streaming `200`을 반환한다. `Q
 
 ## 에러 응답
 
-모든 API는 표준 오류 포맷을 반환한다:
+Controller가 처리하는 API 오류의 공통 포맷은 다음과 같다. Framework의 미등록 경로 등은
+별도 `detail` 응답을 반환할 수 있으므로 모든 HTTP 오류를 이 구조로 단정하지 않는다.
 
 ```jsonc
 {
   "error": {
-    "type": "RATE_LIMITED",     // 에러 코드
+    "code": "RATE_LIMIT_EXCEEDED", // 에러 코드
     "message": "too many requests",
-    "details": null             // 추가 정보
+    "details": null,            // 추가 정보
+    "request_id": "..."         // 요청 추적 ID
   }
 }
 ```
 
 | HTTP Status | 의미 |
 |-------------|------|
-| 400 | 잘못된 요청 (validation error) |
+| 400 | 잘못된 요청 형식/내용 |
 | 401 | 인증 실패 |
 | 403 | 권한 부족 |
 | 404 | 리소스 없음 |
 | 409 | 충돌 상태 (ex: offline job에 inline flows 전달) |
+| 413 | 요청/업로드 크기 한도 초과 |
+| 422 | 요청 모델·필드 validation 실패 |
 | 429 | Rate limit 초과 |
 | 500 | 서버 내부 에러 |
+| 503 | 준비되지 않은 저장소·계정 설정 또는 비활성 기능 |
 
 ---
 
 ## OpenAPI spec
 
-동적 spec과 interactive 테스트는 다음 URL에서 이용 가능하다:
+아래는 직접 노출한 로컬 Controller의 URL 예시다. 실제 배포에서는 설정된 공개 origin을
+사용하며, named-account 모드에서는 이 문서 경로도 VIEWER 이상 인증이 필요하다.
+같은 origin에서 로그인한 cookie 세션 또는 허용된 Bearer로 접근한다.
 
 - **Swagger UI**: `http://localhost:8000/docs`
 - **ReDoc**: `http://localhost:8000/redoc`
@@ -733,122 +810,111 @@ Download는 `COMPLETED`만 Stage 7 validated streaming `200`을 반환한다. `Q
 CLI에서 spec을 추출하여 문서화 또는 코드 생성에 사용한다:
 
 ```bash
-curl http://localhost:8000/openapi.json > c2hunter-openapi.json
+curl --fail --show-error \
+  -H "Authorization: Bearer $C2HUNTER_API_TOKEN" \
+  "$C2HUNTER_API_BASE_URL/openapi.json" > c2hunter-openapi.json
 ```
 
 ## 외부 연동 예제 (Python)
 
+`requests`가 설치된 클라이언트에서 실행한다. `C2HUNTER_API_BASE_URL`은 배포의 공개
+origin, `C2HUNTER_API_TOKEN`은 허용된 ANALYST 이상 자동화 token으로 설정한다.
+PCAP는 multipart가 아닌 원본 binary body로 전송한다. 폴링 시간 초과는 서버 작업을
+취소하지 않으므로 출력한 ID로 상태를 다시 확인한다.
+
 ```python
 import os
 import time
+import uuid
+from pathlib import Path
+
 import requests
 
-BASE = "http://localhost:8000"
-TOKEN = os.environ["C2HUNTER_API_TOKEN"]
-headers = {"Authorization": f"Bearer {TOKEN}"}
+BASE = os.environ["C2HUNTER_API_BASE_URL"].rstrip("/")
+session = requests.Session()
+session.headers["Authorization"] = f"Bearer {os.environ['C2HUNTER_API_TOKEN']}"
 
 
-# 1. 대시보드 상태 확인
-resp = requests.get(f"{BASE}/api/v1/dashboard", headers=headers)
-dashboard = resp.json()
-print(f"Sensors: {dashboard['fleet']['online']}/{dashboard['fleet']['total']}")
+def request_json(method, path, **kwargs):
+    response = session.request(method, f"{BASE}{path}", timeout=(10, 120), **kwargs)
+    response.raise_for_status()
+    return response.json()
 
 
-# 2. PCAP 업로드 분석 시작
-with open("./suspicious.pcap", "rb") as f:
-    response = requests.post(
-        f"{BASE}/api/v1/pcap-analysis-jobs",
-        headers=headers,
-        data={"name": "suspiscious-traffic", "filename": "suspicious.pcap"},
-        files={"file": ("suspicious.pcap", f)},
-    )
-
-job = response.json()
-print(f"Job ID: {job['id']}, Status: {job['status']}")
+def wait_terminal(path, active_states, attempts=120):
+    for _ in range(attempts):
+        result = request_json("GET", path)
+        if result["status"] not in active_states:
+            return result
+        time.sleep(1)
+    raise TimeoutError(f"Polling stopped; server work may continue: {path}")
 
 
-# 3. 상태 폴링 (최대 60초)
-for attempt in range(60):
-    status_resp = requests.get(
-        f"{BASE}/api/v1/analysis-jobs/{job['id']}",
-        headers=headers
-    )
-    job_status = status_resp.json()
-    if job_status['status'] in ('COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED'):
-        print(f"Analysis finished: {job_status['status']}")
-        break
-    time.sleep(1)
+# 1. 먼저 작업 ID를 확보한 뒤 원본을 업로드한다.
+capture = Path("suspicious.pcap")
+job = request_json("POST", "/api/v1/pcap-analysis-jobs/initiate", json={
+    "name": "suspicious-traffic",
+    "filename": capture.name,
+    "idempotency_key": str(uuid.uuid4()),
+    "analysis_module": "c2",
+    "internal_networks": ["10.0.0.0/8"],  # 실제 내부 CIDR로 교체
+    "analysis": {"module": "c2"},
+})
+print(f"Job ID: {job['id']}")
+with capture.open("rb") as source:
+    request_json("PUT", f"/api/v1/pcap-analysis-jobs/{job['id']}/capture",
+                 headers={"Content-Type": "application/vnd.tcpdump.pcap"}, data=source)
 
+job = wait_terminal(f"/api/v1/analysis-jobs/{job['id']}", {
+    "CREATED", "WAITING_FOR_SENSOR", "CAPTURING", "UPLOADING", "INGESTING", "ANALYZING",
+})
+if job["status"] not in {"COMPLETED", "PARTIALLY_COMPLETED"}:
+    raise RuntimeError(f"Analysis ended without usable completion: {job['status']}")
 
-# 4. 후보 조회 (Paginated, Critical/High 우선 정렬)
-candidates_resp = requests.get(
-    f"{BASE}/api/v1/analysis-jobs/{job['id']}/candidates",
-    headers=headers
-)
-candidates = candidates_resp.json().get('items', [])
+# 2. 서버에서 점수순으로 정렬한 첫 페이지를 조회한다.
+page = request_json("GET", f"/api/v1/analysis-jobs/{job['id']}/candidates",
+                    params={"sort": "-score", "page": 1, "page_size": 5})
+priority = page["items"]
+for candidate in priority:
+    print(candidate["candidate_ip"], candidate["score"], candidate["severity"])
 
-priority = sorted(
-    candidates,
-    key=lambda c: ({"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}.get(c.get('severity', 'LOW'), 4), -c.get('score', 0))
-)
+if not priority:
+    raise SystemExit("No candidate selected; review coverage and flows before concluding benign.")
 
-for c in priority[:5]:
-    print(f"  [{c['severity']}] {c['candidate_ip']} (score: {c['score']}, evidence: {c['evidence_count']})")
+# 3. 한 후보의 원본 패킷을 필터링하여 추출한다.
+export = request_json("POST", "/api/v1/pcap-exports", json={
+    "job_id": job["id"],
+    "candidate_id": priority[0]["id"],
+    "include_filters": [{"protocol": "TCP", "port": 443, "has_payload": True}],
+})
+print(f"Export ID: {export['id']}")
+if export["status"] in {"QUEUED", "RUNNING"}:
+    export = wait_terminal(f"/api/v1/pcap-exports/{export['id']}", {"QUEUED", "RUNNING"})
+if export["status"] != "COMPLETED":
+    raise RuntimeError(f"Export not completed: {export['status']}")
 
-
-# 5. 특정 candidate 상세 조회 + 증거 확인
-if priority:
-    detail = requests.get(
-        f"{BASE}/api/v1/candidates/{priority[0]['id']}",
-        headers=headers
-    ).json()
-    print(f"\nTop threat: {detail['candidate_ip']}")
-    for ev in detail.get('evidence', []):
-        print(f"  - {ev['type']} from detector '{ev['detector']}' (contribution: {ev['contribution']})")
-
-
-# 6. PCAP export 요청 (필터 기반)
-export_resp = requests.post(
-    f"{BASE}/api/v1/pcap-exports",
-    headers={**headers, "Content-Type": "application/json"},
-    json={
-        "job_id": job['id'],
-        "candidate_id": priority[0]['id'],
-        "include_filters": [
-            {"protocol": "TCP", "port": 443, "has_payload": True}
-        ]
-    }
-)
-export = export_resp.json()
-print(f"\nExport ID: {export['id']}, Status: {export['status']}")
-
-while export["status"] in {"QUEUED", "RUNNING"}:
-    time.sleep(int(export_resp.headers.get("Retry-After", "1")))
-    export_resp = requests.get(
-        f"{BASE}/api/v1/pcap-exports/{export['id']}", headers=headers
-    )
-    export_resp.raise_for_status()
-    export = export_resp.json()
-
-if export["status"] == "COMPLETED":
-    download = requests.get(
-        f"{BASE}/api/v1/pcap-exports/{export['id']}/download",
-        headers=headers,
-    )
+# 전체 파일을 메모리에 올리지 않고 새 파일로 저장한다. 기존 파일은 덮어쓰지 않는다.
+with session.get(f"{BASE}/api/v1/pcap-exports/{export['id']}/download",
+                 timeout=(10, 120), stream=True) as download:
     download.raise_for_status()
-    with open(export["filename"], "wb") as f:
-        f.write(download.content)
+    with open(Path(export["filename"]).name, "xb") as output:
+        for chunk in download.iter_content(1024 * 1024):
+            output.write(chunk)
 ```
 
 ## Rate Limiting
 
-API 요청은 time window 기반 rate limit이 적용된다. 제한 초과 시 `429 Too Many Requests`를 반환하며 `Retry-After` header에서 대기 시간을 확인할 수 있다.
+모든 읽기 API에 공통 rate limit이 적용되는 것은 아니다. Controller의 rolling-window
+limiter는 아래 admission 경로에 적용되며 초과 시 `429`와 `Retry-After`를 반환한다.
 
 | 엔드포인트 범주 | 기본 한도 |
 |----------------|----------|
-| Health / Metrics | Unlimited |
-| Dashboard / Read | window 내 N회 |
-| 분석 생성 (POST) | 제한적 (job 과부하 방지) |
-| PCAP Export / Download | 별도 제한 |
+| Legacy 개발 로그인 | client IP별 window 내 10회 (`C2HUNTER_DEV_LOGIN_RATE_LIMIT`) |
+| Enrollment claim | client IP별 window 내 10회 (`C2HUNTER_ENROLLMENT_CLAIM_RATE_LIMIT`) |
+| 인증된 `POST /analysis-jobs`, `/pcap-analysis-jobs`, `/pcap-exports` (모두 `/api/v1` prefix) | principal별 공유 window 내 30회 (`C2HUNTER_ANALYSIS_JOB_RATE_LIMIT`) |
+| Health / Dashboard / 일반 읽기·다운로드 | 위 rolling-window limiter 없음; 인증·조회/출력 한도는 별도 적용 |
 
-window 크기와 한도는 `C2HUNTER_RATE_LIMIT_WINDOW_SECONDS`로 구성한다.
+Window 길이는 `C2HUNTER_RATE_LIMIT_WINDOW_SECONDS`(기본 60초), 횟수는 각 별도 설정으로
+조절한다. Named-account 로그인은 [authentication.md](authentication.md)의 별도 로그인
+제한을 사용한다. PCAP export의 queue/capacity/sync semaphore 제한은 위 lifecycle 절을
+참조한다. 이 제한을 전체 API에 대한 전역 분산 rate limit으로 해석하지 않는다.

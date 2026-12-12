@@ -10,7 +10,8 @@ rejected for this option; no Redis instance is discovered or contacted.
 The normal LIVE capture coordinator creates and saves the immutable job dataset,
 then uses the existing enqueue path. A single worker runs the actual
 `c2hunter_worker.runtime.Worker` and `execute_analysis` off the HTTP event loop.
-Bounded one-entry transfer/result queues allow one computation in flight. The
+The job transfer queue has one entry; the result queue has two entries for progress
+and terminal output. One computation runs at a time. The
 existing controller memory waiting list is **not** a durable or independently
 admission-bounded queue. The coordinator publishes through the existing result
 handler; it never marks a job completed without the worker result. Worker errors
@@ -19,7 +20,9 @@ late result arrives. Cancellation does not forcibly interrupt a running detector
 
 Only the coordinator accesses the repository; the worker sees copied payloads and
 never a SQLite connection. On startup, ANALYZING job IDs are recovered from the
-repository, one payload at a time. Dataset presence, flow/packet counts and flow
+repository, one payload at a time. Saved `ANALYSIS_CLAIMED` or `ANALYSIS_RUNNING`
+phases fail with `ANALYSIS_WORKER_LOST` instead of silently rerunning work whose
+durable result was lost. For other eligible snapshots, dataset presence, flow/packet counts and flow
 schema are validated before re-enqueueing via the existing internal enqueue path.
 No dataset is reconstructed from the volatile flow store. Invalid saved payloads
 fail through normal error-result publication. Terminal jobs are not re-enqueued.
@@ -27,7 +30,8 @@ Publication errors are logged and the pending result is retained for retry.
 
 Shutdown stops admission to the worker and waits up to two seconds for the owned
 worker thread after stopping the coordinator. A detector still computing then has
-no repository access; its unpublished ANALYZING job is recovered at next startup.
+no repository access. On the next startup, its saved phase determines whether the
+job fails with `ANALYSIS_WORKER_LOST` or is eligible for validated re-enqueueing.
 The worker's JSON health file includes status, PID, updated time, processed count
 and last worker error. Coordinator failures are logged and exposed at
 `app.state.local_analysis_runtime.last_error`.
@@ -58,7 +62,7 @@ revive a terminal job. Raw batches remain sensor-scoped and may still return 202
 
 Recovery does not infer loss from an empty dataset: a new empty capture and an
 app recreated around the **same** memory store remain valid. Saved ANALYZING
-snapshots follow the existing validated recovery path; terminal jobs are untouched.
+snapshots follow the phase-sensitive recovery path above; terminal jobs are untouched.
 Non-memory flow sources and the default app factory do not run this sweep.
 An unmarked legacy or foreign active LIVE job makes local-memory startup fail
 closed **without changing any active job**: ownership/source continuity cannot

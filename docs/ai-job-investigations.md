@@ -1,8 +1,8 @@
 # Experimental JOB investigations
 
-`AI_JOB_INVESTIGATION_ENABLED` defaults to `false`. New admission additionally requires
-`AI_ANALYSIS_ENABLED`, an application-owned accepting investigation supervisor
-(`AI_INVESTIGATION_INLINE_ENABLED`, or the existing local-worker option), and a supported
+`C2HUNTER_AI_JOB_INVESTIGATION_ENABLED` defaults to `false`. New admission additionally requires
+`C2HUNTER_AI_ANALYSIS_ENABLED`, an application-owned accepting investigation supervisor
+(`C2HUNTER_AI_INVESTIGATION_INLINE_ENABLED`, or the existing local-worker option), and a supported
 configured provider. The same supervisor owns at most two physical IP/JOB executors.
 This slice advertises JOB dispatch for Memory/SQLite and explicitly initialized
 PostgreSQL with the memory queue and an actually owned accepting inline runtime.
@@ -10,6 +10,13 @@ Distributed JOB negotiation and mixed-old-fleet aggregate capacity are unsupport
 The explicit migration entrypoint initializes both IP and JOB profiles; HTTP readers
 and admission never initialize PostgreSQL tables. Offline SQL doubles are not live-PG
 acceptance evidence.
+
+These environment variables must reach the application process. The checked-in
+Compose configuration does not forward the JOB or inline-investigation flags;
+adding them to a Compose `--env-file` alone does not enable them in the container.
+Its Redis deployment does not support JOB dispatch even if the flags are forwarded:
+JOB requires the memory queue and an owned accepting inline runtime. The existing
+distributed AI worker supports IP supervision, not distributed JOB dispatch.
 
 All routes require a real ANALYST-or-higher principal, including when general API auth
 is disabled. The authenticated subject determines the immutable owner; admin does not
@@ -104,13 +111,15 @@ admission; saved history/evidence and an exact previously submitted retry remain
 separate owner-authorized operations. Opening the entry never POSTs automatically.
 
 One bounded tab-local pending receipt retains exact request bytes, consent, null intent
-and key. A domain-separated SHA-256 credential fingerprint binds it to the authentication
-session without persisting the raw credential. A different session cannot display,
-retransmit, resolve or overwrite it. Returning with the **same credential**, including
-reload, can recover it. A rotated credential is deliberately not inferred to be the same
-principal; use owner-authorized history/operator reconciliation rather than silent
-rebinding. Legacy unbound or unreadable receipts block new admission and stay intact.
-There is no receipt eviction or automatic credential migration.
+and key. Named-account receipts bind a domain-separated SHA-256 hash to the
+server-confirmed user identity, not the session credential. After same-user server
+validation, a new session or reload can recover the receipt; another user or legacy
+bearer identity cannot adopt it. Legacy bearer receipts instead bind a domain-separated
+credential hash without persisting the raw credential in the receipt. They require
+the same bearer credential; rotation does not silently rebind them. Retired live
+UI/request generations remain invalid even when the same user returns. Legacy unbound
+or unreadable receipts block new admission and stay intact. There is no receipt eviction
+or automatic migration between these identity modes.
 
 Login/logout and cross-tab authentication changes retire current UI/request generations
 and clear principal-specific query caches, without cancelling accepted server work.

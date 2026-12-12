@@ -97,9 +97,11 @@ Registration/re-registration, configuration, credentials/enrollment, security,
 job/candidate/decision events and explicit audit appends are **not filtered**.
 Registration retries and genuine loss/status events can still grow audit data;
 this is not a hard growth cap. Historical `sensor` rows cannot be assumed to be
-heartbeat telemetry. Existing rows are not deleted or compacted, no automatic
-audit retention worker/DELETE is implemented, and existing disk-space reclamation
-is not promised. The retention policy constants alone do not execute retention.
+heartbeat telemetry. This optimization does not delete or compact existing general
+`audit_events` rows or implement their automatic retention, and existing disk-space
+reclamation is not promised. The separate account-security `auth_audit` table has
+the automatic maintenance policy in `authentication.md`. General retention constants
+alone do not execute retention.
 
 ## Authentication and token management
 
@@ -113,14 +115,15 @@ SHA-256 digests (`security.py:70-99`). To rotate a token:
 3. Restart the Controller container so pydantic settings reload
 
 Existing sessions minted via dev-login are stored in-process memory
-(`security.py:41-67`) and expire on restart or TTL expiry (default 900 s).
+(`security.py`) and expire on restart or TTL expiry (default 28800 s / 8 hours).
+This legacy TTL is separate from named-account idle/absolute session policies.
 There is no cross-process revocation — if a token is compromised, rotate the
 digest immediately and audit Controller logs for unauthorized requests.
 
 ### Rate limit exceeded (HTTP 429)
 
-The Controller returns HTTP 429 with a `Retry-After` header when a fixed-window
-limit is exceeded (`security.py:103-127`). The header value is the number of
+The legacy/domain limiter returns HTTP 429 with a `Retry-After` header when a rolling-window
+limit is exceeded (`security.py`). The header value is the number of
 seconds until the current window's oldest request expires. Typical scenarios:
 
 - **Dev-login flood** — client IP exceeded `C2HUNTER_DEV_LOGIN_RATE_LIMIT`
@@ -128,7 +131,7 @@ seconds until the current window's oldest request expires. Typical scenarios:
 - **Enrollment-claim spike** — automated tools claiming multiple enrollments.
   Review audit logs for suspicious enrollment tokens.
 - **Analysis-job burst** — a user/script creating too many jobs. Check the auth
-  subject in `/api/v1/metrics` counters and investigate if unexpected.
+  audit and request IDs; Prometheus request counters do not expose auth-subject labels.
 
 The rate limiter runs per-controller process. In multi-replica environments,
 aggregate limits can be higher than configured expectations. Use ingress-level
@@ -151,6 +154,13 @@ Defaults are raw PCAP 7 days, Flow 30, results 180, audit 365, and heartbeat det
 AI Run, Assessment, generated draft, and analyst-feedback ledgers follow the parent Analysis Job result-retention period. Job deletion cascades these records in Memory, SQLite, and PostgreSQL, deleting feedback and artifacts before assessments and runs. Feedback remains append-only while the parent job exists; never delete individual feedback rows to rewrite analyst history.
 
 Offline PCAP upload defaults to 500 MiB and 2,000,000 packets. The bundled web proxy accepts the same size, streams request bodies to the Controller, and allows up to 10 minutes for upload processing. Configure any external reverse proxy with a matching or larger request-body limit and timeout. Tune `C2HUNTER_PCAP_UPLOAD_MAX_BYTES` and `C2HUNTER_PCAP_UPLOAD_MAX_PACKETS` below available Controller/Worker memory, PostgreSQL I/O, and MinIO capacity. The original upload is retained once in MinIO, normalized flow records are stored separately from job metadata, and Redis carries only a job reference. Raw packet bytes are reconstructed from the retained object only for an explicit export. Use Analysis history for metadata correction; use reanalysis for detector changes. Only terminal jobs can be manually deleted, and manual deletion intentionally cascades to candidates, the retained source capture, and generated exports.
+
+The current two-step upload creates a job with `201` at
+`POST /api/v1/pcap-analysis-jobs/initiate`, then accepts its raw capture with `202`
+at `PUT /api/v1/pcap-analysis-jobs/{job_id}/capture`. Acceptance precedes parsing
+and analysis. Preparation runs inside the Controller, not a separate Compose
+service; inspect `processing.phase` and the job's terminal state before treating
+the upload as analyzed.
 
 For `ddos_attack`, keep Controller and analysis worker on the same release before admitting jobs. The worker
 returns a validated bounded report, not Candidates. Alert on `INVALID_DDOS_RESULT`, input/target/bucket/finding
@@ -195,6 +205,15 @@ Troubleshooting:
 The PostgreSQL+MinIO integration test remains opt-in with `C2HUNTER_RUN_STORAGE_INTEGRATION=1` and was not run for the Stage 11 documentation closeout. Unit/adapter parity does not substitute for live-backend verification.
 
 ### Stage 12 indexed export rollout and rollback
+
+**Current Compose prerequisite:** the checked-in `pcap-export-worker` environment
+does not forward `C2HUNTER_PCAP_POSTING_INDEX_ENABLED`. Setting only `.env` to
+shadow/active therefore fails Settings validation with
+`indexed PCAP export requires the posting index`. Before rollout, add an explicit
+Compose override forwarding that flag to the export worker, render/verify the
+effective settings for all affected services, and enable posting indexing there
+as well as on Controller/index worker. Otherwise keep export mode `off`.
+This is a deployment-wiring limitation, not evidence that indexed export ran.
 
 Stage 12 remains **off by default**. Configure Controller and `pcap-export-worker` identically with these exact settings and defaults: `C2HUNTER_PCAP_INDEXED_EXPORT_MODE=off` (`off|shadow|active`), `C2HUNTER_PCAP_INDEXED_EXPORT_CANARY_BASIS_POINTS=0` (valid only in shadow), `C2HUNTER_PCAP_INDEXED_EXPORT_MAX_SOURCES=128`, `C2HUNTER_PCAP_INDEXED_EXPORT_MAX_GAP_BYTES=65536`, `C2HUNTER_PCAP_INDEXED_EXPORT_MAX_RANGE_BYTES=8388608`, `C2HUNTER_PCAP_INDEXED_EXPORT_MAX_RANGES=4096`, `C2HUNTER_PCAP_INDEXED_EXPORT_MAX_TOTAL_FETCHED_BYTES=268435456`, `C2HUNTER_PCAP_INDEXED_EXPORT_MAX_AMPLIFICATION_NUMERATOR=4`, `C2HUNTER_PCAP_INDEXED_EXPORT_MAX_AMPLIFICATION_DENOMINATOR=1`, `C2HUNTER_PCAP_INDEXED_EXPORT_MAX_SOURCE_FRACTION_NUMERATOR=1`, and `C2HUNTER_PCAP_INDEXED_EXPORT_MAX_SOURCE_FRACTION_DENOMINATOR=2`. Posting indexing must be enabled before shadow/active. Sparse active success never calls a full-source open/get and reads only exact immutable ranges; dense or unsafe plans fall back sequentially once. Shadow always treats sequential output as authoritative and never publishes the provisional indexed artifact.
 
@@ -248,7 +267,9 @@ Compare `captured_packets_total`, `dropped_packets_total`, pending/spool bytes, 
 ### Sensor BPF expression support
 
 Sensor capture filters are evaluated after packet decoding in userspace. The supported primitives are
-`ip`, `ip6`, `tcp`, `udp`, `icmp`, `port N`, `src port N`, and `dst port N`. Expressions support
+`ip`, `ip6`, `tcp`, `udp`, `icmp`, `icmp6`, numeric `host IP`, CIDR `net CIDR`,
+`port N`, and `portrange START-END` (also `START:END`). Host/net/port/portrange
+accept `src` or `dst` qualifiers. Expressions support
 parentheses and the boolean operators `not`, `and`, and `or`, with precedence `not` > `and` > `or`.
 Adjacent primitives imply `and`. Global and per-interface BPF expressions are combined with `and`.
 Malformed or unsupported expressions reject the desired capture configuration instead of silently
@@ -304,7 +325,14 @@ Run `make benchmark-1m`; archive `artifacts/benchmark-1m.json` and `.md` with ho
 
 Job metadata, immutable normalized flow records, and per-job Payload signature snapshots are stored separately. Controller schedulers, history/detail APIs, state transitions, and terminal UI polling must not hydrate the flow/signature payload. Worker queue messages contain a job ID and the Worker loads both immutable snapshots from PostgreSQL only when analysis starts.
 
-The first Controller start after upgrading migrates legacy `flow_records` out of `controller_objects` into `job_flow_records` and embedded `payload_signatures` into `job_payload_signatures`. This is idempotent, but a database with large historical uploads can temporarily consume substantial CPU, I/O, and free disk while the transaction runs. Back up PostgreSQL, provide disk headroom, deploy during a maintenance window, and wait for `/ready` before judging steady-state latency. After a successful migration, run ordinary online statistics maintenance:
+Explicit migration with the matching release image (`python -m c2hunter_controller.migrate`)
+moves legacy inline/`job_flow_records` payloads into `job_flow_record_chunks` and
+embedded signatures into `job_payload_signatures`. Normal Controller startup only
+checks schema readiness; it does not run this migration. Follow the initialization
+sequence above before restarting consumers. A database with large historical
+uploads can temporarily consume substantial CPU, I/O, and disk during migration.
+Back up PostgreSQL, provide disk headroom, and use a maintenance window. After a
+successful migration and readiness check, run ordinary online statistics maintenance:
 
 ```bash
 docker compose --env-file .env exec -T postgres sh -lc \
@@ -344,9 +372,12 @@ SELECT count(*) AS legacy_jobs_with_inline_signatures
 FROM controller_objects
 WHERE kind = 'job' AND data ? 'payload_signatures';
 
-SELECT count(*) AS flow_payload_jobs,
+SELECT count(DISTINCT job_id) AS flow_payload_jobs,
+       count(*) AS flow_payload_chunks,
        pg_size_pretty(COALESCE(sum(pg_column_size(data)), 0)::bigint) AS payload_size
-FROM job_flow_records;
+FROM job_flow_record_chunks;
+
+SELECT count(*) AS remaining_legacy_flow_payloads FROM job_flow_records;
 
 SELECT count(*) AS signature_snapshot_jobs,
        pg_size_pretty(COALESCE(sum(pg_column_size(data)), 0)::bigint) AS payload_size
@@ -356,13 +387,19 @@ SELECT relname,
        pg_size_pretty(pg_total_relation_size(relid)) AS total_size,
        n_live_tup, n_dead_tup, last_autovacuum, last_autoanalyze
 FROM pg_stat_user_tables
-WHERE relname IN ('controller_objects', 'job_flow_records', 'job_payload_signatures',
-                  'job_candidates', 'audit_events')
+WHERE relname IN ('controller_objects', 'job_flow_record_chunks', 'job_flow_records',
+                  'job_payload_signatures', 'candidate_records', 'job_candidates', 'audit_events')
 ORDER BY pg_total_relation_size(relid) DESC;
 SQL
 ```
 
-Both legacy counters must be zero after readiness succeeds. If latency persists, collect the command output, `c2hunter-latency.log`, request path and UTC time range, job count, largest upload size, active signature count, PostgreSQL/Controller CPU and memory limits, storage type, and whether the spike occurs during upload, analysis, flow review, history browsing, or idle time. Do not include PCAP contents, credentials, bearer tokens, or Payload previews.
+Both inline legacy counters and `remaining_legacy_flow_payloads` should be zero after
+successful explicit migration. Readiness alone is not a historical-row scan. If latency
+persists, collect the command output, `c2hunter-latency.log`, request path and UTC time range,
+job count, largest upload size, active signature count, PostgreSQL/Controller CPU and memory
+limits, storage type, and whether the spike occurs during upload, analysis, flow review,
+history browsing, or idle time. Do not include PCAP contents, credentials, bearer tokens,
+or Payload previews.
 
 ## Common commands
 

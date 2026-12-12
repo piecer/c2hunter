@@ -52,6 +52,8 @@ The sign-out control intentionally clears query caches; the new departure test
 asserts absence rather than preservation of pre-sign-out data. These are new
 fixture corrections, not changes to existing product protocols or deadlines.
 
-This candidate is not integrated. Independent source closure and parent A/B plus
-4C composition remain required. Runtime gate receipts live outside this source
-snapshot; this document does not assert their results in advance.
+At the original candidate-stage checkpoint, integration was pending independent
+source closure and parent A/B plus 4C composition. The current App composes these
+owners through `AppJobDetailOwner` and `interpretationAdmission`. That source
+integration is not a fresh execution of those historical runtime gates; their
+receipts remain separate from this document.
