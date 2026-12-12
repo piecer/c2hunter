@@ -389,7 +389,7 @@
       </p>
       <div class="hero-cta">
         <a class="btn-primary" href="https://github.com/piecer/c2hunter" target="_blank" rel="noopener">Repository 보기 →</a>
-        <span class="hero-hint"><code>cp .env.example .env && make setup && make up</code></span>
+        <span class="hero-hint">시작 전 <a href="deployment.md">배포</a> · <a href="authentication.md">계정 초기화</a> 가이드 확인</span>
       </div>
     </div>
 
@@ -412,7 +412,7 @@
         <line x1="466" y1="45" x2="466" y2="155" stroke="#232B38" stroke-width="1" stroke-dasharray="3 4"/>
       </svg>
       <div class="readout-strip">
-        <div><div class="readout-num">11</div><div class="readout-label">Detectors</div></div>
+        <div><div class="readout-num">13</div><div class="readout-label">Built-in Detectors</div></div>
         <div><div class="readout-num">0</div><div class="readout-label">TLS Decryption</div></div>
         <div><div class="readout-num">0</div><div class="readout-label">Internet Scans</div></div>
         <div><div class="readout-num">0</div><div class="readout-label">Direct C2 Contact</div></div>
@@ -506,7 +506,7 @@
   <div class="wrap">
     <div class="eyebrow reveal">분석 파이프라인</div>
     <h2 class="section-title reveal">모든 분석은 예측 가능한 상태를 가진다</h2>
-    <p class="section-lede reveal">실시간 센서 캡처든 오프라인 PCAP 업로드든, 같은 상태 기계를 통과합니다. 재분석은 항상 원본 불변 데이터셋에 대해 새로 생성됩니다.</p>
+    <p class="section-lede reveal">실시간 센서 캡처와 오프라인 PCAP 업로드는 공통 작업 상태를 사용하지만 모든 단계를 동일하게 거치지는 않습니다. 아래는 LIVE 경로이며, PCAP 업로드는 별도 업로드·파싱 phase를 보고합니다. 재분석은 보존 원본을 바꾸지 않고 새 작업으로 생성됩니다.</p>
 
     <div class="reveal">
       <div class="lifecycle">
@@ -530,8 +530,8 @@
 <section id="detectors">
   <div class="wrap">
     <div class="eyebrow reveal">탐지 엔진</div>
-    <h2 class="section-title reveal">규칙 기반 10개 + 비지도 학습 1개</h2>
-    <p class="section-lede reveal">모든 evidence는 유형별 점수 상한 안에서만 합산됩니다. 하나의 신호가 전체 점수를 좌우하지 않고, 점수는 항상 근거 목록과 함께 제공됩니다.</p>
+    <h2 class="section-title reveal">기본 탐지기 13개 · C2 점수와 통신 상태 분리</h2>
+    <p class="section-lede reveal">12개 점수 탐지기(선택형 ML 포함)와 점수를 더하지 않는 TCP 통신 시도 탐지기로 구성됩니다. 아래 수치는 기본 가중치 1.0의 유형별 상한이며 가중치·정책 조정 후 최종 점수는 0–100입니다. 상세 근거와 관측 한계를 함께 확인하세요.</p>
 
     <div class="det-grid reveal">
       <div class="det-card">
@@ -585,10 +585,20 @@
         <div class="det-desc">복수의 독립 센서에서 같은 호스트 패턴이 재현되는지 교차 검증합니다.</div>
       </div>
       <div class="det-card new">
-        <div class="det-cap">≤20</div>
+        <div class="det-cap">≤5</div>
         <div class="det-tag">NEW · ML</div>
         <div class="det-name">Population Anomaly</div>
-        <div class="det-desc">외부 ML 라이브러리 없이(stdlib만 사용) 같은 분석 내 후보군 전체를 모집단으로 두고, feature 조합의 z-score를 결합해 이상치를 찾습니다. 규칙 임계값의 경계 바로 바깥에 있어 놓치던 비콘을, 모집단 대비로는 뚜렷한 이상치로 잡아냅니다.</div>
+        <div class="det-desc">외부 ML 라이브러리 없이 같은 분석 내 모집단의 robust z-score로 이상 징후를 보조합니다. 기본 비활성화이며, 활성화해도 기본 정책은 규칙 근거가 있는 후보만 보강합니다. 단독 후보 생성은 별도 옵션입니다.</div>
+      </div>
+      <div class="det-card">
+        <div class="det-cap">≤15</div>
+        <div class="det-name">TCP Session Quality</div>
+        <div class="det-desc">outbound 시작과 연결 성립 관측을 C2 근거의 보조 신호로 사용하고, 스캔·공격성 TCP control 트래픽은 억제합니다.</div>
+      </div>
+      <div class="det-card">
+        <div class="det-cap">0 · Operational</div>
+        <div class="det-name">TCP Communication Attempt</div>
+        <div class="det-desc">동일 initial sequence의 반복 SYN 시도를 통신 상태로 표시합니다. C2 점수를 높이지 않으며 응답 미관측을 서비스 장애로 확정하지 않습니다.</div>
       </div>
     </div>
   </div>
@@ -621,7 +631,7 @@
       <div class="flow-step">
         <div class="flow-num">01</div>
         <div class="flow-title">최대 256바이트 미리보기</div>
-        <div class="flow-desc">보존된 PCAP에서 직접, 분석가가 명시적으로 요청한 흐름만 미리보기합니다. 그 이상은 노출되지 않습니다.</div>
+        <div class="flow-desc">보존된 Sensor payload sample 또는 원본 PCAP에서, 분석가가 명시적으로 요청한 흐름을 미리보기합니다. Sample 수집을 켜면 최대 256바이트 원문이 Flow/job 데이터에 남을 수 있습니다.</div>
       </div>
       <div class="flow-step">
         <div class="flow-num">02</div>
@@ -673,14 +683,16 @@
     <div class="start-panel reveal">
       <div>
         <div class="eyebrow">지금 시작하기</div>
-        <h2 class="section-title" style="margin-bottom:14px;">5분 안에 로컬에서 띄우기</h2>
+        <h2 class="section-title" style="margin-bottom:14px;">로컬 환경 준비와 계정 초기화</h2>
         <p style="color:var(--text-dim); font-size:14.5px; margin:0;">Python 3.12 · Go 1.26.11 · Node.js 22.14 기반. 의존성과 이미지는 모두 pin되어 있습니다.</p>
       </div>
       <div class="code-block">
-<span class="c1"># .env.example을 복사하고 change-me 값을 채우세요</span>
+<span class="c1"># 새 설치에서만 복사: 기존 .env를 덮어쓰지 마세요</span>
 cp .env.example .env
+<span class="c1"># 저장소 자격 증명·공개 origin을 설정한 뒤</span>
 make setup
-make up
+<span class="c1"># deployment.md / authentication.md 순서대로</span>
+<span class="c1"># schema 초기화·관리자 생성·서비스 시작을 진행하세요.</span>
 <span class="c1"># 헬스체크</span>
 curl <span class="c2">http://localhost:8000/api/v1/health</span>
       </div>

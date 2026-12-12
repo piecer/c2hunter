@@ -23,7 +23,7 @@ First installation requires the explicit bootstrap sequence in `authentication.m
 the exact UI origin and separate auth schema; neither `make setup` nor `make up` creates an
 administrator. Do not bypass readiness by enabling development login or disabling API auth.
 
-Compose starts PostgreSQL, Redis, ClickHouse, MinIO, Controller, Analysis Worker, dedicated PCAP Export Worker, and Web. The export worker shares the Controller's PostgreSQL URL, S3 endpoint/access/secret/bucket, and Stage 8 lifecycle limits. It has no Redis analysis-queue dependency and remains active even when `C2HUNTER_PCAP_EXPORT_EXECUTION_MODE=sync_only` so accepted async jobs can drain. Sensors run on external Linux systems and connect outbound to the Controller. Service dependencies use health checks. `make down` preserves named volumes. To intentionally erase local data, first back it up, then run `docker compose --env-file .env down -v` manually.
+Compose starts PostgreSQL, Redis, ClickHouse, MinIO, Controller, Analysis Worker, dedicated PCAP Export Worker, PCAP Offset Index Worker, and Web. The one-shot `postgres-migrate` service prepares the core schema; account initialization remains separate. The AI worker is optional under the `ai` profile. The export worker shares the Controller's PostgreSQL URL, S3 endpoint/access/secret/bucket, and Stage 8 lifecycle limits. It has no Redis analysis-queue dependency and remains active even when `C2HUNTER_PCAP_EXPORT_EXECUTION_MODE=sync_only` so accepted async jobs can drain. Sensors run on external Linux systems and connect outbound to the Controller. Service dependencies use health checks. `make down` preserves named volumes. To intentionally erase local data, first back it up, then run `docker compose --env-file .env down -v` manually.
 
 ### Health check reference
 
@@ -36,11 +36,14 @@ Compose starts PostgreSQL, Redis, ClickHouse, MinIO, Controller, Analysis Worker
 | controller   | `python -m c2hunter_controller.healthcheck`                | 10 s     | 5 s     | 15      |
 | worker       | `python -m c2hunter_worker healthcheck --max-age 30`        | 15 s     | 5 s     | 5       |
 | pcap-export-worker | `python -m c2hunter_controller.pcap_export_worker healthcheck` | 15 s | 5 s | 5 |
+| pcap-offset-index-worker | `python -m c2hunter_controller.pcap_offset_index_worker healthcheck` | 15 s | 5 s | 5 |
 | web          | `wget -q -O- http://127.0.0.1:8080/healthz`                | 10 s     | 3 s     | 10      |
 
 ### Controller environment variables (security)
 
-The Controller reads these from `.env` via pydantic settings (`config.py`).
+The Controller reads process environment variables through Pydantic Settings (`config.py`),
+not `.env` directly. Compose uses `--env-file .env` for interpolation and forwards only
+variables explicitly mapped in `docker-compose.yml`. Standalone processes must export/inject them.
 Values marked "SHA-256" must be 64-character lowercase hex digests — never plaintext tokens.
 
 | Variable                              | Default             | Description                                       |
@@ -87,10 +90,17 @@ attribute 검색을 bounded worker에서 자동 실행한다. 외부 서비스 �
 자동/수동 조회 여부, 최근 조회 시각, 공급자별 근거를 판정 폼 옆에 표시한다. 분석가는 필요하면
 같은 화면에서 최신 정보로 다시 조회할 수 있다.
 
-외부 평판은 detector의 네트워크 행위 근거를 보강할 뿐 Candidate를 자동으로
-`CONFIRMED_C2` 또는 `FALSE_POSITIVE`로 판정하지 않는다. 판정은 ANALYST의 명시적 동작이며,
-MISP Event에 `ip-src` attribute를 쓰는 작업도 `CONFIRMED_C2` 판정 후 ADMIN이 명시적으로
-실행해야 한다. 판정 이력, TI 조회, MISP 전송 성공·실패 이력은 detector Candidate JSON과
+기본 설정에서는 외부 평판만으로 자동 판정하지 않는다. 수동 판정은 ANALYST 이상,
+수동 MISP 전송은 `CONFIRMED_C2` 판정 후 ADMIN의 명시적 동작을 요구한다.
+다만 ADMIN이 Integration settings에서 다음 자동화를 별도로 활성화할 수 있다. 둘 다 기본은 꺼짐이다.
+
+- `management_auto_register`: 미판정 C2 후보도 관리 Event에 `ip-src`로 등록한다.
+- `immediate_action_auto_register`: 설정한 양성 provider 수를 충족하고 즉시 조치 Event 등록이
+  성공하면 `origin=AUTOMATION`의 `CONFIRMED_C2` 판정과 `PENDING` 후속 조치를 기록한다.
+  자체 관리/즉시 조치 Event의 MISP 일치는 양성 외부 근거에서 제외한다.
+
+이는 MISP 등록과 workflow 기록이지 방화벽·RTBH 등 실제 차단 실행이 아니다.
+판정 이력, TI 조회, MISP 전송 성공·실패 이력은 detector Candidate JSON과
 분리된 감사 resource로 보존되고 Candidate 조회 시 합성된다. `FALSE_POSITIVE` 판정은 detector
 결과를 숨기거나 Allowlist에 자동 등록하지 않으며, 영구 억제는 별도 Allowlist 작업으로 수행한다.
 
@@ -100,7 +110,7 @@ MISP Event에 `ip-src` attribute를 쓰는 작업도 `CONFIRMED_C2` 판정 후 A
 | `C2HUNTER_ABUSEIPDB_API_KEY` | *(empty)* | AbuseIPDB v2 API key; empty disables provider |
 | `C2HUNTER_THREAT_INTEL_TIMEOUT_SECONDS` | `10` | Provider request timeout, 1–30 seconds |
 | `C2HUNTER_ABUSEIPDB_MAX_AGE_DAYS` | `90` | AbuseIPDB report lookback, 1–365 days |
-| `C2HUNTER_CANDIDATE_AUTO_ENRICHMENT_LIMIT` | `20` | Automatically enrich the highest-scoring N candidates per job; `0` disables automatic lookup |
+| `C2HUNTER_CANDIDATE_AUTO_ENRICHMENT_LIMIT` | `20` | Initial ordinary enrichment limit; `0` disables that path, not independently enabled MISP automation |
 | `C2HUNTER_CANDIDATE_AUTO_ENRICHMENT_WORKERS` | `4` | Bounded automatic lookup worker count, 1–16 |
 | `C2HUNTER_CANDIDATE_AUTO_ENRICHMENT_QUEUE_CAPACITY` | `200` | Global automatic lookups allowed in flight; overflow is recorded as failed without blocking analysis |
 | `C2HUNTER_MISP_URL` | *(empty)* | MISP base URL; empty disables lookup and export |
@@ -113,12 +123,20 @@ VirusTotal 악성/의심 수, AbuseIPDB confidence, provider coverage를 detecto
 보여준다. `외부 신호 없음`은 안전 판정이 아니며, 조회 중·부분 완료·실패는 정보 부족으로
 처리한다. 외부 TI 우선 정렬도 자동 verdict 또는 자동 Confirm을 수행하지 않는다.
 
+환경값은 저장된 Integration settings가 없을 때의 초기값이다. 이후에는 DB의 versioned 정책이
+우선하므로 ADMIN의 WebUI 또는 `PUT /api/v1/settings/integrations`로 변경한다.
+현재 Compose는 `C2HUNTER_CANDIDATE_AUTO_ENRICHMENT_*` 세 변수를 전달하지 않으므로
+초기 환경 override가 필요하면 별도 Compose environment 매핑도 추가해야 한다.
+일반 자동 조회를 끄려면 저장된 `candidate_auto_enrichment_enabled=false` 또는 limit=0을
+적용한다. 관리 자동 등록은 별도로 계속 실행되며, 즉시 조치 자동화는 일반 조회 switch/상한과
+독립적으로 전체 C2 후보를 조회 대상에 넣는다. 모두 중지하려면 두 자동화 switch도 끈다.
+
 운영 환경에서는 API 키를 `.env`, 이미지, Git에 저장하지 말고 secret manager에서 주입한다.
-외부 API quota에 맞게 자동 조회 제한과 worker 수를 조정하고, 자동 조회를 원하지 않으면
-`C2HUNTER_CANDIDATE_AUTO_ENRICHMENT_LIMIT=0`으로 설정한다. MISP 계정은 attribute 검색과
+외부 API quota에 맞게 저장된 조회 제한과 worker 수를 조정한다. MISP 계정은 attribute 검색과
 대상 Event에 attribute를 추가할 수 있는 최소 권한만 부여한다. MISP 전송은
 동일 Candidate IP/Event 조합의 성공 이력을 확인해 중복 호출을 막으며, false-positive 또는
-미판정 Candidate는 전송할 수 없다. 판정과 TI 조회는 ANALYST 이상, MISP 전송은 ADMIN만
+미판정 Candidate는 수동 전송할 수 없다. 위의 관리/즉시 조치 자동화는 별도 정책 경로다.
+판정과 TI 조회는 ANALYST 이상, 수동 MISP 전송은 ADMIN만
 호출할 수 있다. `C2HUNTER_MISP_VERIFY_TLS=false`는 신뢰 가능한 격리
 개발망 외에는 사용하지 않는다.
 

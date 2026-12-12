@@ -73,7 +73,7 @@ deployments. OIDC, SSO and MFA are not implemented; do not present them as avail
 
 ### Rate limiting
 
-The following legacy/domain endpoints are rate-limited per-process with fixed-window counters
+The following legacy/domain endpoints use per-process rolling-window request limits
 (`security.py`). Account login has separate bounded controls described in `authentication.md`:
 
 | Endpoint                 | Key        | Default limit  | Window   | Override env                          |

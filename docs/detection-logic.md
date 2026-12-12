@@ -120,11 +120,11 @@ DDoS/network 분석 및 공유 `analysis` 설정에는 이 옵션을 추가하�
 
 ## 2. 전처리
 
-1. **범위 제한**: job/dataset/time/sensor/protocol 조건으로 streaming query한다.
+1. **범위 제한**: job의 시간·센서 범위에서 저장한 Flow snapshot을 정규화하고 분석 조건으로 제한한다. 일반 C2 경로는 Flow 목록을 메모리에 구성하며 end-to-end streaming query가 아니다.
 2. **IP 역할 분류**: configurable internal CIDR에 포함된 endpoint를 내부로 본다. 사설·공인 대역 모두 허용한다. 양쪽/어느 쪽도 불명확하면 confidence를 낮추고 임의 추정하지 않는다.
 3. **방향 정규화**: sensor direction을 우선하며 `UNKNOWN`은 그대로 유지한다. 명령-공격 detector는 확정 방향만 강한 근거로 사용한다.
-4. **시계 보정**: heartbeat offset을 관찰 timestamp에 적용하고 기본 ±2초 tolerance를 사용한다. offset >2초 센서는 `DEGRADED`, 증거와 결과에 경고/신뢰도 저하를 표시한다.
-5. **중복 제거**: 5-tuple, IP ID, TCP seq, payload length/hash, timestamp bucket으로 canonical packet을 정한다. sensor observation은 별도 집합으로 보존한다.
+4. **시계 상태와 보정 경계**: heartbeat 시계 차이에 따른 센서 `DEGRADED` 평가는 구현되어 있다. 다만 일반 Controller/worker C2 분석 경로는 heartbeat offset을 detector context에 전달하지 않는다. 명시적 clock-offset context의 보정·경고를 일반 분석의 자동 보장으로 해석하지 않는다.
+5. **중복 제거 경계**: canonical packet과 sensor observation을 분리하는 `deduplicate_observations()` helper는 있으나 일반 Controller/worker C2 분석 경로에서 호출하지 않는다. 해당 경로의 packet-level deduplication은 보장하지 않는다.
 6. **후보 universe**: 내부↔외부 Flow의 외부 IP를 후보로 만든다. internal/allowlist 명시 제외 대상은 suppression 통계만 남긴다.
 7. **TCP 세션 gate**: TCP는 내부 endpoint의 `SYN && !ACK` 시작 또는 handshake/양방향 ACK·Payload로 성립한 세션만 일반 detector 입력에 포함한다. inbound SYN/ACK/NULL scan과 RST 응답만 존재하는 연결은 후보 입력에서 제외한다. 외부가 시작한 짧은 no-payload full-connect가 다수 내부 host로 확산되면 connect scan으로 추가 억제한다. 동일 5-tuple의 주기적 outbound SYN-only 재시도는 일반 C2 evidence와 분리해 통신 상태 evidence로 보존한다. 구버전 Flow처럼 TCP flag metadata가 없는 기록은 기본적으로 호환 모드로 유지한다.
 8. **time bucket/feature**: 외부 IP·내부 host·sensor·protocol/port별 count/bytes/size/fingerprint 시계열을 bounded bucket으로 집계한다.
@@ -135,8 +135,9 @@ DDoS/network 분석 및 공유 `analysis` 설정에는 이 옵션을 추가하�
 
 외부 IP별로 고유 내부 IP 수, 연결 수, 센서 수, 지속 시간, host당 평균 연결 수, 공통 port 비율, 공통 payload fingerprint 비율을 계산한다.
 
-- `minimum_distinct_clients` 미만은 점수를 주지 않거나 표본 부족 감점을 유발한다.
-- host 수는 포화형 정규화(`min(1, distinct/min_target)`)하고 반복·port/fingerprint 공통성과 지속 시간을 보조 계수로 사용한다.
+- `minimum_distinct_clients` 미만이면 이 detector는 Evidence를 생성하지 않는다.
+- 최소 고유 내부 host 수를 충족하면 기본 contribution 20을 부여한다. 반복·port/fingerprint
+  비율과 duration은 설명용 지표이며 현재 contribution 계수가 아니다.
 - 단일 host만 관찰되면 최대 -20 감점 대상이다.
 - DNS/NTP/CDN/cloud/업무 서버는 후처리 감점 또는 제외한다.
 
@@ -305,7 +306,9 @@ LIVE/HISTORICAL 생성과 PCAP 업로드의 C2 고급 설정에서 켜거나, �
 분석가가 `C2`로 라벨링한 Flow에서 승인한 Payload signature를 새 분석 시점에 snapshot해
 적용한다. protocol, direction, 외부 service port를 공통 guard로 사용한다.
 
-- 전체 Payload SHA-256이 같으면 `EXACT`: contribution 80, confidence 1.0, action `alert`.
+- Signature hash가 Flow의 첫 번째 또는 마지막 non-empty Payload SHA-256과 같으면
+  `EXACT`: contribution 80, confidence 1.0, action `alert`.
+  Evidence의 `matched_payload_position`에 `FIRST`/`LAST`를 기록한다. Structural 특징은 첫 Payload 기준이다.
   분석가가 확인한 동일 payload의 재관찰이므로 단일-host/표본 부족 감점을 적용하지 않는다.
 - exact가 아니어도 prefix hash 또는 64-bit SimHash, 길이, entropy 조건을 모두 만족하면
   `STRUCTURAL`: contribution 60, confidence 0.7, action `monitor`. 단일-host 감점은 유지한다.
@@ -323,29 +326,40 @@ Evidence metrics: window seconds, synchronized hosts, event count, repetition co
 
 ### 3.4 COMMAND_ATTACK_CORRELATION (최대 25)
 
-가장 강한 근거이며 확정된 방향성을 요구한다.
+명시적 `INBOUND`/`OUTBOUND` 방향을 사용하는 packet-count 상관 탐지다.
 
-1. 외부 후보→다수 내부 host의 작고 동기화된 `INBOUND` event를 command seed로 찾는다.
-2. seed 후 configurable 1~30초 창(요청 예 기본 10초)에서 같은 host의 `OUTBOUND` packet/PPS/bytes 증가를 계산한다.
-3. seed 이전 동등 길이의 baseline과 비교해 increase ratio를 산출한다(0 baseline은 최소 절대 packet/PPS 조건과 epsilon으로 처리).
-4. host 간 공통 attack target IP/port/protocol, packet size와 시작 시점 일치를 확인한다.
-5. 여러 센서에서 같은 시작을 관찰하면 confidence/contribution을 높인다.
+1. 같은 송신 후보의 `INBOUND` 관측이 최소 내부 host 수를 충족하면 가장 이른 시각을 seed로 사용한다.
+2. seed 후 고정 1~30초 안에 같은 host들이 후보 외의 목적지로 보낸 `OUTBOUND` 관측을 모은다.
+3. 가장 많은 관측 행을 가진 target IP/port/protocol 조합의 packet 수를 계산한다. Baseline은
+   seed 직전 30초 동안 같은 host들이 그 target IP로 보낸 packet 수다.
+4. `attack_packets / max(1, baseline_packets) >= 3`이고 target IP에 통신한 host 수가
+   최소 기준을 충족하면 기본 contribution 25를 부여한다.
 
-`UNKNOWN` 방향, 작은 표본, baseline 부재는 명시적 warning이며 높은 점수를 단독 부여하지 않는다. 관련 attack target을 별도 결과로 저장한다.
+`command_correlation_window_seconds`는 요청 schema에 있지만 현재 이 detector의 고정 창에는
+반영되지 않는다. 명령 크기·동기성, PPS/byte baseline, packet-size 유사성과 다중 센서 신뢰도
+보강은 현재 판정 조건이 아니며, baseline 부재 자체의 별도 warning/gate도 없다.
 
-Evidence metrics: command size/count, affected hosts, lag distribution, baseline/peak PPS, increase ratio, target/port/protocol, packet-size similarity, sensors.
+Evidence metrics: `command_size`, `affected_hosts`, `increase_ratio`, `attack_target`,
+`target_port`, `target_protocol`, `sample_count`.
 
 ### 3.5 LOW_VOLUME_PERSISTENCE_RARITY (최대 5)
 
-긴 duration, bucket당 1~소수 packet, 작은 bytes, 외부 IP 안정성, 전체 데이터셋 대비 목적지 희귀성을 결합한다. 희귀성은 `contacting_hosts/total_internal_hosts`와 destination frequency baseline을 함께 사용하여 작은 데이터셋의 왜곡을 경고한다.
+최소 내부 host 수, 관측 timestamp 범위 300초 이상, 관측 행당 평균 packet 수 10 이하를
+모두 충족하면 기본 5점을 부여한다. 설명용 `rarity`는 `1 / max(1, candidate_count)`이며,
+현재 contacting-host 모집단이나 destination-frequency baseline을 사용하지 않는다.
 
 ### 3.6 PROTOCOL_PAYLOAD_SIMILARITY (최대 10)
 
-여러 host에 걸쳐 destination port, TLS/client/server hello 및 certificate fingerprint, HTTP Host/URI 구조, DNS query pattern/TXT size, first payload hash, packet-size sequence, request/response ratio의 dominant cluster 비율을 계산한다. 원문 Payload 대신 hash/statistics를 사용한다. CDN처럼 IP는 같지만 Host/SNI가 다양한 경우 similarity가 낮아져 공통 목적지 단독 오탐을 억제한다.
+최소 내부 host 수를 충족한 외부 후보에서 `(protocol, 외부 service port, 첫 payload hash,
+TLS fingerprint, certificate fingerprint, domain, packet-size tuple)`의 dominant 비율을 계산한다.
+비율이 0.6 이상이고 고유 domain 수가 `max(3, host 수)` 이하이면 `10 × 비율`을 부여한다.
+HTTP URI 구조, DNS query/TXT 크기, request/response 비율은 현재 비교 특징에 포함하지 않는다.
 
 ### 3.7 MULTI_SENSOR_CONTEXT (최대 10)
 
-`destination_ip, destination_port, protocol, payload/tls fingerprint, dns_domain, time_bucket` 키를 조합해 독립 센서 관찰을 확인한다. 중복 제거된 logical packet count와 별개로 observation 집합을 사용한다. 동일 미러 패킷 하나가 두 센서에 보인 것만으로 강한 점수를 주지 않고, 각 센서의 distinct host/event pattern 재현을 요구한다. 기본 timestamp tolerance는 ±2초다.
+같은 외부 후보에 대해 최소 내부 host 수를 각각 관찰한 센서가 2개 이상이면 기본 10점을
+부여한다. 현재 fingerprint/domain/time-bucket 상관이나 ±2초 일치 검사는 수행하지 않는다.
+Timestamp tolerance는 설명용 metric이며 독립 관찰이나 mirror dedup을 입증하는 gate가 아니다.
 
 ### 3.8 ML_POPULATION_ANOMALY (기본 비활성, 최대 5)
 
@@ -407,7 +421,7 @@ Packet evidence에서만 peak bucket을 계산하고 집계 Flow는 duration 기
 | 내부 업무 서버 | 최대 -40 (TBD, 아직 구현되지 않음) |
 | 단일 내부 host | 최대 -20 (`SINGLE_HOST_BEACON`은 -10, analyst exact는 미적용) |
 | 표본 부족 | 최대 -20 |
-| 대용량 endpoint (byte/packet threshold 초과) | 최대 -30 (`HIGH_VOLUME`) |
+| 대용량 endpoint (byte/packet threshold 이상) | 기본 -30, `high_volume_penalty`로 0~100 설정 (`HIGH_VOLUME`); analyst EXACT 제외 |
 | 대용량 TCP session (양방향 5-tuple + idle timeout) | 기본 LOW 상한 20 (`HIGH_VOLUME_TCP_SESSION`) |
 
 기본값은 `score = clamp(0, 100, sum(capped contributions) + sum(adjustments))`로 계산한다. 실행별 detector weight는 type별 기본 cap을 적용한 contribution에 곱하고 최대 `2 × cap`까지 허용하므로, `0.0–1.0` 감쇠뿐 아니라 `1.0–2.0` 증폭도 유효하다. 최종 점수는 항상 100으로 clamp하며 weight와 조정 점수를 run에 snapshot한다.
@@ -417,7 +431,7 @@ Packet evidence에서만 peak bucket을 계산하고 집계 Flow는 duration 기
 TCP 대용량 판정은 센서별 내부 endpoint와 외부 후보 endpoint의 동일 양방향 5-tuple을
 기본 60초의 configurable idle timeout으로 sessionize한다. 같은 5-tuple도 idle timeout을 넘겨
 재사용하면 별도 session으로 분리된다. 집계 Flow에 완전한 FIN 정보가 없어 모든 TCP 종료 경계를
-복원하지는 못한다. 기본 임계값은 session당 50 MiB 또는 100,000 packet이며 둘 중 하나를 넘으면
+복원하지는 못한다. 기본 임계값은 session당 50 MiB 또는 100,000 packet이며 어느 한 임계값 이상이면
 기존 감점 적용 후 점수를 20 이하로 제한한다. 각 임계값을 `0`으로 설정하면 해당 조건을
 비활성화할 수 있다. 분석가가 payload signature를 `EXACT`로 확인한 경우에는 이 상한보다
 명시적 확인을 우선한다.

@@ -50,7 +50,8 @@ Run 생성 요청에 `"discovery_mode":"shadow"`를 추가한다. 기본값 `leg
 shadow assessment는 `discovery_origin`, nullable `behavior_anomaly_score`를 추가한다.
 행동 근거와 정상 예약 통신이라는 대안, 기준선/관측 한계는 저장된 evidence bundle에
 포함된다. 행동 이상도, 기존 규칙 점수, 모델 신뢰도는 서로 다르며 보정된 악성 확률이 아니다.
-같은 멱등 키로 선택 모드나 후보 한도를 바꾸면 `AI_RUN_NOT_ALLOWED`로 거절한다.
+같은 멱등 키로 선택 모드를 바꾸면 `AI_RUN_NOT_ALLOWED`로 거절한다. 후보 한도 변경은
+shadow 요청에서 거절하며, legacy 모드의 후보 한도만 바꾼 재요청은 기존 Run을 반환한다.
 
 `GET /ai-capabilities`로 제공자/모델/전송 대상을 확인한다. 원격으로 분류된 C2 모델에도
 `allow_remote=true`가 필요하며 미동의 요청은 `AI_REMOTE_CONSENT_REQUIRED` (409)로
@@ -122,8 +123,9 @@ absence does not identify the cause of a historical failure.
 ```
 
 This example is produced by the deterministic test transport returning `{}` twice.
-`type` is one of `JSON_PARSE`, `SCHEMA`, `INVALID_CITATION`, `LANGUAGE`. Citation
-validation rejects unknown or duplicate issue IDs. Language validation checks the
+`type` is one of `JSON_PARSE`, `SCHEMA`, `INVALID_CITATION`,
+`INVALID_NUMERIC_REFERENCE`, `LANGUAGE`. Citation validation rejects unknown or
+duplicate issue IDs. Language validation checks the
 response's `ko`/`en` language tag against the requested tag, not natural-language
 identification of every prose field. The same authoritative validator runs inside
 the gateway repair boundary and again before service publication; the latter never

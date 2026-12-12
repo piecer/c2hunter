@@ -31,10 +31,11 @@ Controller API (FastAPI)
   ├── Security middleware — account sessions/CSRF, RBAC, rate limiting
   ├── Observability middleware — request IDs, Prometheus metrics
   ├── PostgreSQL: 사용자/센서/작업/후보/감사/정책
-  ├── Redis: Celery broker/cache
-  ├── ClickHouse: Flow/프로토콜 이벤트/관찰
+  ├── Redis: analysis job/result list queue와 processing lease
+  ├── ClickHouse: flow_records(JSON data) + flow_batch_ledger
   ├── MinIO: 회전 PCAP/후보 export/분석 산출물
-  ├── Celery Analysis Worker — ingestion/detector/scoring/analysis retention
+  ├── Analysis Worker (c2hunter_worker) — 저장된 job snapshot의 detector/scoring
+  ├── PCAP Offset Index Worker — structural/posting derived-data queue
   └── Dedicated PCAP Export Worker
        ├── PostgreSQL durable export queue + lease/retry/recovery
        ├── snapshot-bound scan/filter/serialize
@@ -101,25 +102,28 @@ identity. Controller-to-sensor inbound connections are not required.
 - HTTPS `X-Sensor-Token` identity 검증, 등록/heartbeat/기능 협상(ADR-0003)
 - 센서/그룹/태그/활성 상태 관리와 원격 작업 명령 발행
 - `/api/v1` REST, OpenAPI, pagination/filtering/sorting
-- 분석 요청 idempotency, 상태 머신, 권한(ADMIN/ANALYST/VIEWER/SENSOR)
+- 분석 요청 idempotency, 상태 머신, 사람 권한(ADMIN/ANALYST/VIEWER)과 별도 sensor credential
 - 감사 로그, 구조화 오류, health/readiness/metrics
-- 저장소 접근 조정 및 signed download URL 발급
+- 저장소 접근 조정 및 인증된 Controller-mediated download
 
 Controller가 센서에 직접 inbound 접속하지 않는다. 센서는
 `GET /api/v1/sensors/{sensor_id}/agent-config`로 desired configuration과 `capture_jobs`를
 polling하고 heartbeat 및 batch/segment 업로드로 관측 상태와 결과를 보고한다.
 
-### 3.3 Ingestion (`analysis/pipeline/`)
+### 3.3 Ingestion (`controller/.../storage.py`)
 
-- batch ID를 PostgreSQL ingest ledger에서 원자적으로 claim해 중복 재전송을 무해화한다.
-- batch schema/version/checksum 검증 후 ClickHouse에 chunk insert한다.
-- packet fingerprint 중복 제거 시 논리 packet/flow count는 한 번만 반영하되 모든 `sensor_observation`을 보존한다.
-- 저장 성공 후 ACK하며, 실패 시 ACK하지 않아 센서 재전송이 가능하다.
-- 작업별 ingest watermark와 누락/손실량을 기록한다.
+- Sensor 인증과 Flow batch 요청 validation 뒤 `FlowStore.ingest_batch()`로 전달한다.
+- ClickHouse 경로는 `(sensor_id,batch_id)`를 `flow_batch_ledger`에서 조회하고,
+  새 batch의 `flow_records`를 JSONEachRow로 insert한 뒤 ledger를 기록한다.
+  PostgreSQL의 원자적 ingest claim이나 두 ClickHouse insert의 단일 transaction은 아니다.
+- 성공 응답으로 ACK하며 sensor 재전송 시 기존 ledger의 record count를 반환한다.
+- 일반 C2 분석은 저장된 Flow snapshot을 사용한다. 별도 packet dedup helper가 있지만
+  이 ingestion/Controller/worker 경로에서 packet-level canonical dedup을 수행하지 않는다.
 
 ### 3.4 Analysis Worker (`analysis/`)
 
-- `AnalysisContext`는 job, time range, selected sensors, internal CIDRs, profile, thresholds, clock offsets, allowlist snapshot 및 chunked query interface를 제공한다.
+- `AnalysisContext`는 정규화된 Flow 목록, 내부 CIDR, threshold/분석 옵션과 시각을 제공한다.
+  일반 C2 경로는 heartbeat clock offset을 context에 주입하지 않으며 chunked query API가 아니다.
 - 각 detector는 `Detector.analyze(context) -> Iterable[Evidence]` 공통 계약을 구현한다.
 - detector는 증거만 산출하고 최종 합산은 scoring 모듈이 수행한다.
 - candidate IP 단위로 증거를 합산·감점하고 0~100 clamp 및 severity를 계산한다.
@@ -206,11 +210,15 @@ CREATED → WAITING_FOR_SENSOR → CAPTURING → UPLOADING → INGESTING → ANA
 
 ## 6. 신뢰성·성능
 
-- Flow batch는 bounded 크기이며 ClickHouse bulk insert와 Polars lazy/streaming query를 사용한다.
-- detector는 외부 IP/time bucket 파티션 단위로 처리하고 전체 패킷 materialization을 금지한다.
+- Flow batch는 bounded 크기로 ClickHouse에 insert한다. 현재 snapshot 조회는 시간/센서
+  predicate와 ClickHouse 메모리·thread 한도를 적용하지만 응답을 읽어 Python tuple로 만든다.
+  일반 C2 detector도 Flow 목록을 사용하므로 Polars 또는 end-to-end streaming 구현으로 표현하지 않는다.
 - 100만 패킷 benchmark는 wall time, peak RSS, 각 단계 처리량을 JSON/Markdown에 기록한다. 목표는 180초, Controller peak RSS < 8GB, OOM/데이터 손실 없음은 필수다.
 - 센서 100,000 PPS/drop ≤1%는 목표치로 측정·기록한다.
-- Celery task는 `acks_late`, bounded retry/backoff와 DB idempotency key를 사용해 worker/Redis/Controller 재시작을 견딘다.
+- 현재 분석 worker는 Celery가 아니라 Redis list 기반 `RedisQueue`를 사용한다.
+  processing lease 만료 작업을 재전달하고 결과 enqueue와 입력 ACK를 Redis Lua로 묶는다.
+  Controller도 결과 claim/lease/recovery/ACK를 소유한다. 이를 exactly-once 실행이나
+  Celery `acks_late` 설정으로 설명하지 않는다. ADR-0001의 Celery 선택은 과거 설계 기록이다.
 - 대용량 job-flow payload와 signature snapshot은 compact metadata와 별도 저장하고 queue에는 reference만 전달한다. 상태 전환, 이력 조회, 완료된 UI 화면은 이를 재직렬화하거나 반복 polling하지 않는다.
 - readiness는 PostgreSQL/Redis/ClickHouse/MinIO 연결을 검사하고 health는 프로세스 생존만 검사한다.
 - cleanup은 작은 page 단위로 삭제하고 참조 PCAP 만료를 결과에 반영한다.
