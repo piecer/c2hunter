@@ -4,6 +4,7 @@ import ast
 import hashlib
 import io
 import ipaddress
+import os
 import struct
 import subprocess
 from datetime import UTC, datetime
@@ -486,28 +487,89 @@ def test_openapi_and_public_sensor_export_responses_hide_posting_internals() -> 
         assert internal_fields.isdisjoint(_walk_mapping_keys(public_document))
 
 
-def test_all_tracked_production_export_modules_have_no_direct_posting_storage_dependency() -> None:
-    repository_root = Path(__file__).parents[2]
-    tracked = (
-        subprocess.run(
-            ["git", "ls-files", "-z"],
-            cwd=repository_root,
-            check=True,
-            capture_output=True,
-        )
-        .stdout.decode()
-        .split("\0")
-    )
-    export_modules = [
-        repository_root / name
-        for name in tracked
-        if name
-        and name.startswith(("controller/src/", "analysis/src/"))
-        and Path(name).name.startswith("pcap_export")
-        and name.endswith(".py")
-    ]
-    assert export_modules
+def test_export_guard_checks_new_modules_before_and_after_staging(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, env={}, check=True)
+    module = tmp_path / "controller/src/example/pcap_export_download.py"
+    module.parent.mkdir(parents=True)
+    module.write_text("source.seek(0)\n")
+    expected = [f"{module.relative_to(tmp_path)}:1:call:seek"]
+    assert _export_storage_violations(tmp_path) == expected
+    subprocess.run(["git", "add", "--", str(module)], cwd=tmp_path, env={}, check=True)
+    assert _export_storage_violations(tmp_path) == expected
 
+
+def test_export_guard_rejects_unreadable_untracked_directory(tmp_path: Path) -> None:
+    if os.name == "nt" or os.geteuid() == 0:
+        pytest.skip("Permission control requires an unprivileged POSIX process")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, env={}, check=True)
+    blocked = tmp_path / "controller/src/blocked"
+    blocked.mkdir(parents=True)
+    (blocked.parent / "pcap_export.py").touch()
+    (blocked / "pcap_export_download.py").write_text("source.seek(0)\n")
+    mode = blocked.stat().st_mode
+    blocked.chmod(0)
+    try:
+        with pytest.raises(AssertionError, match="incomplete source inventory"):
+            _export_storage_violations(tmp_path)
+    finally:
+        blocked.chmod(mode)
+
+
+@pytest.mark.parametrize("directory", ["controller/src/linked", "controller/src"])
+def test_export_guard_rejects_directory_symlink(tmp_path: Path, directory: str) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, env={}, check=True)
+    src = tmp_path / "analysis/src"
+    src.mkdir(parents=True)
+    (src / "pcap_export.py").touch()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "pcap_export_download.py").write_text("source.seek(0)\n")
+    link = tmp_path / directory
+    link.parent.mkdir(parents=True)
+    link.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(AssertionError, match=f"linked.*{directory}"):
+        _export_storage_violations(tmp_path)
+
+
+def test_all_tracked_production_export_modules_have_no_direct_posting_storage_dependency() -> None:
+    assert _export_storage_violations(Path(__file__).parents[2]) == []
+
+
+def _export_modules(repository_root: Path) -> list[Path]:
+    def reject_links(path: Path) -> None:
+        component = repository_root
+        for part in path.relative_to(repository_root).parts:
+            component /= part
+            assert not component.is_symlink(), f"linked source path: {component}"
+
+    # A trailing-slash pathspec can omit a symlink at the source root itself.
+    roots = ("controller/src/", "analysis/src/")
+    for root in roots:
+        reject_links(repository_root / root)
+
+    # Include new export modules while they are still untracked in local verification.
+    listing = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *roots],
+        cwd=repository_root,
+        env={},
+        check=True,
+        capture_output=True,
+    )
+    # Git can warn about unreadable directories while exiting successfully.
+    assert not listing.stderr, f"incomplete source inventory: {listing.stderr!r}"
+    export_modules = []
+    for name in listing.stdout.decode().split("\0"):
+        if not name.startswith(roots):
+            continue
+        path = repository_root / name
+        reject_links(path)
+        if path.name.startswith("pcap_export") and name.endswith(".py"):
+            export_modules.append(path)
+    assert export_modules
+    return export_modules
+
+
+def _export_storage_violations(repository_root: Path) -> list[str]:
     forbidden_modules = {
         "c2hunter_analysis.pcap_postings",
         "c2hunter_controller.pcap_offset_index",
@@ -527,7 +589,7 @@ def test_all_tracked_production_export_modules_have_no_direct_posting_storage_de
         "structural_packet_range",
     }
     violations: list[str] = []
-    for path in export_modules:
+    for path in _export_modules(repository_root):
         tree = ast.parse(path.read_text(), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -573,4 +635,4 @@ def test_all_tracked_production_export_modules_have_no_direct_posting_storage_de
                         f"{path.relative_to(repository_root)}:{node.lineno}:range-header"
                     )
 
-    assert violations == []
+    return violations

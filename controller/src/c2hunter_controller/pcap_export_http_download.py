@@ -14,6 +14,7 @@ from fastapi import Request
 from fastapi.responses import Response, StreamingResponse
 
 from .api_errors import ApiError
+from .capture_sink import staged_capture_readback
 from .config import Settings
 from .pcap_export_http_access import ExportAccess, not_found, storage_error
 from .repositories import ArtifactMissingError, ArtifactStorageError
@@ -132,8 +133,6 @@ def _copy_source(
 def _verify_staged(
     spool: tempfile.SpooledTemporaryFile[bytes], expected_size: int, expected_digest: str
 ) -> None:
-    spool.flush()
-    spool.seek(0)
     staged_digest = hashlib.sha256()
     staged_size = 0
     while True:
@@ -153,7 +152,6 @@ def _verify_staged(
         staged_digest.hexdigest(), expected_digest
     ):
         raise _integrity_error()
-    spool.seek(0)
 
 
 def _stage_download(
@@ -171,7 +169,8 @@ def _stage_download(
             dir=config.pcap_download_spool_directory,
         )
         expected_size, expected_digest = _copy_source(stream, spool, metadata)
-        _verify_staged(spool, expected_size, expected_digest)
+        with staged_capture_readback(spool) as staged:
+            _verify_staged(staged, expected_size, expected_digest)
     except Exception as exc:
         if spool is not None:
             close_spool_quietly(spool)
