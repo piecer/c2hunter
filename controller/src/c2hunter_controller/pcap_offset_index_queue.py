@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import secrets
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -175,8 +176,15 @@ def _put(repository: Any, task: LiveIndexTask) -> None:
         _tasks(repository)[task.spec.source_id] = task
 
 
+def _queue_write(repository: Any) -> AbstractContextManager[object]:
+    if not hasattr(repository, "connection"):
+        return nullcontext()
+    scope: AbstractContextManager[object] = repository._sqlite_write(batch=True)
+    return scope
+
+
 def admit(repository: Any, source_id: str, *, capacity: int, max_attempts: int) -> IndexAdmission:
-    with repository._lock:
+    with repository._lock, _queue_write(repository):
         existing = get_task(repository, source_id)
         if existing is not None:
             return IndexAdmission.COALESCED
@@ -194,8 +202,6 @@ def admit(repository: Any, source_id: str, *, capacity: int, max_attempts: int) 
         )
         if int(active) >= capacity:
             _mark_intent(repository, source_id, "DEFERRED")
-            if hasattr(repository, "connection"):
-                repository.connection.commit()
             return IndexAdmission.DEFERRED
         now = datetime.now(UTC)
         _put(
@@ -213,13 +219,11 @@ def admit(repository: Any, source_id: str, *, capacity: int, max_attempts: int) 
             ),
         )
         _mark_intent(repository, source_id, "PENDING")
-        if hasattr(repository, "connection"):
-            repository.connection.commit()
         return IndexAdmission.QUEUED
 
 
 def claim(repository: Any, *, now: datetime, lease_seconds: int) -> LiveIndexTask | None:
-    with repository._lock:
+    with repository._lock, _queue_write(repository):
         if hasattr(repository, "connection"):
             rows = repository.connection.execute(
                 "SELECT data FROM pcap_offset_index_jobs "
@@ -248,8 +252,6 @@ def claim(repository: Any, *, now: datetime, lease_seconds: int) -> LiveIndexTas
             updated_at=now,
         )
         _put(repository, claimed)
-        if hasattr(repository, "connection"):
-            repository.connection.commit()
         return claimed
 
 
@@ -262,7 +264,7 @@ def heartbeat(
     now: datetime,
     lease_seconds: int,
 ) -> bool:
-    with repository._lock:
+    with repository._lock, _queue_write(repository):
         task = get_task(repository, source_id)
         if (
             task is None
@@ -277,8 +279,6 @@ def heartbeat(
             repository,
             replace(task, lease_expires_at=now + timedelta(seconds=lease_seconds), updated_at=now),
         )
-        if hasattr(repository, "connection"):
-            repository.connection.commit()
         return True
 
 
@@ -290,7 +290,7 @@ def complete(
     lease_token: str,
     now: datetime | None = None,
 ) -> bool:
-    with repository._lock:
+    with repository._lock, _queue_write(repository):
         current = now or datetime.now(UTC)
         task = get_task(repository, source_id)
         if (
@@ -313,8 +313,6 @@ def complete(
             ),
         )
         _mark_intent(repository, source_id, "COMPLETED")
-        if hasattr(repository, "connection"):
-            repository.connection.commit()
         return True
 
 
@@ -329,7 +327,7 @@ def fail(
     now: datetime,
     retry_base_seconds: int,
 ) -> bool:
-    with repository._lock:
+    with repository._lock, _queue_write(repository):
         task = get_task(repository, source_id)
         if (
             task is None
@@ -355,13 +353,11 @@ def fail(
         )
         _put(repository, updated)
         _mark_intent(repository, source_id, "PENDING" if retry else "FAILED")
-        if hasattr(repository, "connection"):
-            repository.connection.commit()
         return True
 
 
 def recover(repository: Any, *, now: datetime) -> int:
-    with repository._lock:
+    with repository._lock, _queue_write(repository):
         if hasattr(repository, "connection"):
             rows = repository.connection.execute(
                 "SELECT data FROM pcap_offset_index_jobs WHERE status='RUNNING'"
@@ -394,8 +390,6 @@ def recover(repository: Any, *, now: datetime) -> int:
                 repository, task.spec.source_id, "PENDING" if status == "QUEUED" else "FAILED"
             )
             recovered += 1
-        if hasattr(repository, "connection"):
-            repository.connection.commit()
         return recovered
 
 
@@ -419,7 +413,7 @@ def queue_depth(repository: Any) -> dict[str, int]:
 def cleanup_terminal(repository: Any, *, before: datetime, limit: int) -> int:
     if limit <= 0:
         raise ValueError("terminal cleanup limit must be positive")
-    with repository._lock:
+    with repository._lock, _queue_write(repository):
         if hasattr(repository, "connection"):
             rows = repository.connection.execute(
                 "SELECT source_id,data FROM pcap_offset_index_jobs "
@@ -439,7 +433,6 @@ def cleanup_terminal(repository: Any, *, before: datetime, limit: int) -> int:
                 "AND status IN ('COMPLETED','FAILED')",
                 [(source_id,) for source_id, _task in selected],
             )
-            repository.connection.commit()
         else:
             selected = sorted(
                 (
