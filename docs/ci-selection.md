@@ -47,8 +47,10 @@ per PostgreSQL test. Blob-store doubles do not test an object storage service.
 The gate runs the candidate result, candidate workflow and detector preset
 PostgreSQL suites, the PostgreSQL result-publication case and the repository
 contract file. It checks native connections and isolated schema identities,
-excluding protocol-only tests from native counts. Both signature contracts
-must pass on memory, SQLite and PostgreSQL with the matching adapter. The
+excluding protocol-only tests from native counts. Signature storage and HTTP
+deletion, sensor replacement and group isolation, integration settings version
+conflicts, flow label ordering and reassignment, and allowlist replacement and
+deletion must pass on memory, SQLite and PostgreSQL with the matching adapter. The
 launcher pins required test IDs (including native parameter combinations and
 SQLite transaction ownership for saves, deletes and deletion after a failed
 PATCH), not just per-suite counts. New cases in the

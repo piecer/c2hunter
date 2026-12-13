@@ -160,7 +160,14 @@ PUBLICATION = (
 CONTRACTS = "tests/test_repository_contracts.py"
 ADAPTERS = {
     f"{CONTRACTS}::{case}[{backend}]": backend
-    for case in ("test_signature_round_trip", "test_signature_delete_http")
+    for case in (
+        "test_signature_round_trip",
+        "test_signature_delete_http",
+        "test_sensor_replacement_and_group_isolation",
+        "test_integration_settings_conflict_and_reuse",
+        "test_flow_label_order_and_reassignment",
+        "test_allowlist_replacement_and_delete",
+    )
     for backend in ("memory", "sqlite", "postgres")
 }
 ADAPTERS[PUBLICATION] = "postgres"
