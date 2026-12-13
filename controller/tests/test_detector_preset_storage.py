@@ -7,6 +7,7 @@ import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -174,7 +175,7 @@ def test_sqlite_missing_preset_does_not_finish_existing_transaction(tmp_path, op
         repo.close()
 
 
-def test_sqlite_delete_failure_keeps_legacy_caller_cleanup(tmp_path):
+def test_sqlite_delete_failure_releases_writer(tmp_path: Path) -> None:
     repo = SQLiteRepository(tmp_path / "delete.sqlite")
     try:
         repo.save_detector_weight_preset(preset("first"))
@@ -184,10 +185,11 @@ def test_sqlite_delete_failure_keeps_legacy_caller_cleanup(tmp_path):
         )
         with pytest.raises(sqlite3.IntegrityError, match="delete rejected"):
             repo.delete_detector_weight_preset("first")
-        # Delete intentionally has no new try/rollback wrapper in this extraction.
-        assert repo.connection.in_transaction
+        assert not repo.connection.in_transaction
         assert raw_presets(tmp_path / "delete.sqlite")
-        repo.connection.rollback()
+        repo.connection.execute("DROP TRIGGER reject_delete")
+        assert repo.delete_detector_weight_preset("first")
+        assert not raw_presets(tmp_path / "delete.sqlite")
     finally:
         repo.close()
 

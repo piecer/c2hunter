@@ -340,12 +340,12 @@ def sqlite_list_candidate_ti_lookups(
 def sqlite_claim_candidate_misp_action(
     repository: SQLiteRepository, action: dict[str, Any]
 ) -> bool:
-    cursor = repository.connection.execute(
-        "INSERT INTO objects(kind,id,data) VALUES('candidate-misp-action',?,?) "
-        "ON CONFLICT(kind,id) DO NOTHING",
-        (action["id"], repository._serialize(action)),
-    )
-    repository.connection.commit()
+    with repository._sqlite_write():
+        cursor = repository.connection.execute(
+            "INSERT INTO objects(kind,id,data) VALUES('candidate-misp-action',?,?) "
+            "ON CONFLICT(kind,id) DO NOTHING",
+            (action["id"], repository._serialize(action)),
+        )
     return cursor.rowcount > 0
 
 

@@ -479,7 +479,7 @@ def test_sqlite_update_error_identity_and_precommit_return_copy(tmp_path, monkey
         repository.close()
 
 
-def test_sqlite_claim_failure_retains_caller_cleanup(tmp_path):
+def test_sqlite_claim_failure_releases_writer(tmp_path: Path) -> None:
     path = tmp_path / "claim.db"
     repository = SQLiteRepository(path)
     try:
@@ -495,8 +495,7 @@ def test_sqlite_claim_failure_retains_caller_cleanup(tmp_path):
             assert observer.execute(
                 "SELECT COUNT(*) FROM objects WHERE kind='candidate-misp-action'"
             ).fetchone() == (0,)
-        assert repository.connection.in_transaction
-        repository.connection.rollback()  # Explicit legacy caller responsibility.
+        assert not repository.connection.in_transaction
         repository.connection.execute("DROP TRIGGER reject_claim")
         with ThreadPoolExecutor(max_workers=1) as executor:
             assert executor.submit(repository.claim_candidate_misp_action, action).result(5)

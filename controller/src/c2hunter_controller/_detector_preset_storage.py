@@ -128,10 +128,10 @@ def sqlite_update(
 
 
 def sqlite_delete(repository: SQLiteRepository, preset_id: str) -> bool:
-    cursor = repository.connection.execute(
-        "DELETE FROM objects WHERE kind='detector_weight_preset' AND id=?", (preset_id,)
-    )
-    repository.connection.commit()
+    with repository._sqlite_write():
+        cursor = repository.connection.execute(
+            "DELETE FROM objects WHERE kind='detector_weight_preset' AND id=?", (preset_id,)
+        )
     return cursor.rowcount > 0
 
 

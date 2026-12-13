@@ -12,7 +12,7 @@ from typing import Protocol
 
 from c2hunter_analysis.pcap_export import ExportPacket
 
-from .repositories import CaptureSource
+from .capture_source import CaptureSource
 
 logger = logging.getLogger(__name__)
 
