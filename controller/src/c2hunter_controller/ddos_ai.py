@@ -179,60 +179,46 @@ def _metric_value(value: Any) -> str | int | float | bool | None | list[str]:
     raise ValueError("invalid DDoS report metric")
 
 
-def build_ddos_input(report: Any, language: str = "ko") -> dict[str, Any]:
-    if language not in {"ko", "en"}:
-        raise ValueError("language must be ko or en")
-    if not isinstance(report, dict) or report.get("version") not in {
-        "ddos-attack-report-v1",
-        "ddos-attack-report-v2",
-        "ddos-attack-report-v3",
-        "ddos-attack-report-v4",
-    }:
-        raise ValueError("completed DDoS attack report required")
-    source = report.get("summary")
-    findings = report.get("findings")
-    if not isinstance(source, dict) or not isinstance(findings, list):
-        raise ValueError("invalid DDoS report")
-    expected_catalog = report["version"].replace("attack-report", "taxonomy")
-    if report.get("catalog_version") != expected_catalog:
-        raise ValueError("invalid DDoS report version pair")
-    if report["version"] in {
-        "ddos-attack-report-v2",
-        "ddos-attack-report-v3",
-        "ddos-attack-report-v4",
-    }:
-        for finding in findings:
-            if (
-                not isinstance(finding, dict)
-                or not isinstance(finding.get("classification"), dict)
-                or not isinstance(finding.get("common_patterns"), list)
-                or not finding["common_patterns"]
-                or not isinstance(finding.get("signature_candidates"), list)
-                or not finding["signature_candidates"]
-            ):
-                raise ValueError("invalid DDoS report v2 projection fields")
-    if report["version"] == "ddos-attack-report-v4":
-        if "normal_reference" not in report or len(findings) > 100:
-            raise ValueError("invalid DDoS report signature context")
-        context = SignatureReportContext(
-            cast(int, source.get("evaluated_records")),
-            cast(int, source.get("packet_count")),
-            report["normal_reference"],
-        )
-        for finding in findings:
-            target = finding.get("target")
-            if not isinstance(target, dict) or len(finding["signature_candidates"]) > 4:
-                raise ValueError("invalid DDoS finding context")
-            for value in finding["signature_candidates"]:
-                signature = DDoSSignatureCandidateV4.model_validate(value)
-                context.accept(
-                    signature.evaluation,
-                    target_ip=cast(str, target.get("ip")),
-                    target_port=target.get("port"),
-                    role=finding.get("attack_role"),
-                    attack_type=finding.get("attack_type"),
-                    protocol=finding.get("protocol"),
-                )
+def _validate_projection_fields(findings: list[Any]) -> None:
+    for finding in findings:
+        if (
+            not isinstance(finding, dict)
+            or not isinstance(finding.get("classification"), dict)
+            or not isinstance(finding.get("common_patterns"), list)
+            or not finding["common_patterns"]
+            or not isinstance(finding.get("signature_candidates"), list)
+            or not finding["signature_candidates"]
+        ):
+            raise ValueError("invalid DDoS report v2 projection fields")
+
+
+def _validate_signature_context(
+    report: dict[str, Any], source: dict[str, Any], findings: list[Any]
+) -> None:
+    if "normal_reference" not in report or len(findings) > 100:
+        raise ValueError("invalid DDoS report signature context")
+    context = SignatureReportContext(
+        cast(int, source.get("evaluated_records")),
+        cast(int, source.get("packet_count")),
+        report["normal_reference"],
+    )
+    for finding in findings:
+        target = finding.get("target")
+        if not isinstance(target, dict) or len(finding["signature_candidates"]) > 4:
+            raise ValueError("invalid DDoS finding context")
+        for value in finding["signature_candidates"]:
+            signature = DDoSSignatureCandidateV4.model_validate(value)
+            context.accept(
+                signature.evaluation,
+                target_ip=cast(str, target.get("ip")),
+                target_port=target.get("port"),
+                role=finding.get("attack_role"),
+                attack_type=finding.get("attack_type"),
+                protocol=finding.get("protocol"),
+            )
+
+
+def _project_summary(report: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
     if report.get("verdict") not in {
         "attack_likely",
         "suspicious_traffic",
@@ -258,6 +244,115 @@ def build_ddos_input(report: Any, language: str = "ko") -> dict[str, Any]:
         if value is not None and not isinstance(value, str):
             raise ValueError("invalid DDoS report summary code")
         summary[key] = value
+    return summary
+
+
+def _project_patterns(report: dict[str, Any], finding: dict[str, Any]) -> dict[str, Any]:
+    classification = finding.get("classification")
+    patterns = finding.get("common_patterns", [])
+    signatures = finding.get("signature_candidates", [])
+    if not isinstance(patterns, list) or not isinstance(signatures, list):
+        raise ValueError("invalid DDoS pattern data")
+    try:
+        projected_classification = (
+            (
+                DDoSClassificationV3
+                if report["version"] in {"ddos-attack-report-v3", "ddos-attack-report-v4"}
+                else DDoSClassification
+            )
+            .model_validate(classification)
+            .model_dump(mode="json")
+            if classification is not None
+            else None
+        )
+        projected_patterns = [
+            DDoSCommonPattern.model_validate(pattern).model_dump(mode="json")
+            for pattern in patterns[:4]
+        ]
+        projected_signatures = [
+            (
+                DDoSSignatureCandidateV4
+                if report["version"] == "ddos-attack-report-v4"
+                else DDoSSignatureCandidate
+            )
+            .model_validate(signature)
+            .model_dump(mode="json")
+            for signature in signatures[:4]
+        ]
+    except ValidationError as error:
+        raise ValueError("invalid DDoS classification or pattern data") from error
+    return {
+        "classification": projected_classification,
+        "common_patterns": projected_patterns,
+        "signature_candidates": projected_signatures,
+    }
+
+
+def _project_finding(
+    report: dict[str, Any], finding: dict[str, Any], identity: str
+) -> dict[str, Any]:
+    target = finding.get("target")
+    metrics = finding.get("metrics")
+    if not isinstance(target, dict) or not isinstance(metrics, dict):
+        raise ValueError("invalid DDoS finding facts")
+    ip = target.get("ip")
+    port = target.get("port")
+    if (
+        not isinstance(ip, str)
+        or len(ip) > 45
+        or (port is not None and (type(port) is not int or not 0 <= port <= 65535))
+    ):
+        raise ValueError("invalid DDoS finding target")
+    projected_metrics = {
+        key: _metric_value(value) for key, value in metrics.items() if key in METRIC_NAMES
+    }
+    patterns = _project_patterns(report, finding)
+    return {
+        "id": identity,
+        "attack_type": finding.get("attack_type"),
+        "attack_role": finding.get("attack_role"),
+        "target": {"ip": ip, "port": port},
+        "protocol": finding.get("protocol"),
+        "objective": finding.get("objective"),
+        "likelihood": finding.get("likelihood"),
+        "severity": finding.get("severity"),
+        "confidence": finding.get("confidence"),
+        "first_seen": finding.get("first_seen"),
+        "last_seen": finding.get("last_seen"),
+        "metrics": projected_metrics,
+        "evidence_codes": _bounded_codes(finding.get("evidence_codes"), 8),
+        "uncertainty_codes": _bounded_codes(finding.get("uncertainty_codes"), 8),
+        "recommendation_codes": _bounded_codes(finding.get("recommendation_codes"), 8),
+        **patterns,
+    }
+
+
+def build_ddos_input(report: Any, language: str = "ko") -> dict[str, Any]:
+    if language not in {"ko", "en"}:
+        raise ValueError("language must be ko or en")
+    if not isinstance(report, dict) or report.get("version") not in {
+        "ddos-attack-report-v1",
+        "ddos-attack-report-v2",
+        "ddos-attack-report-v3",
+        "ddos-attack-report-v4",
+    }:
+        raise ValueError("completed DDoS attack report required")
+    source = report.get("summary")
+    findings = report.get("findings")
+    if not isinstance(source, dict) or not isinstance(findings, list):
+        raise ValueError("invalid DDoS report")
+    expected_catalog = report["version"].replace("attack-report", "taxonomy")
+    if report.get("catalog_version") != expected_catalog:
+        raise ValueError("invalid DDoS report version pair")
+    if report["version"] in {
+        "ddos-attack-report-v2",
+        "ddos-attack-report-v3",
+        "ddos-attack-report-v4",
+    }:
+        _validate_projection_fields(findings)
+    if report["version"] == "ddos-attack-report-v4":
+        _validate_signature_context(report, source, findings)
+    summary = _project_summary(report, source)
     result: dict[str, Any] = {
         "schema_version": "ddos-ai-input-v4"
         if report["version"] == "ddos-attack-report-v4"
@@ -295,76 +390,7 @@ def build_ddos_input(report: Any, language: str = "ko") -> dict[str, Any]:
         ):
             raise ValueError("invalid or duplicate DDoS finding ID")
         seen.add(identity)
-        target = finding.get("target")
-        metrics = finding.get("metrics")
-        if not isinstance(target, dict) or not isinstance(metrics, dict):
-            raise ValueError("invalid DDoS finding facts")
-        ip = target.get("ip")
-        port = target.get("port")
-        if (
-            not isinstance(ip, str)
-            or len(ip) > 45
-            or (port is not None and (type(port) is not int or not 0 <= port <= 65535))
-        ):
-            raise ValueError("invalid DDoS finding target")
-        projected_metrics = {
-            key: _metric_value(value) for key, value in metrics.items() if key in METRIC_NAMES
-        }
-        classification = finding.get("classification")
-        patterns = finding.get("common_patterns", [])
-        signatures = finding.get("signature_candidates", [])
-        if not isinstance(patterns, list) or not isinstance(signatures, list):
-            raise ValueError("invalid DDoS pattern data")
-        try:
-            projected_classification = (
-                (
-                    DDoSClassificationV3
-                    if report["version"] in {"ddos-attack-report-v3", "ddos-attack-report-v4"}
-                    else DDoSClassification
-                )
-                .model_validate(classification)
-                .model_dump(mode="json")
-                if classification is not None
-                else None
-            )
-            projected_patterns = [
-                DDoSCommonPattern.model_validate(pattern).model_dump(mode="json")
-                for pattern in patterns[:4]
-            ]
-            projected_signatures = [
-                (
-                    DDoSSignatureCandidateV4
-                    if report["version"] == "ddos-attack-report-v4"
-                    else DDoSSignatureCandidate
-                )
-                .model_validate(signature)
-                .model_dump(mode="json")
-                for signature in signatures[:4]
-            ]
-        except ValidationError as error:
-            raise ValueError("invalid DDoS classification or pattern data") from error
-        result["findings"].append(
-            {
-                "id": identity,
-                "attack_type": finding.get("attack_type"),
-                "attack_role": finding.get("attack_role"),
-                "target": {"ip": ip, "port": port},
-                "protocol": finding.get("protocol"),
-                "objective": finding.get("objective"),
-                "likelihood": finding.get("likelihood"),
-                "severity": finding.get("severity"),
-                "confidence": finding.get("confidence"),
-                "first_seen": finding.get("first_seen"),
-                "last_seen": finding.get("last_seen"),
-                "metrics": projected_metrics,
-                "evidence_codes": _bounded_codes(finding.get("evidence_codes"), 8),
-                "uncertainty_codes": _bounded_codes(finding.get("uncertainty_codes"), 8),
-                "recommendation_codes": _bounded_codes(finding.get("recommendation_codes"), 8),
-                "classification": projected_classification,
-                "common_patterns": projected_patterns,
-                "signature_candidates": projected_signatures,
-            }
-        )
+        result["findings"].append(_project_finding(report, finding, identity))
     while (
         len(canonical_ddos_input(result).encode()) > MAX_DDOS_INPUT_BYTES
         and len(result["findings"]) > 1

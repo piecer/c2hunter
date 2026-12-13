@@ -376,3 +376,98 @@ def test_fixed_dashboard_expiry_missing_zero_suppression_and_windows(
 )
 def test_utc_datetime_normalization(read_model: ModuleType, value: Any, expected: Any) -> None:
     assert read_model._utc_datetime(value) == expected
+
+
+def test_dashboard_ties_keep_repository_order_at_display_limits(read_model: ModuleType) -> None:
+    now = datetime.fromisoformat("2026-08-13T21:30:00+09:00")
+    ids = ["z", "a", "y", "b", "x", "c"]
+    jobs = [{"id": key, "status": "FAILED", "created_at": "same"} for key in ids]
+    candidates = {
+        key: [
+            {
+                "id": key,
+                "candidate_ip": f"192.0.2.{index}",
+                "severity": "CRITICAL",
+                "last_seen": NOW.isoformat(),
+                "evidence": [{"type": "A"}, None, {"type": "B"}],
+                "evidence_count": 99,
+            }
+        ]
+        for index, key in enumerate(reversed(ids), 1)
+    }
+    sensors = [{"sensor_id": key, "status": "OFFLINE"} for key in ids]
+    snapshot = read_model._dashboard_snapshot(repository(sensors, jobs, candidates), now)
+
+    assert snapshot["generated_at"] == NOW.isoformat()
+    assert [row["id"] for row in snapshot["recent_analyses"]] == ["z", "a", "y", "b", "x"]
+    assert [(row["id"], row["evidence_count"]) for row in snapshot["priority_candidates"]] == [
+        ("c", 2),
+        ("x", 2),
+        ("b", 2),
+        ("y", 2),
+        ("a", 2),
+    ]
+    assert [row["sensor_id"] for row in snapshot["sensor_quality"]] == sorted(ids)
+    assert [row["href"] for row in snapshot["attention"]] == [
+        "/sensors/z",
+        "/sensors/a",
+        "/sensors/y",
+        "/analyses/z",
+        "/analyses/a",
+        "/analyses/y",
+        "/candidates/c",
+        "/candidates/x",
+    ]
+
+
+def test_candidate_trend_counts_only_observed_utc_hours(read_model: ModuleType) -> None:
+    candidates = [
+        {"first_seen": "2026-08-12T12:59:59Z"},
+        {"first_seen": "2026-08-12T22:00:00+09:00"},
+        {"first_seen": "2026-08-13T12:00:00"},
+        {"first_seen": NOW.isoformat()},
+        {"first_seen": "2026-08-13T12:30:00.000001Z"},
+        {"first_seen": "invalid"},
+        {},
+    ]
+    expected = empty_snapshot()["candidate_trend"]
+    expected[0]["count"] = 1
+    expected[-1]["count"] = 2
+    assert read_model._candidate_trend(candidates, NOW) == expected
+
+
+def test_attention_fills_unused_slots_from_each_category_in_order(read_model: ModuleType) -> None:
+    sensors = [{"title": f"sensor {index}"} for index in range(5)]
+    analyses = [{"title": f"analysis {index}"} for index in range(4)]
+    candidates = [{"title": f"candidate {index}"} for index in range(4)]
+
+    assert read_model._prioritize_attention(sensors, [], candidates) == [
+        *sensors[:3],
+        *candidates[:2],
+        *sensors[3:],
+        candidates[2],
+    ]
+    assert read_model._prioritize_attention([], analyses, candidates) == [
+        *analyses[:3],
+        *candidates[:2],
+        analyses[3],
+        *candidates[2:],
+    ]
+
+
+def test_analysis_counts_use_inclusive_rolling_cutoff_not_trend_hours(
+    read_model: ModuleType,
+) -> None:
+    jobs = [
+        {"status": "COMPLETED", "completed_at": "2026-08-12T21:30:00+09:00"},
+        {"status": "FAILED", "completed_at": "2026-08-12T12:29:59.999999Z"},
+        {"status": "FAILED", "completed_at": "2026-08-12T12:30:00Z"},
+        {"status": "PARTIALLY_COMPLETED", "completed_at": "2026-08-13T12:31:00Z"},
+        {"status": "PARTIALLY_COMPLETED", "completed_at": "invalid"},
+        {"status": "WAITING_FOR_SENSOR"},
+        {"status": "CAPTURING"},
+    ]
+    expected = empty_snapshot()["analyses"]
+    expected.update(total=7, active=2, completed_24h=1, failed_24h=1, partially_completed_24h=1)
+    expected["by_status"].update(WAITING_FOR_SENSOR=1, CAPTURING=1)
+    assert read_model._analysis_counts(jobs, NOW - timedelta(hours=24)) == expected

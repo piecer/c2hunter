@@ -213,6 +213,111 @@ def _comparison(parsed: list[EvaluationRow], metadata: dict[str, Any]) -> dict[s
     return result
 
 
+def _validate_outcome(row: EvaluationRow, case: Any) -> None:
+    if (row.scenario, row.expected, row.target_ip, row.data_sha256) != (
+        case.scenario,
+        case.expected,
+        case.target_ip,
+        case.data_sha256,
+    ):
+        raise ValueError("case binding mismatch")
+    verdicts = (
+        {"LIKELY_C2", "SUSPICIOUS", "INCONCLUSIVE", "LIKELY_BENIGN"}
+        if row.arm == "legacy"
+        else {"SUSPICIOUS_C2", "BENIGN_HYPOTHESIS", "INCONCLUSIVE", "NEEDS_REVIEW"}
+    )
+    if row.status == "COMPLETED" and row.verdict not in verdicts:
+        raise ValueError("completed result requires an arm-specific verdict")
+    if (
+        row.status in {"FAILED", "NOT_SELECTED", "CANCELLED", "EXECUTION_UNRESOLVED"}
+        and row.verdict is not None
+    ):
+        raise ValueError("failed or omitted result is not an assessment")
+    if row.status == "NOT_SELECTED" and row.arm != "legacy":
+        raise ValueError("investigation has no shortlist")
+    if row.status == "PARTIAL" and (row.arm != "investigation" or row.verdict != "INCONCLUSIVE"):
+        raise ValueError("partial result must abstain")
+
+
+def _selection_metrics(subset: list[EvaluationRow]) -> dict[str, Any]:
+    return dict(
+        cases=len(subset),
+        selected=sum(r.status != "NOT_SELECTED" for r in subset),
+        selection_coverage=sum(r.status != "NOT_SELECTED" for r in subset) / len(subset),
+        omissions=sum(r.status == "NOT_SELECTED" for r in subset),
+        positive_label_omissions=sum(
+            r.status == "NOT_SELECTED" and r.expected == "POSITIVE" for r in subset
+        ),
+        failures=sum(r.status in {"FAILED", "CANCELLED", "EXECUTION_UNRESOLVED"} for r in subset),
+        partial=sum(r.status == "PARTIAL" for r in subset),
+    )
+
+
+def _assessment_metrics(
+    assessed: list[EvaluationRow], binary: list[EvaluationRow]
+) -> dict[str, Any]:
+    return dict(
+        assessed=len(assessed),
+        model_abstentions=sum(_prediction(r.verdict) == "ABSTAIN" for r in assessed),
+        false_positives=sum(
+            r.expected == "NEGATIVE" and _prediction(r.verdict) == "POSITIVE" for r in assessed
+        ),
+        false_negatives=sum(
+            r.expected == "POSITIVE" and _prediction(r.verdict) == "NEGATIVE" for r in assessed
+        ),
+        binary_proxy_denominator=len(binary),
+        on_assessed_binary_proxy_accuracy=(
+            sum(r.expected == _prediction(r.verdict) for r in binary) / len(binary)
+            if binary
+            else None
+        ),
+    )
+
+
+def _usage_metrics(subset: list[EvaluationRow]) -> dict[str, Any]:
+    calls = [call for r in subset for call in r.calls or []]
+    observed_calls = all(r.calls is not None for r in subset)
+    return dict(
+        elapsed_seconds=sum(r.elapsed_seconds for r in subset),
+        http_attempts=sum(c["http_attempts"] for c in calls) if observed_calls else None,
+        input_tokens=_sum_known([c["input_tokens"] for c in calls]) if observed_calls else None,
+        output_tokens=_sum_known([c["output_tokens"] for c in calls]) if observed_calls else None,
+        cost_usd=None,
+    )
+
+
+def _audit_metrics(subset: list[EvaluationRow]) -> dict[str, Any]:
+    audits = [a for r in subset for a in r.output_audits]
+    return dict(
+        semantic_prose_verified=None,
+        invalid_output_count=sum(a["schema_valid"] is False for a in audits) if audits else None,
+        invalid_citations=_sum_known([a["invalid_citations"] for a in audits]),
+        citation_count=_sum_known([a["citation_count"] for a in audits]),
+    )
+
+
+def _arm_metrics(arm: str, subset: list[EvaluationRow]) -> dict[str, Any]:
+    assessed = [r for r in subset if r.status == "COMPLETED"]
+    binary = [
+        r for r in assessed if r.expected != "ABSTAIN" and _prediction(r.verdict) != "ABSTAIN"
+    ]
+    return dict(
+        **_selection_metrics(subset),
+        **_assessment_metrics(assessed, binary),
+        **_usage_metrics(subset),
+        **_audit_metrics(subset),
+        tool_calls=sum(s["kind"] == "TOOL" for r in subset for s in r.steps),
+        counterevidence_items=sum(
+            len(
+                (r.interpretation or {}).get(
+                    "counter_factors" if arm == "legacy" else "counterevidence", []
+                )
+            )
+            for r in assessed
+        ),
+    )
+
+
 def build_report(
     cases: tuple[Any, ...], rows: list[dict[str, Any]], *, metadata: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -226,92 +331,12 @@ def build_report(
     if len(keys) != len(expected) or len(set(keys)) != len(keys) or set(keys) != set(expected):
         raise ValueError("incomplete or duplicate case-arm matrix")
     for row in parsed:
-        case = expected[row.case_id, row.arm]
-        if (row.scenario, row.expected, row.target_ip, row.data_sha256) != (
-            case.scenario,
-            case.expected,
-            case.target_ip,
-            case.data_sha256,
-        ):
-            raise ValueError("case binding mismatch")
-        verdicts = (
-            {"LIKELY_C2", "SUSPICIOUS", "INCONCLUSIVE", "LIKELY_BENIGN"}
-            if row.arm == "legacy"
-            else {"SUSPICIOUS_C2", "BENIGN_HYPOTHESIS", "INCONCLUSIVE", "NEEDS_REVIEW"}
-        )
-        if row.status == "COMPLETED" and row.verdict not in verdicts:
-            raise ValueError("completed result requires an arm-specific verdict")
-        if (
-            row.status in {"FAILED", "NOT_SELECTED", "CANCELLED", "EXECUTION_UNRESOLVED"}
-            and row.verdict is not None
-        ):
-            raise ValueError("failed or omitted result is not an assessment")
-        if row.status == "NOT_SELECTED" and row.arm != "legacy":
-            raise ValueError("investigation has no shortlist")
-        if row.status == "PARTIAL" and (
-            row.arm != "investigation" or row.verdict != "INCONCLUSIVE"
-        ):
-            raise ValueError("partial result must abstain")
+        _validate_outcome(row, expected[row.case_id, row.arm])
     metadata = _comparison(parsed, metadata or {})
     metrics = {}
     for arm in ("legacy", "investigation"):
         subset = [r for r in parsed if r.arm == arm]
-        assessed = [r for r in subset if r.status == "COMPLETED"]
-        binary = [
-            r for r in assessed if r.expected != "ABSTAIN" and _prediction(r.verdict) != "ABSTAIN"
-        ]
-        calls = [call for r in subset for call in r.calls or []]
-        observed_calls = all(r.calls is not None for r in subset)
-        audits = [a for r in subset for a in r.output_audits]
-        metrics[arm] = dict(
-            cases=len(subset),
-            selected=sum(r.status != "NOT_SELECTED" for r in subset),
-            selection_coverage=sum(r.status != "NOT_SELECTED" for r in subset) / len(subset),
-            omissions=sum(r.status == "NOT_SELECTED" for r in subset),
-            positive_label_omissions=sum(
-                r.status == "NOT_SELECTED" and r.expected == "POSITIVE" for r in subset
-            ),
-            failures=sum(
-                r.status in {"FAILED", "CANCELLED", "EXECUTION_UNRESOLVED"} for r in subset
-            ),
-            partial=sum(r.status == "PARTIAL" for r in subset),
-            assessed=len(assessed),
-            model_abstentions=sum(_prediction(r.verdict) == "ABSTAIN" for r in assessed),
-            false_positives=sum(
-                r.expected == "NEGATIVE" and _prediction(r.verdict) == "POSITIVE" for r in assessed
-            ),
-            false_negatives=sum(
-                r.expected == "POSITIVE" and _prediction(r.verdict) == "NEGATIVE" for r in assessed
-            ),
-            binary_proxy_denominator=len(binary),
-            on_assessed_binary_proxy_accuracy=(
-                sum(r.expected == _prediction(r.verdict) for r in binary) / len(binary)
-                if binary
-                else None
-            ),
-            elapsed_seconds=sum(r.elapsed_seconds for r in subset),
-            http_attempts=sum(c["http_attempts"] for c in calls) if observed_calls else None,
-            input_tokens=_sum_known([c["input_tokens"] for c in calls]) if observed_calls else None,
-            output_tokens=_sum_known([c["output_tokens"] for c in calls])
-            if observed_calls
-            else None,
-            cost_usd=None,
-            semantic_prose_verified=None,
-            invalid_output_count=sum(a["schema_valid"] is False for a in audits)
-            if audits
-            else None,
-            invalid_citations=_sum_known([a["invalid_citations"] for a in audits]),
-            citation_count=_sum_known([a["citation_count"] for a in audits]),
-            tool_calls=sum(s["kind"] == "TOOL" for r in subset for s in r.steps),
-            counterevidence_items=sum(
-                len(
-                    (r.interpretation or {}).get(
-                        "counter_factors" if arm == "legacy" else "counterevidence", []
-                    )
-                )
-                for r in assessed
-            ),
-        )
+        metrics[arm] = _arm_metrics(arm, subset)
     report = dict(
         version="generated-investigation-evaluation-v1",
         complete=True,

@@ -32,6 +32,7 @@ from .ai_job_investigation_schema import (
     JobFrozen,
     JobPool,
     JobRequest,
+    PeerSummary,
     Reason,
     Selection,
     integral,
@@ -490,10 +491,7 @@ class JobRun(PublicFrozen):
     result: JobResult | JobFailure | None
     reason: Reason | None
 
-    @model_validator(mode="after")
-    def consistency(self) -> Self:
-        selected = set(self.selection.peer_ids)
-        entries = {p.peer_id: p for p in self.pool.entries}
+    def _check_source_reservation(self, entries: dict[str, PeerSummary]) -> None:
         cov = self.coverage
         progress = self.progress
         # Counters are charged attempts, not successful HTTP responses. A model
@@ -512,6 +510,9 @@ class JobRun(PublicFrozen):
             progress.source_bytes != 8650752 or progress.source_records != cov.source_rows
         ):
             raise ValueError("source reservation missing")
+
+    def _check_planning(self, selected: set[str]) -> None:
+        progress = self.progress
         if selected and (not progress.planning_responses or not progress.tool_calls):
             raise ValueError("selection without charged planning")
         if self.status == "QUEUED" and (
@@ -528,6 +529,9 @@ class JobRun(PublicFrozen):
             )
         ):
             raise ValueError("queued work already executed")
+
+    def _check_binding(self, selected: set[str], entries: dict[str, PeerSummary]) -> None:
+        cov = self.coverage
         if (
             self.job_id != self.source.job_id
             or self.source.source_sha256 != self.pool.source_sha256
@@ -541,6 +545,41 @@ class JobRun(PublicFrozen):
             != (len(entries) if self.selection.state == "PENDING" else 0)
         ):
             raise ValueError("run binding/coverage mismatch")
+
+    def _check_result_binding(self, result: JobResult, selected: set[str]) -> None:
+        cov = self.coverage
+        if (
+            result.source != self.source
+            or result.pool_sha256 != self.pool.pool_sha256
+            or result.language != self.request.language
+            or result.coverage != cov
+            or not {a.peer_id for a in result.assessments} <= selected
+        ):
+            raise ValueError("result binding mismatch")
+
+    def _check_assessments(self, result: JobResult, entries: dict[str, PeerSummary]) -> None:
+        cov = self.coverage
+        for assessment in result.assessments:
+            for quality in assessment.evidence_quality:
+                if (
+                    quality.counts.inspected != cov.source_rows
+                    or quality.counts.matched != entries[assessment.peer_id].matched_rows
+                    or quality.counts.scope_unavailable != 0
+                ):
+                    raise ValueError("quality source/peer coverage mismatch")
+        if any(
+            a.verdict == "SUSPICIOUS_C2" and entries[a.peer_id].eligible_rows == 0
+            for a in result.assessments
+        ):
+            raise ValueError("control-only positive")
+
+    @model_validator(mode="after")
+    def consistency(self) -> Self:
+        selected = set(self.selection.peer_ids)
+        entries = {p.peer_id: p for p in self.pool.entries}
+        self._check_source_reservation(entries)
+        self._check_planning(selected)
+        self._check_binding(selected, entries)
         if self.result is not None and (
             self.result.execution != self.execution
             or self.result.progress != self.progress
@@ -548,35 +587,15 @@ class JobRun(PublicFrozen):
         ):
             raise ValueError("result identity/progress mismatch")
         if isinstance(self.result, JobResult):
-            result = self.result
-            if (
-                result.source != self.source
-                or result.pool_sha256 != self.pool.pool_sha256
-                or result.language != self.request.language
-                or result.coverage != cov
-                or not {a.peer_id for a in result.assessments} <= selected
-            ):
-                raise ValueError("result binding mismatch")
-            for assessment in result.assessments:
-                for quality in assessment.evidence_quality:
-                    if (
-                        quality.counts.inspected != cov.source_rows
-                        or quality.counts.matched != entries[assessment.peer_id].matched_rows
-                        or quality.counts.scope_unavailable != 0
-                    ):
-                        raise ValueError("quality source/peer coverage mismatch")
-            if any(
-                a.verdict == "SUSPICIOUS_C2" and entries[a.peer_id].eligible_rows == 0
-                for a in result.assessments
-            ):
-                raise ValueError("control-only positive")
+            self._check_result_binding(self.result, selected)
+            self._check_assessments(self.result, entries)
         if self.status == "COMPLETED" and (
             not isinstance(self.result, JobResult)
             or not selected
-            or cov.investigated_peers != len(selected)
+            or self.coverage.investigated_peers != len(selected)
             or self.result.reason is not None
-            or progress.model_calls < 2
-            or progress.transport_attempts < 2
+            or self.progress.model_calls < 2
+            or self.progress.transport_attempts < 2
         ):
             raise ValueError("incomplete completion")
         if self.status == "PARTIAL" and not isinstance(self.result, JobResult):

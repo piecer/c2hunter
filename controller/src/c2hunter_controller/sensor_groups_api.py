@@ -4,7 +4,7 @@ from typing import Any
 from fastapi import APIRouter, Query
 
 from .api_errors import ApiError
-from .repositories import Repository
+from .repository_ports import SensorGroups
 from .schemas import SensorGroupCreate
 
 
@@ -18,7 +18,7 @@ def _page(items: list[dict[str, Any]], page: int, page_size: int) -> dict[str, A
     }
 
 
-def sensor_group_router(repository: Repository) -> APIRouter:
+def sensor_group_router(repository: SensorGroups) -> APIRouter:
     """Build sensor-group routes against the configured repository boundary."""
     router = APIRouter(prefix="/api/v1/sensor-groups", tags=["sensor-groups"])
 

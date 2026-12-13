@@ -27,7 +27,7 @@ from .ai_job_investigation_runtime_schema import JobCapabilities
 from .ai_job_investigation_schema import JobRequest, Reason
 from .ai_job_investigation_store import JobInvestigationRunStore, initialize_job_investigation_store
 from .auth_store import AuthStore
-from .repositories import MemoryRepository, SQLiteRepository
+from .repository_backend import backend_kind
 from .security import SecurityError
 
 BASE = "/api/v1/analysis-jobs/{job_id}/ai-job-investigations"
@@ -71,7 +71,7 @@ def configured_job_service(
     auth_store: AuthStore | None = None,
 ) -> tuple[JobInvestigationService | None, str | None]:
     try:
-        if bootstrap_local and isinstance(repository, MemoryRepository | SQLiteRepository):
+        if bootstrap_local and backend_kind(repository) in {"memory", "sqlite"}:
             initialize_job_investigation_store(repository)
         store = JobInvestigationRunStore(repository)
         store.auth_store = auth_store

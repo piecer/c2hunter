@@ -16,7 +16,7 @@ from .pcap_export_store import (
     ExportQueueStorageError,
     ExportSourceChangedError,
 )
-from .repositories import Repository
+from .repository_ports import ExportQueueOperations
 
 PcapExportJob = dict[str, Any]
 
@@ -24,7 +24,9 @@ PcapExportJob = dict[str, Any]
 class PcapExportQueue:
     """Typed facade over the durable queue owned by the repository adapter."""
 
-    def __init__(self, repository: Repository, *, metrics: PcapExportMetrics | None = None) -> None:
+    def __init__(
+        self, repository: ExportQueueOperations, *, metrics: PcapExportMetrics | None = None
+    ) -> None:
         self.repository = repository
         self.auth_store: AuthStore | None = None
         self._audit_cursor: str | None = None

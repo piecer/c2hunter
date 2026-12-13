@@ -17,7 +17,7 @@ from queue import Empty, Queue
 from typing import Any, BinaryIO
 
 from .queueing import MemoryControllerQueue
-from .repositories import Repository
+from .repository_ports import LocalAnalysisReader
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +51,7 @@ class LocalAnalysisRuntime:
     def __init__(
         self,
         queue: MemoryControllerQueue,
-        repository: Repository,
+        repository: LocalAnalysisReader,
         process_due: Callable[[], bool],
         publish: Callable[[dict[str, Any]], None],
         health_path: Path,

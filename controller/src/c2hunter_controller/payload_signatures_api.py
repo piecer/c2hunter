@@ -3,7 +3,7 @@ from typing import Any
 from fastapi import APIRouter, Query
 
 from .api_errors import ApiError
-from .repositories import Repository
+from .repository_ports import SignatureStore
 from .schemas import PayloadSignatureUpdate
 
 
@@ -17,7 +17,7 @@ def _page(items: list[dict[str, Any]], page: int, page_size: int) -> dict[str, A
     }
 
 
-def payload_signature_router(repository: Repository) -> APIRouter:
+def payload_signature_router(repository: SignatureStore) -> APIRouter:
     """Build payload-signature routes against the configured repository boundary."""
     router = APIRouter(prefix="/api/v1/payload-signatures", tags=["payload-signatures"])
 

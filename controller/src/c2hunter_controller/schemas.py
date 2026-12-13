@@ -6,7 +6,7 @@ import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from ipaddress import ip_address, ip_network
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 
 from c2hunter_analysis.c2_input import normalize_target_ip
 from c2hunter_analysis.scoring import DEFAULT_DETECTOR_WEIGHTS, MAX_DETECTOR_WEIGHT
@@ -811,6 +811,27 @@ class DDoSMetrics(BaseModel):
     network_identity_values_truncated: bool | None = None
 
 
+_DDOS_IDENTITY_METRICS = frozenset(
+    {
+        "hop_limit_min",
+        "hop_limit_max",
+        "network_identity_observed_records",
+        "network_identity_anomaly_records",
+        "ip_id_observed_count",
+        "ip_id_distinct_count",
+        "ip_id_monotonic_ratio",
+        "network_identity_values_truncated",
+    }
+)
+
+
+class _DDoSLegacyClassificationRules(NamedTuple):
+    delivery: str
+    population: str
+    authenticity: set[str]
+    confidences: set[str]
+
+
 class DDoSFinding(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str = Field(pattern=r"^ddos-[0-9a-f]{16}$")
@@ -838,6 +859,28 @@ class DDoSFinding(BaseModel):
     def ordered_time(self) -> DDoSFinding:
         if self.last_seen < self.first_seen:
             raise ValueError("DDoS finding last_seen must not precede first_seen")
+        self._check_known_codes()
+        self._check_metric_shape()
+        uncertainty = set(self.uncertainty_codes)
+        self._check_family_uncertainty(uncertainty)
+        if self.attack_type != "MULTI_VECTOR":
+            self._check_measured_values(uncertainty)
+        self._check_protocol_metrics()
+        self._check_identity()
+        self._check_severity_and_sources()
+        self._check_objective_and_recommendations()
+        if isinstance(self.classification, DDoSClassificationV3):
+            self._check_axis_evidence(self.classification, uncertainty)
+        if self.classification is not None and not isinstance(
+            self.classification, DDoSClassificationV3
+        ):
+            self._check_legacy_classification(self.classification, uncertainty)
+        for codes in (self.evidence_codes, self.uncertainty_codes, self.recommendation_codes):
+            if len(codes) != len(set(codes)):
+                raise ValueError("DDoS finding code arrays must not contain duplicates")
+        return self
+
+    def _check_known_codes(self) -> None:
         if not set(self.recommendation_codes) <= _DDOS_RECOMMENDATION_CODES:
             raise ValueError("DDoS finding contains an unknown recommendation code")
         if not set(self.uncertainty_codes) <= _DDOS_UNCERTAINTY_CODES:
@@ -850,6 +893,8 @@ class DDoSFinding(BaseModel):
         }
         if not set(self.evidence_codes) <= allowed_evidence:
             raise ValueError("DDoS finding contains an unknown evidence code")
+
+    def _check_metric_shape(self) -> None:
         if self.attack_type == "MULTI_VECTOR":
             required_metrics = {"component_types", "component_finding_count"}
             required_evidence = {"OVERLAPPING_ATTACK_VECTORS"}
@@ -907,27 +952,18 @@ class DDoSFinding(BaseModel):
             else:
                 required_metrics |= {"icmp_type_observed_packets", "icmp_echo_request_ratio"}
                 expected_protocols = {"ICMP", "ICMPV6"}
-        identity_metrics = {
-            "hop_limit_min",
-            "hop_limit_max",
-            "network_identity_observed_records",
-            "network_identity_anomaly_records",
-            "ip_id_observed_count",
-            "ip_id_distinct_count",
-            "ip_id_monotonic_ratio",
-            "network_identity_values_truncated",
-        }
         measured_metrics = self.metrics.model_fields_set
         if (
             not required_metrics <= measured_metrics
-            or measured_metrics - required_metrics - identity_metrics
+            or measured_metrics - required_metrics - _DDOS_IDENTITY_METRICS
         ):
             raise ValueError("DDoS finding measured facts do not match its attack type")
         if set(self.evidence_codes) != required_evidence:
             raise ValueError("DDoS finding evidence gates are inconsistent")
         if self.protocol not in expected_protocols:
             raise ValueError("DDoS finding protocol is inconsistent with attack type")
-        uncertainty = set(self.uncertainty_codes)
+
+    def _check_family_uncertainty(self, uncertainty: set[str]) -> None:
         required_uncertainty = {
             "TCP_ACK_FLOOD": {"ACK_TRAFFIC_MAY_BE_LEGITIMATE"},
             "TCP_RST_FLOOD": {"RESETS_MAY_BE_DEFENSIVE_RESPONSES"},
@@ -946,37 +982,40 @@ class DDoSFinding(BaseModel):
             }
             if not uncertainty <= allowed_multi_uncertainty:
                 raise ValueError("DDoS multi-vector uncertainty is inconsistent")
-        if self.attack_type != "MULTI_VECTOR":
-            required_values = (
-                self.metrics.packet_count,
-                self.metrics.byte_count,
-                self.metrics.record_count,
-                self.metrics.duration_seconds,
-                self.metrics.average_packets_per_second,
-                self.metrics.average_bits_per_second,
-                self.metrics.peak_is_lower_bound,
-                self.metrics.measurement_precision,
-                self.metrics.distinct_sources,
-                self.metrics.distinct_sensors,
-                self.metrics.direction_source,
-            )
-            if any(value is None for value in required_values):
-                raise ValueError("DDoS finding is missing required measured facts")
-            baseline_unavailable = (
-                self.metrics.baseline_ratio is None and self.metrics.robust_z_score is None
-            )
-            if ("BASELINE_UNAVAILABLE" in uncertainty) != baseline_unavailable:
-                raise ValueError("DDoS baseline uncertainty is inconsistent")
-            if self.likelihood == "LIKELY" and (
-                baseline_unavailable
-                or {
-                    "TCP_RESPONSE_VISIBILITY_UNKNOWN",
-                    "TCP_PAYLOAD_VISIBILITY_UNKNOWN",
-                    "SUBSTANTIAL_TCP_RESPONSES_OBSERVED",
-                }
-                & uncertainty
-            ):
-                raise ValueError("likely DDoS finding has limiting uncertainty")
+
+    def _check_measured_values(self, uncertainty: set[str]) -> None:
+        required_values = (
+            self.metrics.packet_count,
+            self.metrics.byte_count,
+            self.metrics.record_count,
+            self.metrics.duration_seconds,
+            self.metrics.average_packets_per_second,
+            self.metrics.average_bits_per_second,
+            self.metrics.peak_is_lower_bound,
+            self.metrics.measurement_precision,
+            self.metrics.distinct_sources,
+            self.metrics.distinct_sensors,
+            self.metrics.direction_source,
+        )
+        if any(value is None for value in required_values):
+            raise ValueError("DDoS finding is missing required measured facts")
+        baseline_unavailable = (
+            self.metrics.baseline_ratio is None and self.metrics.robust_z_score is None
+        )
+        if ("BASELINE_UNAVAILABLE" in uncertainty) != baseline_unavailable:
+            raise ValueError("DDoS baseline uncertainty is inconsistent")
+        if self.likelihood == "LIKELY" and (
+            baseline_unavailable
+            or {
+                "TCP_RESPONSE_VISIBILITY_UNKNOWN",
+                "TCP_PAYLOAD_VISIBILITY_UNKNOWN",
+                "SUBSTANTIAL_TCP_RESPONSES_OBSERVED",
+            }
+            & uncertainty
+        ):
+            raise ValueError("likely DDoS finding has limiting uncertainty")
+
+    def _check_protocol_metrics(self) -> None:
         if self.attack_type.startswith("TCP_") and any(
             value is None
             for value in (
@@ -1012,6 +1051,8 @@ class DDoSFinding(BaseModel):
             )
             if ("ICMP_TYPE_UNAVAILABLE" in self.uncertainty_codes) != partial_types:
                 raise ValueError("DDoS ICMP type uncertainty is inconsistent")
+
+    def _check_identity(self) -> None:
         identity = (
             f"{self.attack_role}|{self.target.ip}|MULTI_VECTOR|"
             + "|".join(sorted(self.metrics.component_types or []))
@@ -1024,6 +1065,8 @@ class DDoSFinding(BaseModel):
         expected_id = "ddos-" + hashlib.sha256(identity.encode()).hexdigest()[:16]
         if self.id != expected_id:
             raise ValueError("DDoS finding ID is inconsistent")
+
+    def _check_severity_and_sources(self) -> None:
         if self.attack_type == "POSSIBLE_REFLECTION_AMPLIFICATION" and (
             self.attack_role != "VICTIM_SIDE_INBOUND" or self.likelihood != "POSSIBLE"
         ):
@@ -1047,6 +1090,8 @@ class DDoSFinding(BaseModel):
             self.metrics.distinct_sources is None or self.metrics.distinct_sources < 1
         ):
             raise ValueError("DDoS distributed-source evidence is inconsistent")
+
+    def _check_objective_and_recommendations(self) -> None:
         if self.attack_type == "TCP_SYN_FLOOD":
             expected_objective = "CONNECTION_STATE_EXHAUSTION"
         elif self.attack_type in {"TCP_ACK_FLOOD", "TCP_RST_FLOOD"}:
@@ -1068,119 +1113,137 @@ class DDoSFinding(BaseModel):
         expected_recommendations.extend(_DDOS_COMMON_RECOMMENDATIONS)
         if self.recommendation_codes != list(dict.fromkeys(expected_recommendations))[:8]:
             raise ValueError("DDoS finding recommendations are inconsistent")
-        if isinstance(self.classification, DDoSClassificationV3):
-            c = self.classification
-            e = c.evidence
-            if self.attack_type != "MULTI_VECTOR":
-                if (
-                    e["observed_sources"] != self.metrics.distinct_sources
-                    or e["sample_count"] + e["omitted_samples"] + e["unobserved_packets"]
-                    != self.metrics.packet_count
-                    or e["invalid_source_records"] > (self.metrics.record_count or 0)
-                    or e["identity_variation_records"]
-                    != self.metrics.network_identity_anomaly_records
-                    or e["component_count"] != 0
-                ):
-                    raise ValueError("DDoS axis evidence disagrees with finding metrics")
-            elif e["component_count"] != self.metrics.component_finding_count:
-                raise ValueError("DDoS component evidence disagrees")
+
+    def _check_axis_evidence(
+        self, classification: DDoSClassificationV3, uncertainty: set[str]
+    ) -> None:
+        evidence = classification.evidence
+        if self.attack_type != "MULTI_VECTOR":
             if (
-                self.attack_type == "POSSIBLE_REFLECTION_AMPLIFICATION"
-                and e["response_samples"] <= e["matched_response_samples"]
+                evidence["observed_sources"] != self.metrics.distinct_sources
+                or evidence["sample_count"]
+                + evidence["omitted_samples"]
+                + evidence["unobserved_packets"]
+                != self.metrics.packet_count
+                or evidence["invalid_source_records"] > (self.metrics.record_count or 0)
+                or evidence["identity_variation_records"]
+                != self.metrics.network_identity_anomaly_records
+                or evidence["component_count"] != 0
             ):
-                raise ValueError("DDoS reflection requires unmatched response samples")
-            if ("BOTNET_ATTRIBUTION_UNCONFIRMED" in uncertainty) != (
-                c.source_population == "BOTNET_LIKE_COORDINATION"
-            ) or ("SOURCE_SPOOFING_NOT_CONFIRMED" in uncertainty) != (
-                c.source_authenticity == "SPOOFING_SUSPECTED"
-            ):
-                raise ValueError("DDoS v3 mandatory uncertainty missing")
-        if self.classification is not None and not isinstance(
-            self.classification, DDoSClassificationV3
+                raise ValueError("DDoS axis evidence disagrees with finding metrics")
+        elif evidence["component_count"] != self.metrics.component_finding_count:
+            raise ValueError("DDoS component evidence disagrees")
+        if (
+            self.attack_type == "POSSIBLE_REFLECTION_AMPLIFICATION"
+            and evidence["response_samples"] <= evidence["matched_response_samples"]
         ):
-            classification = self.classification
-            if self.attack_type == "MULTI_VECTOR":
-                classification_component_types = set(self.metrics.component_types or [])
-                includes_reflection = (
-                    "POSSIBLE_REFLECTION_AMPLIFICATION" in classification_component_types
-                )
-                expected_delivery = "MIXED" if includes_reflection else "DIRECT_DISTRIBUTED"
-                expected_population = (
-                    "BOTNET_LIKE_COORDINATION"
-                    if self.attack_role == "PARTICIPANT_SIDE_OUTBOUND"
-                    else "MIXED"
-                    if includes_reflection
-                    else "DISTRIBUTED_UNATTRIBUTED"
-                )
-                spoofing_limited = "SOURCE_SPOOFING_NOT_CONFIRMED" in uncertainty
-                allowed_authenticity = (
-                    {"SPOOFING_SUSPECTED", "MIXED"}
-                    if spoofing_limited
-                    else {"SOURCE_CONSISTENT"}
-                    if self.attack_role == "PARTICIPANT_SIDE_OUTBOUND"
-                    else {"SPOOFING_UNCONFIRMED"}
-                )
-                allowed_classification_confidences = (
-                    {"low", "medium"}
-                    if self.attack_role == "VICTIM_SIDE_INBOUND"
-                    and classification.source_authenticity == "MIXED"
-                    else {
-                        "medium"
-                        if self.attack_role == "PARTICIPANT_SIDE_OUTBOUND"
-                        or classification.source_authenticity == "SPOOFING_SUSPECTED"
-                        else "low"
-                    }
-                )
-            else:
-                observed = self.metrics.network_identity_observed_records or 0
-                anomalies = self.metrics.network_identity_anomaly_records or 0
-                spoofing_suspected = observed > 0 and anomalies / observed >= 0.20
-                expected_delivery = (
-                    "REFLECTION_AMPLIFICATION"
-                    if self.attack_type == "POSSIBLE_REFLECTION_AMPLIFICATION"
-                    else "DIRECT_DISTRIBUTED"
-                )
-                expected_population = (
-                    "REFLECTOR_SET"
-                    if self.attack_type == "POSSIBLE_REFLECTION_AMPLIFICATION"
-                    else "BOTNET_LIKE_COORDINATION"
-                    if self.attack_role == "PARTICIPANT_SIDE_OUTBOUND"
-                    else "DISTRIBUTED_UNATTRIBUTED"
-                )
-                allowed_authenticity = {
-                    "SPOOFING_SUSPECTED"
-                    if spoofing_suspected
-                    else "SOURCE_CONSISTENT"
-                    if self.attack_role == "PARTICIPANT_SIDE_OUTBOUND"
-                    else "SPOOFING_UNCONFIRMED"
-                }
-                expected_classification_confidence = (
-                    "medium"
-                    if spoofing_suspected
-                    or self.attack_role == "PARTICIPANT_SIDE_OUTBOUND"
-                    or self.attack_type == "POSSIBLE_REFLECTION_AMPLIFICATION"
-                    else "low"
-                )
-                allowed_classification_confidences = {expected_classification_confidence}
-            if (
-                classification.delivery_mechanism != expected_delivery
-                or classification.source_population != expected_population
-                or classification.source_authenticity not in allowed_authenticity
-                or classification.confidence not in allowed_classification_confidences
-            ):
-                raise ValueError("DDoS finding classification is inconsistent")
-            if ("BOTNET_ATTRIBUTION_UNCONFIRMED" in uncertainty) != (
-                expected_population == "BOTNET_LIKE_COORDINATION"
-            ):
-                raise ValueError("DDoS finding classification uncertainty is inconsistent")
-            if ("SOURCE_SPOOFING_NOT_CONFIRMED" in uncertainty) != (
-                classification.source_authenticity in {"SPOOFING_SUSPECTED", "MIXED"}
-            ):
-                raise ValueError("DDoS finding classification uncertainty is inconsistent")
-        for codes in (self.evidence_codes, self.uncertainty_codes, self.recommendation_codes):
-            if len(codes) != len(set(codes)):
-                raise ValueError("DDoS finding code arrays must not contain duplicates")
-        return self
+            raise ValueError("DDoS reflection requires unmatched response samples")
+        if ("BOTNET_ATTRIBUTION_UNCONFIRMED" in uncertainty) != (
+            classification.source_population == "BOTNET_LIKE_COORDINATION"
+        ) or ("SOURCE_SPOOFING_NOT_CONFIRMED" in uncertainty) != (
+            classification.source_authenticity == "SPOOFING_SUSPECTED"
+        ):
+            raise ValueError("DDoS v3 mandatory uncertainty missing")
+
+    def _check_legacy_classification(
+        self, classification: DDoSClassification, uncertainty: set[str]
+    ) -> None:
+        if self.attack_type == "MULTI_VECTOR":
+            rules = self._legacy_multi_vector_rules(classification, uncertainty)
+        else:
+            rules = self._legacy_single_vector_rules()
+        if (
+            classification.delivery_mechanism != rules.delivery
+            or classification.source_population != rules.population
+            or classification.source_authenticity not in rules.authenticity
+            or classification.confidence not in rules.confidences
+        ):
+            raise ValueError("DDoS finding classification is inconsistent")
+        if ("BOTNET_ATTRIBUTION_UNCONFIRMED" in uncertainty) != (
+            rules.population == "BOTNET_LIKE_COORDINATION"
+        ):
+            raise ValueError("DDoS finding classification uncertainty is inconsistent")
+        if ("SOURCE_SPOOFING_NOT_CONFIRMED" in uncertainty) != (
+            classification.source_authenticity in {"SPOOFING_SUSPECTED", "MIXED"}
+        ):
+            raise ValueError("DDoS finding classification uncertainty is inconsistent")
+
+    def _legacy_multi_vector_rules(
+        self, classification: DDoSClassification, uncertainty: set[str]
+    ) -> _DDoSLegacyClassificationRules:
+        classification_component_types = set(self.metrics.component_types or [])
+        includes_reflection = "POSSIBLE_REFLECTION_AMPLIFICATION" in classification_component_types
+        expected_delivery = "MIXED" if includes_reflection else "DIRECT_DISTRIBUTED"
+        expected_population = (
+            "BOTNET_LIKE_COORDINATION"
+            if self.attack_role == "PARTICIPANT_SIDE_OUTBOUND"
+            else "MIXED"
+            if includes_reflection
+            else "DISTRIBUTED_UNATTRIBUTED"
+        )
+        spoofing_limited = "SOURCE_SPOOFING_NOT_CONFIRMED" in uncertainty
+        allowed_authenticity = (
+            {"SPOOFING_SUSPECTED", "MIXED"}
+            if spoofing_limited
+            else {"SOURCE_CONSISTENT"}
+            if self.attack_role == "PARTICIPANT_SIDE_OUTBOUND"
+            else {"SPOOFING_UNCONFIRMED"}
+        )
+        allowed_confidences = (
+            {"low", "medium"}
+            if self.attack_role == "VICTIM_SIDE_INBOUND"
+            and classification.source_authenticity == "MIXED"
+            else {
+                "medium"
+                if self.attack_role == "PARTICIPANT_SIDE_OUTBOUND"
+                or classification.source_authenticity == "SPOOFING_SUSPECTED"
+                else "low"
+            }
+        )
+        return _DDoSLegacyClassificationRules(
+            expected_delivery,
+            expected_population,
+            allowed_authenticity,
+            allowed_confidences,
+        )
+
+    def _legacy_single_vector_rules(self) -> _DDoSLegacyClassificationRules:
+        observed = self.metrics.network_identity_observed_records or 0
+        anomalies = self.metrics.network_identity_anomaly_records or 0
+        spoofing_suspected = observed > 0 and anomalies / observed >= 0.20
+        expected_delivery = (
+            "REFLECTION_AMPLIFICATION"
+            if self.attack_type == "POSSIBLE_REFLECTION_AMPLIFICATION"
+            else "DIRECT_DISTRIBUTED"
+        )
+        expected_population = (
+            "REFLECTOR_SET"
+            if self.attack_type == "POSSIBLE_REFLECTION_AMPLIFICATION"
+            else "BOTNET_LIKE_COORDINATION"
+            if self.attack_role == "PARTICIPANT_SIDE_OUTBOUND"
+            else "DISTRIBUTED_UNATTRIBUTED"
+        )
+        allowed_authenticity = {
+            "SPOOFING_SUSPECTED"
+            if spoofing_suspected
+            else "SOURCE_CONSISTENT"
+            if self.attack_role == "PARTICIPANT_SIDE_OUTBOUND"
+            else "SPOOFING_UNCONFIRMED"
+        }
+        expected_classification_confidence = (
+            "medium"
+            if spoofing_suspected
+            or self.attack_role == "PARTICIPANT_SIDE_OUTBOUND"
+            or self.attack_type == "POSSIBLE_REFLECTION_AMPLIFICATION"
+            else "low"
+        )
+        allowed_confidences = {expected_classification_confidence}
+        return _DDoSLegacyClassificationRules(
+            expected_delivery,
+            expected_population,
+            allowed_authenticity,
+            allowed_confidences,
+        )
 
 
 class DDoSRecommendation(BaseModel):
@@ -1360,6 +1423,24 @@ class DDoSAttackReport(BaseModel):
             "normal_reference" in self.model_fields_set
         ):
             raise ValueError("DDoS report reference version mismatch")
+        self._check_finding_versions()
+        self._check_summary_counts()
+        self._check_coverage()
+        self._check_primary_finding()
+        self._check_summary_totals()
+        self._check_time_bounds()
+        has_likely = any(item.likelihood == "LIKELY" for item in self.findings)
+        evidence_limited = not self.summary.coverage_complete
+        self._check_verdict(has_likely, evidence_limited)
+        self._check_finding_confidences(evidence_limited)
+        self._check_report_confidence()
+        self._check_recommendations()
+        self._check_warnings_and_limitations()
+        self._finite(self.model_dump(mode="python"))
+        return self
+
+    def _check_finding_versions(self) -> None:
+        # All v4 signatures share one sample identity, across findings in wire order.
         phase_fields = {"classification", "common_patterns", "signature_candidates"}
         signature_context = (
             SignatureReportContext(
@@ -1380,22 +1461,7 @@ class DDoSAttackReport(BaseModel):
                 finding.classification, DDoSClassificationV3
             ):
                 raise ValueError("DDoS classification version mismatch")
-            for signature in finding.signature_candidates:
-                if (self.version == "ddos-attack-report-v4") != isinstance(
-                    signature, DDoSSignatureCandidateV4
-                ):
-                    raise ValueError("DDoS signature version mismatch")
-                if isinstance(signature, DDoSSignatureCandidateV4):
-                    if signature_context is None:
-                        raise ValueError("DDoS signature context missing")
-                    signature_context.accept(
-                        signature.evaluation,
-                        target_ip=finding.target.ip,
-                        target_port=finding.target.port,
-                        role=finding.attack_role,
-                        attack_type=finding.attack_type,
-                        protocol=finding.protocol,
-                    )
+            self._check_signatures(finding, signature_context)
             if self.version in {
                 "ddos-attack-report-v2",
                 "ddos-attack-report-v3",
@@ -1407,21 +1473,33 @@ class DDoSAttackReport(BaseModel):
                     raise ValueError("DDoS v2 finding requires patterns and signature candidates")
                 if (
                     finding.attack_type != "MULTI_VECTOR"
-                    and not {
-                        "hop_limit_min",
-                        "hop_limit_max",
-                        "network_identity_observed_records",
-                        "network_identity_anomaly_records",
-                        "ip_id_observed_count",
-                        "ip_id_distinct_count",
-                        "ip_id_monotonic_ratio",
-                        "network_identity_values_truncated",
-                    }
-                    <= finding.metrics.model_fields_set
+                    and not _DDOS_IDENTITY_METRICS <= finding.metrics.model_fields_set
                 ):
                     raise ValueError("DDoS v2 finding is missing Phase 2 identity metrics")
             elif present:
                 raise ValueError("DDoS v1 finding contains v2 classification fields")
+
+    def _check_signatures(
+        self, finding: DDoSFinding, signature_context: SignatureReportContext | None
+    ) -> None:
+        for signature in finding.signature_candidates:
+            if (self.version == "ddos-attack-report-v4") != isinstance(
+                signature, DDoSSignatureCandidateV4
+            ):
+                raise ValueError("DDoS signature version mismatch")
+            if isinstance(signature, DDoSSignatureCandidateV4):
+                if signature_context is None:
+                    raise ValueError("DDoS signature context missing")
+                signature_context.accept(
+                    signature.evaluation,
+                    target_ip=finding.target.ip,
+                    target_port=finding.target.port,
+                    role=finding.attack_role,
+                    attack_type=finding.attack_type,
+                    protocol=finding.protocol,
+                )
+
+    def _check_summary_counts(self) -> None:
         if (
             self.summary.evaluated_records + self.summary.skipped_records
             > self.summary.scanned_records
@@ -1431,6 +1509,8 @@ class DDoSAttackReport(BaseModel):
             raise ValueError("DDoS finding counters are inconsistent")
         if self.summary.displayed_finding_count != len(self.findings):
             raise ValueError("DDoS displayed finding count is inconsistent")
+
+    def _check_coverage(self) -> None:
         lower_bound_codes = {
             "INPUT_RECORD_LIMIT_REACHED",
             "TARGET_LIMIT_REACHED",
@@ -1462,6 +1542,8 @@ class DDoSAttackReport(BaseModel):
             self.omitted_finding_count > 0 or self.summary.counts_are_lower_bounds
         ):
             raise ValueError("DDoS truncation flag is inconsistent")
+
+    def _check_primary_finding(self) -> None:
         ids = {item.id for item in self.findings}
         if len(ids) != len(self.findings):
             raise ValueError("DDoS finding IDs must be unique")
@@ -1474,6 +1556,8 @@ class DDoSAttackReport(BaseModel):
             primary.objective if primary else None
         ) != self.summary.primary_objective:
             raise ValueError("DDoS primary summary is inconsistent")
+
+    def _check_summary_totals(self) -> None:
         base_findings = [item for item in self.findings if item.attack_type != "MULTI_VECTOR"]
         base_targets = {
             (item.attack_role, item.target.ip, item.target.port, item.protocol)
@@ -1488,6 +1572,8 @@ class DDoSAttackReport(BaseModel):
             raise ValueError("DDoS finding packet totals exceed the report summary")
         if sum(item.metrics.byte_count or 0 for item in base_findings) > self.summary.byte_count:
             raise ValueError("DDoS finding byte totals exceed the report summary")
+
+    def _check_time_bounds(self) -> None:
         if self.findings and (
             self.summary.first_seen is None
             or self.summary.last_seen is None
@@ -1497,8 +1583,8 @@ class DDoSAttackReport(BaseModel):
             )
         ):
             raise ValueError("DDoS finding times exceed the report summary")
-        has_likely = any(item.likelihood == "LIKELY" for item in self.findings)
-        evidence_limited = not self.summary.coverage_complete
+
+    def _check_verdict(self, has_likely: bool, evidence_limited: bool) -> None:
         if has_likely and evidence_limited:
             raise ValueError("likely DDoS findings require complete sufficient evidence")
         if self.findings:
@@ -1513,6 +1599,8 @@ class DDoSAttackReport(BaseModel):
             expected_verdict = "insufficient_evidence"
         if self.verdict != expected_verdict:
             raise ValueError("DDoS report verdict is inconsistent")
+
+    def _check_finding_confidences(self, evidence_limited: bool) -> None:
         for finding in self.findings:
             sample_limited = finding.attack_type != "MULTI_VECTOR" and (
                 (finding.metrics.record_count or 0) < 100
@@ -1532,6 +1620,8 @@ class DDoSAttackReport(BaseModel):
                 finding.attack_type == "MULTI_VECTOR" and expected not in {"low", "medium", "high"}
             ):
                 raise ValueError("DDoS finding confidence is inconsistent")
+
+    def _check_report_confidence(self) -> None:
         expected_confidence = {
             "attack_likely": "high",
             "no_clear_attack": "low",
@@ -1546,6 +1636,8 @@ class DDoSAttackReport(BaseModel):
             )
         if self.confidence != expected_confidence:
             raise ValueError("DDoS report confidence is inconsistent")
+
+    def _check_recommendations(self) -> None:
         expected_codes = {
             code for finding in self.findings for code in finding.recommendation_codes
         }
@@ -1556,6 +1648,8 @@ class DDoSAttackReport(BaseModel):
             range(1, len(self.recommendations) + 1)
         ):
             raise ValueError("DDoS recommendation priorities must be contiguous")
+
+    def _check_warnings_and_limitations(self) -> None:
         if not set(self.warnings) <= _DDOS_WARNING_CODES:
             raise ValueError("DDoS report contains an unknown warning code")
         if len(self.warnings) != len(set(self.warnings)):
@@ -1564,8 +1658,6 @@ class DDoSAttackReport(BaseModel):
             _DDOS_LIMITATION_CODES
         ):
             raise ValueError("DDoS report must preserve all mandatory limitations")
-        self._finite(self.model_dump(mode="python"))
-        return self
 
     @classmethod
     def _finite(cls, value: object) -> None:

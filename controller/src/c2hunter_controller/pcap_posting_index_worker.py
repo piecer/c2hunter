@@ -22,6 +22,7 @@ from .pcap_offset_index import (
     IndexAvailability,
     SourceIndexBinding,
     StructuralIndexLookup,
+    StructuralIndexSnapshot,
 )
 from .pcap_posting_index import (
     PostingIndexPermanentError,
@@ -32,6 +33,7 @@ from .pcap_posting_index import (
 from .pcap_posting_index_metrics import PcapPostingIndexMetrics
 from .pcap_posting_index_queue import (
     PostingIndexTask,
+    PostingIndexTaskSpec,
     PostingIndexTaskStatus,
     PostingSourceKind,
     sanitize_error_code,
@@ -155,6 +157,130 @@ class PostingIndexOperationBuilder(Protocol):
 type HeartbeatRepositoryFactory = Callable[[], tuple[PostingIndexRepository, Callable[[], None]]]
 
 
+def _posting_source_version(
+    repository: PostingIndexRepository, spec: PostingIndexTaskSpec
+) -> CaptureSourceVersion:
+    try:
+        source_version = (
+            repository.get_capture_source_version(spec.source_id)
+            if spec.source_kind == "PCAP_UPLOAD"
+            else repository.get_live_capture_source_version(spec.source_id)
+        )
+    except Exception as exc:
+        raise PostingIndexTransientError("POSTING_METADATA_UNAVAILABLE") from exc
+    if source_version is None:
+        raise PostingIndexPermanentError("POSTING_SOURCE_MISSING")
+    if (
+        source_version.source_kind != spec.source_kind
+        or source_version.source_id != spec.source_id
+        or source_version.source_version_id != spec.source_version_id
+        or source_version.source_size_bytes != spec.source_size_bytes
+        or source_version.source_sha256 != spec.source_sha256
+    ):
+        raise PostingIndexPermanentError("POSTING_SOURCE_STALE")
+    return source_version
+
+
+def _posting_parent(
+    repository: PostingIndexRepository,
+    spec: PostingIndexTaskSpec,
+    source_version: CaptureSourceVersion,
+) -> StructuralIndexSnapshot:
+    try:
+        structural_binding = SourceIndexBinding(
+            source_version.source_kind,
+            source_version.source_id,
+            source_version.source_version_id,
+            source_version.source_size_bytes,
+            source_version.source_sha256,
+            spec.capture_format,
+            spec.structural_schema_version,
+            spec.structural_parser_contract_version,
+        )
+        parent_lookup = repository.get_structural_index(structural_binding)
+    except (TypeError, ValueError) as exc:
+        raise PostingIndexPermanentError("POSTING_PARENT_INVALID") from exc
+    except Exception as exc:
+        raise PostingIndexTransientError("POSTING_METADATA_UNAVAILABLE") from exc
+    if parent_lookup.availability is not IndexAvailability.READY:
+        code = {
+            IndexAvailability.MISSING: "POSTING_PARENT_MISSING",
+            IndexAvailability.STALE: "POSTING_PARENT_STALE",
+            IndexAvailability.CORRUPT: "POSTING_PARENT_CORRUPT",
+            IndexAvailability.UNSUPPORTED_SCHEMA: "POSTING_PARENT_UNSUPPORTED",
+        }.get(parent_lookup.availability, "POSTING_PARENT_INVALID")
+        raise PostingIndexPermanentError(code)
+    parent = parent_lookup.snapshot
+    if (
+        parent is None
+        or parent.build_id != spec.parent_structural_build_id
+        or parent.index_sha256 != spec.parent_structural_index_sha256
+        or parent.binding != structural_binding
+    ):
+        raise PostingIndexPermanentError("POSTING_PARENT_STALE")
+    return parent
+
+
+def _unpack_posting_source(
+    opened: Any, spec: PostingIndexTaskSpec
+) -> tuple[dict[str, Any] | None, CaptureSource]:
+    metadata: dict[str, Any] | None = None
+    source_candidate: object
+    if spec.source_kind == "LIVE_SEGMENT":
+        if not isinstance(opened, tuple) or len(opened) != 2:
+            raise PostingIndexPermanentError("POSTING_SOURCE_INVALID")
+        metadata_candidate, source_candidate = opened
+        if not isinstance(metadata_candidate, dict):
+            _close_rejected_source(source_candidate)
+            raise PostingIndexPermanentError("POSTING_SOURCE_INVALID")
+        metadata = metadata_candidate
+    else:
+        source_candidate = opened
+    if not _is_capture_source(source_candidate):
+        _close_rejected_source(source_candidate)
+        raise PostingIndexPermanentError("POSTING_SOURCE_INVALID")
+    return metadata, source_candidate
+
+
+def _open_posting_source(
+    repository: PostingIndexRepository,
+    spec: PostingIndexTaskSpec,
+    source_version: CaptureSourceVersion,
+) -> CaptureSource:
+    try:
+        opened = (
+            repository.open_job_capture(spec.source_id)
+            if spec.source_kind == "PCAP_UPLOAD"
+            else repository.open_sensor_pcap(spec.source_id)
+        )
+    except Exception as exc:
+        raise PostingIndexTransientError("POSTING_SOURCE_OPEN_UNAVAILABLE") from exc
+    if opened is None:
+        raise PostingIndexPermanentError("POSTING_SOURCE_MISSING")
+    metadata, source = _unpack_posting_source(opened, spec)
+    opened_matches = getattr(source, "version_id", None) in {
+        None,
+        source_version.source_version_id,
+    }
+    if metadata is not None:
+        linked_object_key = metadata.get("object_key") or (
+            f"sensor-pcaps/{metadata.get('sensor_id')}/{spec.source_id}.pcap"
+        )
+        opened_matches = opened_matches and (
+            metadata.get("id") == spec.source_id
+            and linked_object_key == source_version.object_key
+            and metadata.get("size_bytes") == source_version.source_size_bytes
+            and metadata.get("sha256") == source_version.source_sha256
+        )
+    if not opened_matches:
+        try:
+            source.close()
+        except Exception:
+            logger.warning("stale posting source close failed", exc_info=True)
+        raise PostingIndexPermanentError("POSTING_SOURCE_STALE")
+    return source
+
+
 def create_posting_operation_builder(
     settings: Settings,
     *,
@@ -202,108 +328,11 @@ def create_posting_operation_builder(
             if cancelled():
                 raise PostingIndexTransientError("POSTING_BUILD_CANCELLED")
 
-            try:
-                source_version = (
-                    repository.get_capture_source_version(spec.source_id)
-                    if spec.source_kind == "PCAP_UPLOAD"
-                    else repository.get_live_capture_source_version(spec.source_id)
-                )
-            except Exception as exc:
-                raise PostingIndexTransientError("POSTING_METADATA_UNAVAILABLE") from exc
-            if source_version is None:
-                raise PostingIndexPermanentError("POSTING_SOURCE_MISSING")
-            if (
-                source_version.source_kind != spec.source_kind
-                or source_version.source_id != spec.source_id
-                or source_version.source_version_id != spec.source_version_id
-                or source_version.source_size_bytes != spec.source_size_bytes
-                or source_version.source_sha256 != spec.source_sha256
-            ):
-                raise PostingIndexPermanentError("POSTING_SOURCE_STALE")
-
-            try:
-                structural_binding = SourceIndexBinding(
-                    source_version.source_kind,
-                    source_version.source_id,
-                    source_version.source_version_id,
-                    source_version.source_size_bytes,
-                    source_version.source_sha256,
-                    spec.capture_format,
-                    spec.structural_schema_version,
-                    spec.structural_parser_contract_version,
-                )
-                parent_lookup = repository.get_structural_index(structural_binding)
-            except (TypeError, ValueError) as exc:
-                raise PostingIndexPermanentError("POSTING_PARENT_INVALID") from exc
-            except Exception as exc:
-                raise PostingIndexTransientError("POSTING_METADATA_UNAVAILABLE") from exc
-            if parent_lookup.availability is not IndexAvailability.READY:
-                code = {
-                    IndexAvailability.MISSING: "POSTING_PARENT_MISSING",
-                    IndexAvailability.STALE: "POSTING_PARENT_STALE",
-                    IndexAvailability.CORRUPT: "POSTING_PARENT_CORRUPT",
-                    IndexAvailability.UNSUPPORTED_SCHEMA: "POSTING_PARENT_UNSUPPORTED",
-                }.get(parent_lookup.availability, "POSTING_PARENT_INVALID")
-                raise PostingIndexPermanentError(code)
-            parent = parent_lookup.snapshot
-            if (
-                parent is None
-                or parent.build_id != spec.parent_structural_build_id
-                or parent.index_sha256 != spec.parent_structural_index_sha256
-                or parent.binding != structural_binding
-            ):
-                raise PostingIndexPermanentError("POSTING_PARENT_STALE")
+            source_version = _posting_source_version(repository, spec)
+            parent = _posting_parent(repository, spec, source_version)
             if cancelled():
                 raise PostingIndexTransientError("POSTING_BUILD_CANCELLED")
-
-            try:
-                opened = (
-                    repository.open_job_capture(spec.source_id)
-                    if spec.source_kind == "PCAP_UPLOAD"
-                    else repository.open_sensor_pcap(spec.source_id)
-                )
-            except Exception as exc:
-                raise PostingIndexTransientError("POSTING_SOURCE_OPEN_UNAVAILABLE") from exc
-            if opened is None:
-                raise PostingIndexPermanentError("POSTING_SOURCE_MISSING")
-
-            metadata: dict[str, Any] | None = None
-            source_candidate: object
-            if spec.source_kind == "LIVE_SEGMENT":
-                if not isinstance(opened, tuple) or len(opened) != 2:
-                    raise PostingIndexPermanentError("POSTING_SOURCE_INVALID")
-                metadata_candidate, source_candidate = opened
-                if not isinstance(metadata_candidate, dict):
-                    _close_rejected_source(source_candidate)
-                    raise PostingIndexPermanentError("POSTING_SOURCE_INVALID")
-                metadata = metadata_candidate
-            else:
-                source_candidate = opened
-            if not _is_capture_source(source_candidate):
-                _close_rejected_source(source_candidate)
-                raise PostingIndexPermanentError("POSTING_SOURCE_INVALID")
-            source = source_candidate
-
-            opened_matches = getattr(source, "version_id", None) in {
-                None,
-                source_version.source_version_id,
-            }
-            if metadata is not None:
-                linked_object_key = metadata.get("object_key") or (
-                    f"sensor-pcaps/{metadata.get('sensor_id')}/{spec.source_id}.pcap"
-                )
-                opened_matches = opened_matches and (
-                    metadata.get("id") == spec.source_id
-                    and linked_object_key == source_version.object_key
-                    and metadata.get("size_bytes") == source_version.source_size_bytes
-                    and metadata.get("sha256") == source_version.source_sha256
-                )
-            if not opened_matches:
-                try:
-                    source.close()
-                except Exception:
-                    logger.warning("stale posting source close failed", exc_info=True)
-                raise PostingIndexPermanentError("POSTING_SOURCE_STALE")
+            source = _open_posting_source(repository, spec, source_version)
 
             published_snapshot: PostingIndexSnapshot | None = None
 

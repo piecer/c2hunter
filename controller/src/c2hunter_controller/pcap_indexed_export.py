@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal, Protocol
 
@@ -28,6 +28,7 @@ from .pcap_posting_index import PostingIndexAvailability, PostingIndexIdentity
 from .pcap_posting_selection import (
     PostingSelectionRepository,
     _PostingSelectionPlan,
+    _PostingSelectionSourceProof,
     _select_analysis_posting_plan_from_snapshot,
 )
 
@@ -726,25 +727,12 @@ def _fence_indexed_source_proofs(
         _run_checks(check_cancelled, check_deadline)
 
 
-def collect_indexed_matches(
-    repository: IndexedExportRepository,
-    *,
+def _indexed_manifest(
     source_snapshot: Mapping[str, Any],
     selection_plan: _PostingSelectionPlan,
-    predicate: CompiledPacketPredicate,
-    internal_networks: Sequence[str],
     scan_max_bytes: int,
     scan_max_packets: int,
-    range_limits: RangePlanLimits,
-    checkpoint: Callable[..., None] | None = None,
-    check_cancelled: Callable[[], None] | None = None,
-    check_deadline: Callable[[], None] | None = None,
-) -> IndexedMatchBatch:
-    """Collect an all-or-nothing sparse-read batch without writer or publication I/O."""
-    checkpoint = checkpoint or (lambda **_progress: None)
-    check_cancelled = check_cancelled or (lambda: None)
-    check_deadline = check_deadline or (lambda: None)
-    _run_checks(check_cancelled, check_deadline)
+) -> tuple[list[Any], str]:
     manifest_value = source_snapshot.get("source_manifest")
     if (
         not isinstance(manifest_value, list)
@@ -769,6 +757,14 @@ def collect_indexed_matches(
         expected_source_kind == "PCAP_UPLOAD" and len(manifest) != 1
     ):
         raise IndexedFallback(IndexedFallbackReason.UNSUPPORTED_SOURCE)
+    return manifest, expected_source_kind
+
+
+def _validate_manifest_proofs(
+    manifest: list[Any],
+    expected_source_kind: str,
+    selection_plan: _PostingSelectionPlan,
+) -> None:
     for source_order, (descriptor_value, proof) in enumerate(
         zip(manifest, selection_plan.source_proofs, strict=True)
     ):
@@ -787,6 +783,13 @@ def collect_indexed_matches(
             or proof.source.source_sha256 != descriptor_value.get("sha256")
         ):
             raise IndexedFallback(IndexedFallbackReason.OWNERSHIP_CHANGED)
+
+
+def _selected_ordinals(
+    manifest: list[Any],
+    expected_source_kind: str,
+    selection_plan: _PostingSelectionPlan,
+) -> dict[int, list[int]]:
     selected_by_source: dict[int, list[int]] = {}
     for candidate in selection_plan.candidates.candidates:
         if candidate.source_order < 0 or candidate.source_order >= len(manifest):
@@ -805,73 +808,111 @@ def collect_indexed_matches(
         selected_by_source.setdefault(candidate.source_order, []).append(candidate.packet_index)
     if any(ordinals != sorted(set(ordinals)) for ordinals in selected_by_source.values()):
         raise IndexedFallback(IndexedFallbackReason.INDEX_CORRUPT)
+    return selected_by_source
 
-    from .pcap_stream import MatchedPacketRecord
 
-    records: list[Any] = []
-    planned_sources: list[_PlannedIndexedSource] = []
-    final_proofs: list[IndexedSourceIdentityProof] = []
-    source_manifest: list[tuple[str, str]] = []
-    truncation: list[str] = []
-    scanned_bytes = 0
-    scanned_packets = 0
-    scanned_sources = 0
-    total_source_bytes = sum(
-        proof.source.source_size_bytes for proof in selection_plan.source_proofs
+def _current_planning_source(
+    repository: IndexedExportRepository,
+    selection_plan: _PostingSelectionPlan,
+    source_order: int,
+    descriptor_value: object,
+) -> tuple[Mapping[str, Any], _PostingSelectionSourceProof, CaptureSourceVersion]:
+    # Revalidate after the cooperative check; do not reuse the admission-time binding.
+    if not isinstance(descriptor_value, Mapping) or descriptor_value.get("order") != source_order:
+        raise IndexedFallback(IndexedFallbackReason.UNSUPPORTED_SOURCE)
+    descriptor = descriptor_value
+    proof = selection_plan.source_proofs[source_order]
+    source_id = descriptor.get("id")
+    if not isinstance(source_id, str) or not source_id:
+        raise IndexedFallback(IndexedFallbackReason.UNSUPPORTED_SOURCE)
+    source = _current_source(repository, proof.source.source_kind, source_id)
+    if (
+        source is None
+        or _source_identity(source) != _source_identity(proof.source)
+        or source.source_version_id != descriptor.get("version_id")
+        or source.source_size_bytes != descriptor.get("size_bytes")
+        or source.source_sha256 != descriptor.get("sha256")
+    ):
+        raise IndexedFallback(IndexedFallbackReason.OWNERSHIP_CHANGED)
+    return descriptor, proof, source
+
+
+def _verify_index_identities(
+    repository: IndexedExportRepository,
+    source: CaptureSourceVersion,
+    proof: _PostingSelectionSourceProof,
+) -> StructuralIndexSnapshot:
+    compact_parent = repository.get_structural_index_identity(source)
+    if compact_parent.availability is IndexAvailability.MISSING:
+        raise IndexedFallback(IndexedFallbackReason.INDEX_UNAVAILABLE)
+    if (
+        compact_parent.availability is not IndexAvailability.READY
+        or compact_parent.identity != proof.parent_identity
+    ):
+        raise IndexedFallback(IndexedFallbackReason.INDEX_CORRUPT)
+    parent = proof.parent
+    if structural_index_identity(parent) != proof.parent_identity or not validate_structural_index(
+        parent
+    ):
+        raise IndexedFallback(IndexedFallbackReason.INDEX_CORRUPT)
+    posting = repository.get_posting_index_identity(source, proof.parent_identity)
+    if (
+        posting.availability is not PostingIndexAvailability.READY
+        or posting.identity != proof.posting_identity
+    ):
+        raise IndexedFallback(IndexedFallbackReason.OWNERSHIP_CHANGED)
+    return parent
+
+
+@dataclass
+class _IndexedReadPlan:
+    """Provisional request totals. No payload I/O until the complete plan is admitted."""
+
+    total_source_bytes: int
+    planned_sources: list[_PlannedIndexedSource] = field(default_factory=list)
+    final_proofs: list[IndexedSourceIdentityProof] = field(default_factory=list)
+    source_manifest: list[tuple[str, str]] = field(default_factory=list)
+    truncation: list[str] = field(default_factory=list)
+    scanned_bytes: int = 0
+    scanned_packets: int = 0
+    scanned_sources: int = 0
+    range_count: int = 0
+    selected_payload_bytes: int = 0
+    fetched_bytes: int = 0
+
+
+def _plan_indexed_reads(
+    repository: IndexedExportRepository,
+    manifest: list[Any],
+    selection_plan: _PostingSelectionPlan,
+    selected_by_source: dict[int, list[int]],
+    *,
+    scan_max_bytes: int,
+    scan_max_packets: int,
+    range_limits: RangePlanLimits,
+    check_cancelled: Callable[[], None],
+    check_deadline: Callable[[], None],
+) -> _IndexedReadPlan:
+    request = _IndexedReadPlan(
+        total_source_bytes=sum(
+            proof.source.source_size_bytes for proof in selection_plan.source_proofs
+        )
     )
-    range_count = 0
-    selected_payload_bytes = 0
-    fetched_bytes = 0
-
     for source_order, descriptor_value in enumerate(manifest):
         _run_checks(check_cancelled, check_deadline)
-        if (
-            not isinstance(descriptor_value, Mapping)
-            or descriptor_value.get("order") != source_order
-        ):
-            raise IndexedFallback(IndexedFallbackReason.UNSUPPORTED_SOURCE)
-        descriptor = descriptor_value
-        proof = selection_plan.source_proofs[source_order]
-        source_id = descriptor.get("id")
-        if not isinstance(source_id, str) or not source_id:
-            raise IndexedFallback(IndexedFallbackReason.UNSUPPORTED_SOURCE)
-        source = _current_source(repository, proof.source.source_kind, source_id)
-        if (
-            source is None
-            or _source_identity(source) != _source_identity(proof.source)
-            or source.source_version_id != descriptor.get("version_id")
-            or source.source_size_bytes != descriptor.get("size_bytes")
-            or source.source_sha256 != descriptor.get("sha256")
-        ):
-            raise IndexedFallback(IndexedFallbackReason.OWNERSHIP_CHANGED)
-        compact_parent = repository.get_structural_index_identity(source)
-        if compact_parent.availability is IndexAvailability.MISSING:
-            raise IndexedFallback(IndexedFallbackReason.INDEX_UNAVAILABLE)
-        if (
-            compact_parent.availability is not IndexAvailability.READY
-            or compact_parent.identity != proof.parent_identity
-        ):
-            raise IndexedFallback(IndexedFallbackReason.INDEX_CORRUPT)
-        parent = proof.parent
-        if structural_index_identity(
-            parent
-        ) != proof.parent_identity or not validate_structural_index(parent):
-            raise IndexedFallback(IndexedFallbackReason.INDEX_CORRUPT)
-        posting = repository.get_posting_index_identity(source, proof.parent_identity)
-        if (
-            posting.availability is not PostingIndexAvailability.READY
-            or posting.identity != proof.posting_identity
-        ):
-            raise IndexedFallback(IndexedFallbackReason.OWNERSHIP_CHANGED)
+        descriptor, proof, source = _current_planning_source(
+            repository, selection_plan, source_order, descriptor_value
+        )
+        parent = _verify_index_identities(repository, source, proof)
         _run_checks(check_cancelled, check_deadline)
 
-        remaining_bytes = scan_max_bytes - scanned_bytes
-        remaining_packets = scan_max_packets - scanned_packets
+        remaining_bytes = scan_max_bytes - request.scanned_bytes
+        remaining_packets = scan_max_packets - request.scanned_packets
         if remaining_packets < 1:
-            truncation.append("SOURCE_PACKET_LIMIT")
+            request.truncation.append("SOURCE_PACKET_LIMIT")
             break
         if remaining_bytes < 1:
-            truncation.append("SOURCE_BYTE_LIMIT")
+            request.truncation.append("SOURCE_BYTE_LIMIT")
             break
         ordinals = tuple(selected_by_source.get(source_order, ()))
         located = locate_selected_packets(
@@ -887,9 +928,9 @@ def collect_indexed_matches(
             located.locators, limits=_source_range_limits(range_limits)
         )
         _validate_exact_range_plan(plan, located.locators)
-        next_range_count = range_count + len(plan.ranges)
-        next_selected_payload_bytes = selected_payload_bytes + plan.selected_payload_bytes
-        next_fetched_bytes = fetched_bytes + plan.fetched_bytes
+        next_range_count = request.range_count + len(plan.ranges)
+        next_selected_payload_bytes = request.selected_payload_bytes + plan.selected_payload_bytes
+        next_fetched_bytes = request.fetched_bytes + plan.fetched_bytes
         if (
             next_range_count > range_limits.max_ranges
             or next_fetched_bytes > range_limits.max_total_fetched_bytes
@@ -898,40 +939,120 @@ def collect_indexed_matches(
         identity_proof = IndexedSourceIdentityProof(
             source, proof.parent_identity, proof.posting_identity
         )
-        planned_sources.append(
+        request.planned_sources.append(
             _PlannedIndexedSource(
                 source,
                 parent,
                 located,
                 plan,
                 str(descriptor.get("sensor_id", "")),
-                scanned_packets,
+                request.scanned_packets,
                 identity_proof,
             )
         )
-        scanned_bytes += located.scanned_bytes
-        scanned_packets += located.admitted_packet_count
+        request.scanned_bytes += located.scanned_bytes
+        request.scanned_packets += located.admitted_packet_count
         if located.admitted_packet_count:
-            scanned_sources += 1
-        source_manifest.append((source.source_id, source.source_sha256))
-        range_count = next_range_count
-        selected_payload_bytes = next_selected_payload_bytes
-        fetched_bytes = next_fetched_bytes
+            request.scanned_sources += 1
+        request.source_manifest.append((source.source_id, source.source_sha256))
+        request.range_count = next_range_count
+        request.selected_payload_bytes = next_selected_payload_bytes
+        request.fetched_bytes = next_fetched_bytes
         if located.byte_limited:
-            truncation.append("SOURCE_BYTE_LIMIT")
+            request.truncation.append("SOURCE_BYTE_LIMIT")
         if located.packet_limited:
-            truncation.append("SOURCE_PACKET_LIMIT")
-        final_proofs.append(identity_proof)
+            request.truncation.append("SOURCE_PACKET_LIMIT")
+        request.final_proofs.append(identity_proof)
         if located.byte_limited or located.packet_limited:
             break
 
     # Amplification is a weighted request-wide ratio. Checking source prefixes would
     # cause avoidable fallback when later selected payload makes the exact total safe.
     _validate_request_range_totals(
-        range_count=range_count,
-        fetched_bytes=fetched_bytes,
-        selected_payload_bytes=selected_payload_bytes,
+        range_count=request.range_count,
+        fetched_bytes=request.fetched_bytes,
+        selected_payload_bytes=request.selected_payload_bytes,
         limits=range_limits,
+    )
+    return request
+
+
+def _read_planned_packets(
+    repository: IndexedExportRepository,
+    planned: _PlannedIndexedSource,
+    *,
+    checkpoint: Callable[..., None],
+    check_cancelled: Callable[[], None],
+    check_deadline: Callable[[], None],
+) -> dict[int, bytes]:
+    source = planned.source
+    located = planned.located
+    plan = planned.range_plan
+    raw_packets: dict[int, bytes] = {
+        locator.packet_index: b"" for locator in located.locators if locator.captured_length == 0
+    }
+    for byte_range in plan.ranges:
+        _run_checks(check_cancelled, check_deadline)
+        checkpoint(
+            phase="SOURCE_FETCH",
+            scanned_packet_count=planned.scanned_packets_before,
+            requested_range_bytes=byte_range.length,
+        )
+        try:
+            content = repository.read_capture_range(source, byte_range.byte_range)
+        except CaptureRangeError as exc:
+            raise _fallback_for_range_error(exc) from exc
+        if type(content) is not bytes or len(content) != byte_range.length:
+            raise IndexedFallback(IndexedFallbackReason.RANGE_SHORT)
+        _run_checks(check_cancelled, check_deadline)
+        for packet_slice in byte_range.packet_slices:
+            start = packet_slice.data_offset - byte_range.offset
+            end = start + packet_slice.captured_length
+            packet_bytes = content[start:end]
+            if start < 0 or len(packet_bytes) != packet_slice.captured_length:
+                raise IndexedFallback(IndexedFallbackReason.RANGE_SHORT)
+            raw_packets[packet_slice.packet_index] = packet_bytes
+    return raw_packets
+
+
+def collect_indexed_matches(
+    repository: IndexedExportRepository,
+    *,
+    source_snapshot: Mapping[str, Any],
+    selection_plan: _PostingSelectionPlan,
+    predicate: CompiledPacketPredicate,
+    internal_networks: Sequence[str],
+    scan_max_bytes: int,
+    scan_max_packets: int,
+    range_limits: RangePlanLimits,
+    checkpoint: Callable[..., None] | None = None,
+    check_cancelled: Callable[[], None] | None = None,
+    check_deadline: Callable[[], None] | None = None,
+) -> IndexedMatchBatch:
+    """Collect an all-or-nothing sparse-read batch without writer or publication I/O."""
+    checkpoint = checkpoint or (lambda **_progress: None)
+    check_cancelled = check_cancelled or (lambda: None)
+    check_deadline = check_deadline or (lambda: None)
+    _run_checks(check_cancelled, check_deadline)
+    manifest, source_kind = _indexed_manifest(
+        source_snapshot, selection_plan, scan_max_bytes, scan_max_packets
+    )
+    _validate_manifest_proofs(manifest, source_kind, selection_plan)
+    selected_by_source = _selected_ordinals(manifest, source_kind, selection_plan)
+
+    from .pcap_stream import MatchedPacketRecord
+
+    records: list[Any] = []
+    request = _plan_indexed_reads(
+        repository,
+        manifest,
+        selection_plan,
+        selected_by_source,
+        scan_max_bytes=scan_max_bytes,
+        scan_max_packets=scan_max_packets,
+        range_limits=range_limits,
+        check_cancelled=check_cancelled,
+        check_deadline=check_deadline,
     )
 
     # Recheck the complete admitted plan before the first range read. This catches
@@ -939,49 +1060,27 @@ def collect_indexed_matches(
     _run_checks(check_cancelled, check_deadline)
     _fence_indexed_source_proofs(
         repository,
-        final_proofs,
+        request.final_proofs,
         check_cancelled=check_cancelled,
         check_deadline=check_deadline,
     )
 
     # Fetch and decode only after every per-source plan and global total is admitted.
-    for planned in planned_sources:
+    for planned in request.planned_sources:
         _fence_indexed_source_proofs(
             repository,
             (planned.identity_proof,),
             check_cancelled=check_cancelled,
             check_deadline=check_deadline,
         )
-        source = planned.source
-        located = planned.located
-        plan = planned.range_plan
-        raw_packets: dict[int, bytes] = {
-            locator.packet_index: b""
-            for locator in located.locators
-            if locator.captured_length == 0
-        }
-        for byte_range in plan.ranges:
-            _run_checks(check_cancelled, check_deadline)
-            checkpoint(
-                phase="SOURCE_FETCH",
-                scanned_packet_count=planned.scanned_packets_before,
-                requested_range_bytes=byte_range.length,
-            )
-            try:
-                content = repository.read_capture_range(source, byte_range.byte_range)
-            except CaptureRangeError as exc:
-                raise _fallback_for_range_error(exc) from exc
-            if type(content) is not bytes or len(content) != byte_range.length:
-                raise IndexedFallback(IndexedFallbackReason.RANGE_SHORT)
-            _run_checks(check_cancelled, check_deadline)
-            for packet_slice in byte_range.packet_slices:
-                start = packet_slice.data_offset - byte_range.offset
-                end = start + packet_slice.captured_length
-                packet_bytes = content[start:end]
-                if start < 0 or len(packet_bytes) != packet_slice.captured_length:
-                    raise IndexedFallback(IndexedFallbackReason.RANGE_SHORT)
-                raw_packets[packet_slice.packet_index] = packet_bytes
-        for locator in located.locators:
+        raw_packets = _read_planned_packets(
+            repository,
+            planned,
+            checkpoint=checkpoint,
+            check_cancelled=check_cancelled,
+            check_deadline=check_deadline,
+        )
+        for locator in planned.located.locators:
             if locator.packet_index % 256 == 0:
                 _run_checks(check_cancelled, check_deadline)
             selected_packet_bytes = raw_packets.get(locator.packet_index)
@@ -1002,12 +1101,15 @@ def collect_indexed_matches(
                 records.append(
                     MatchedPacketRecord.from_export_packet(packet, sensor_id=planned.sensor_id)
                 )
+        # Release the batch before fetching the next source. Loop locals can
+        # still reference the last decoded packet, even when it didn't match.
+        del raw_packets
 
     # Exact post-fence for every admitted source. Cancellation/deadline remain outside fallback.
     _run_checks(check_cancelled, check_deadline)
     _fence_indexed_source_proofs(
         repository,
-        final_proofs,
+        request.final_proofs,
         check_cancelled=check_cancelled,
         check_deadline=check_deadline,
     )
@@ -1015,17 +1117,17 @@ def collect_indexed_matches(
     return IndexedMatchBatch(
         tuple(records),
         len(manifest),
-        scanned_sources,
-        total_source_bytes,
-        scanned_bytes,
-        scanned_packets,
-        tuple(source_manifest),
-        tuple(dict.fromkeys(truncation)),
-        range_count,
-        selected_payload_bytes,
-        fetched_bytes,
-        tuple(final_proofs),
-        sum(len(planned.located.locators) for planned in planned_sources),
+        request.scanned_sources,
+        request.total_source_bytes,
+        request.scanned_bytes,
+        request.scanned_packets,
+        tuple(request.source_manifest),
+        tuple(dict.fromkeys(request.truncation)),
+        request.range_count,
+        request.selected_payload_bytes,
+        request.fetched_bytes,
+        tuple(request.final_proofs),
+        sum(len(planned.located.locators) for planned in request.planned_sources),
     )
 
 

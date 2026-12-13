@@ -18,7 +18,7 @@ from .security import Role
 
 if TYPE_CHECKING:
     from .historical_baseline_api import BaselineTransport
-    from .repositories import Repository
+    from .repository_ports import AIRunReader
 
 RUN_FIELDS = frozenset(
     {
@@ -145,7 +145,7 @@ def saved_page(run: dict[str, Any], field: str, offset: int, limit: int) -> dict
     }
 
 
-def saved_pages_router(repository: Repository, transport: BaselineTransport) -> APIRouter:
+def saved_pages_router(repository: AIRunReader, transport: BaselineTransport) -> APIRouter:
     router = APIRouter(prefix="/api/v1/ai-runs")
 
     def read(run_id: str, field: str, offset: int, limit: int) -> dict[str, Any]:
