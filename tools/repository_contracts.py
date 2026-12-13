@@ -166,6 +166,10 @@ SHARED_CASES = (
     f"{CONTRACTS}::test_integration_settings_conflict_and_reuse",
     f"{CONTRACTS}::test_flow_label_order_and_reassignment",
     f"{CONTRACTS}::test_allowlist_replacement_and_delete",
+    f"{CONTRACTS}::test_ai_run_replay_and_terminal_winner",
+    f"{CONTRACTS}::test_ai_descendant_duplicate_policies",
+    f"{CONTRACTS}::test_historical_ai_admission_replays_snapshot",
+    f"{CONTRACTS}::test_explicit_audit_appends_detached_events",
 )
 ADAPTERS = {
     f"{case}[{backend}]": backend

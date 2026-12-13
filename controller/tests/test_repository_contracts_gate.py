@@ -26,6 +26,10 @@ SHARED_CASES = (
     "test_integration_settings_conflict_and_reuse",
     "test_flow_label_order_and_reassignment",
     "test_allowlist_replacement_and_delete",
+    "test_ai_run_replay_and_terminal_winner",
+    "test_ai_descendant_duplicate_policies",
+    "test_historical_ai_admission_replays_snapshot",
+    "test_explicit_audit_appends_detached_events",
 )
 
 
@@ -69,7 +73,7 @@ def test_no_default_remote_or_indirect_database(tmp_path, dsn):
     assert borrowed.read_text() == CANARY
 
 
-@pytest.mark.parametrize("name", SHARED_CASES)
+@pytest.mark.parametrize("name", [*SHARED_CASES, PUBLICATION_CASE])
 def test_claimed_postgres_cell_rejects_wrong_adapter_or_connection_double(monkeypatch, name):
     from c2hunter_controller.production import PostgresRepository
     from c2hunter_controller.repositories import MemoryRepository
@@ -77,7 +81,8 @@ def test_claimed_postgres_cell_rejects_wrong_adapter_or_connection_double(monkey
     monkeypatch.syspath_prepend(str(ROOT))
     gate = importlib.import_module("tools.repository_contracts")
 
-    item = SimpleNamespace(nodeid=f"{gate.CONTRACTS}::{name}[postgres]", funcargs={})
+    suite = "tests/test_result_publication.py" if name == PUBLICATION_CASE else gate.CONTRACTS
+    item = SimpleNamespace(nodeid=f"{suite}::{name}[postgres]", funcargs={})
     item.funcargs["adapter"] = MemoryRepository()
     with pytest.raises(RuntimeError, match="wrong adapter"):
         gate.verify_backend(item)
