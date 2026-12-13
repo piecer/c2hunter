@@ -18,6 +18,14 @@ SCRIPT = Path("tools/repository_contracts.py")
 DSN = "C2H_TEST_OWNED_POSTGRES_DSN"
 CANARY = "unpublished-fixture-canary"
 NATIVE_SUITES = ("candidate_result", "candidate_workflow", "detector_preset")
+SHARED_CASES = (
+    "test_signature_round_trip",
+    "test_signature_delete_http",
+    "test_sensor_replacement_and_group_isolation",
+    "test_integration_settings_conflict_and_reuse",
+    "test_flow_label_order_and_reassignment",
+    "test_allowlist_replacement_and_delete",
+)
 
 
 def run_gate(root, **env):
@@ -60,7 +68,7 @@ def test_no_default_remote_or_indirect_database(tmp_path, dsn):
     assert borrowed.read_text() == CANARY
 
 
-@pytest.mark.parametrize("name", ["test_signature_round_trip", "test_signature_delete_http"])
+@pytest.mark.parametrize("name", SHARED_CASES)
 def test_claimed_postgres_cell_rejects_wrong_adapter_or_connection_double(monkeypatch, name):
     from c2hunter_controller.production import PostgresRepository
     from c2hunter_controller.repositories import MemoryRepository
@@ -224,11 +232,13 @@ def matrix(tmp_path, native_cases):
                 lines.append(f"@pytest.mark.parametrize('i', {ids!r})")
             lines.append(f"def {name}({'i' if ids else ''}): pass")
         (tmp_path / "controller" / suite).write_text("\n".join(lines) + "\n")
-    (tests / "test_repository_contracts.py").write_text(
-        "import pytest\n@pytest.mark.parametrize('adapter', ['memory', 'sqlite', 'postgres'])\n"
-        "def test_signature_round_trip(adapter): pass\n"
+    shared = "".join(
         "@pytest.mark.parametrize('adapter', ['memory', 'sqlite', 'postgres'])\n"
-        "def test_signature_delete_http(adapter): pass\n"
+        f"def {case}(adapter): pass\n"
+        for case in SHARED_CASES
+    )
+    (tests / "test_repository_contracts.py").write_text(
+        f"import pytest\n{shared}"
         "def test_sqlite_delete_rollback_and_reuse(): pass\n"
         "@pytest.mark.parametrize('failure', [False, True])\n"
         "def test_sqlite_delete_borrows_an_active_transaction(failure): pass\n"
@@ -307,13 +317,14 @@ def test_launcher_rejects_equal_count_native_parameter_substitution(matrix):
 @pytest.mark.parametrize(
     "case",
     [
+        *SHARED_CASES,
         "test_sqlite_delete_rollback_and_reuse",
         "test_sqlite_delete_borrows_an_active_transaction",
         "test_sqlite_signature_delete_after_failed_patch",
         "test_sqlite_signature_save_borrows_an_active_transaction",
     ],
 )
-def test_launcher_rejects_substitution_of_sqlite_ownership_contracts(matrix, case):
+def test_launcher_rejects_substitution_of_repository_contracts(matrix, case):
     (matrix / "fault").write_text("none")
     path = matrix / "controller/tests/test_repository_contracts.py"
     source = path.read_text()
@@ -389,7 +400,7 @@ def test_launcher_requires_complete_passing_collection_and_private_fixture(matri
         assert "test_signature_delete_http[postgres]" in result.stderr
     if fault == "none":
         for adapter in ("memory", "sqlite", "postgres"):
-            for case in ("test_signature_round_trip", "test_signature_delete_http"):
+            for case in SHARED_CASES:
                 assert f"{case}[{adapter}]" in result.stdout
         assert "test_first_success_preserves_parts_and_duplicate_keeps_analyst_edit[postgres]" in (
             result.stdout

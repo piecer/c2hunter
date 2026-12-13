@@ -1,4 +1,4 @@
-"""The same signature contract against all three real repository implementations."""
+"""Shared behavior and intentional differences across the three repository backends."""
 
 import json
 import sqlite3
@@ -11,6 +11,7 @@ from publication_fixtures import publication_adapter  # noqa: F401
 
 from c2hunter_controller.app import create_app
 from c2hunter_controller.config import Settings
+from c2hunter_controller.production import PostgresRepository
 from c2hunter_controller.repositories import SQLiteRepository
 
 
@@ -42,6 +43,76 @@ def test_signature_delete_http(adapter):
     missing = client.delete("/api/v1/payload-signatures/shared")
     assert missing.status_code == 404
     assert missing.json()["error"]["code"] == "SIGNATURE_NOT_FOUND"
+
+
+def test_sensor_replacement_and_group_isolation(adapter):
+    assert adapter.get_sensor("shared") is None
+    assert adapter.list_sensors() == adapter.list_groups() == []
+    group = {"id": "shared", "name": "group"}
+    assert adapter.create_group(group) == group
+    original = {"sensor_id": "shared", "name": "first", "tags": ["old"]}
+    assert adapter.upsert_sensor(original) == original
+    original["tags"].clear()
+    assert adapter.get_sensor("shared")["tags"] == ["old"]
+    replacement = {"sensor_id": "shared", "name": "second"}
+    assert adapter.upsert_sensor(replacement) == replacement
+    with pytest.raises(KeyError, match="sensor_id"):
+        adapter.upsert_sensor({"id": "shared"})
+    assert adapter.get_sensor("shared") == replacement
+    assert adapter.list_sensors() == [replacement]
+    assert adapter.list_groups() == [group]
+
+
+def test_integration_settings_conflict_and_reuse(adapter):
+    first = {"version": 1, "options": {"enabled": True}}
+    second = {"version": 2, "options": {"enabled": False}}
+    assert adapter.get_integration_settings() is None
+    assert adapter.save_integration_settings(first, expected_version=1) == (None, "CONFLICT")
+    assert adapter.get_integration_settings() is None
+    assert adapter.save_integration_settings(first, expected_version=0) == (first, "OK")
+    current, outcome = adapter.save_integration_settings(second, expected_version=0)
+    assert (current, outcome) == (first, "CONFLICT")
+    current["options"].clear()
+    assert adapter.get_integration_settings() == first
+    assert adapter.save_integration_settings(second, expected_version=1) == (second, "OK")
+    assert adapter.get_integration_settings() == second
+
+
+def test_flow_label_order_and_reassignment(adapter):
+    assert adapter.list_flow_labels() == []
+    late = {"id": "z", "job_id": "one", "created_at": "2026-01-02"}
+    tied = {**late, "id": "a"}
+    early = {**late, "id": "b", "created_at": "2026-01-01"}
+    for label in (late, tied, early):
+        assert adapter.save_flow_label(label) == label
+    # A stable date sort retains the backend's existing order on ties.
+    same_date = [tied, late] if isinstance(adapter, PostgresRepository) else [late, tied]
+    assert adapter.list_flow_labels() == [early, *same_date]
+    assert adapter.list_flow_labels("one") == [early, *same_date]
+    assert adapter.list_flow_labels("two") == []
+    moved = {**early, "job_id": "two"}
+    assert adapter.save_flow_label(moved) == moved
+    with pytest.raises(KeyError, match="id"):
+        adapter.save_flow_label({"job_id": "two"})
+    assert adapter.list_flow_labels("one") == same_date
+    assert adapter.list_flow_labels("two") == [moved]
+    assert adapter.list_flow_labels() == [moved, *same_date]
+
+
+def test_allowlist_replacement_and_delete(adapter):
+    assert adapter.list_allowlist() == []
+    assert adapter.delete_allowlist("shared") is False
+    item = {"id": "shared", "description": "old"}
+    replacement = {"id": "shared", "description": "new"}
+    assert adapter.save_allowlist(item) == item
+    assert adapter.list_allowlist() == [item]
+    assert adapter.save_allowlist(replacement) == replacement
+    with pytest.raises(KeyError, match="id"):
+        adapter.save_allowlist({})
+    assert adapter.list_allowlist() == [replacement]
+    assert adapter.delete_allowlist("shared") is True
+    assert adapter.list_allowlist() == []
+    assert adapter.delete_allowlist("shared") is False
 
 
 def test_sqlite_delete_rollback_and_reuse(tmp_path):
