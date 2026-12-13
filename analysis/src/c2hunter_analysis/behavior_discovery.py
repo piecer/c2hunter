@@ -217,10 +217,12 @@ def _flow_order(flow: Flow) -> tuple[object, ...]:
     )
 
 
-def discover_behavior_candidates(
-    context: AnalysisContext, *, trusted_peers: set[str] | None = None
-) -> BehaviorDiscoveryResult:
-    """Return relative behavior candidates without changing rule scores."""
+_StreamKey = tuple[str, str, str, int]
+_Streams = dict[_StreamKey, list[Flow]]
+_Baseline = tuple[str, float, float, int]
+
+
+def _admission_failure(context: AnalysisContext) -> BehaviorDiscoveryResult | None:
     if context.start.utcoffset() is None or context.end.utcoffset() is None:
         return BehaviorDiscoveryResult((), 0, 0, ("INVALID_ANALYSIS_WINDOW",))
     if len(context.flows) > MAX_INPUT_FLOWS:
@@ -256,17 +258,11 @@ def discover_behavior_candidates(
             0,
             (f"SYN_OBSERVATION_BUDGET_EXCEEDED:{MAX_SYN_OBSERVATIONS};PEER_COUNTS_NOT_ENUMERATED",),
         )
-    warnings: set[str] = set()
-    valid = []
-    for flow in context.flows:
-        if _valid_row(flow):
-            valid.append(flow)
-        else:
-            warnings.add("INVALID_FLOW_ROWS_SKIPPED")
-    context = replace(context, flows=sorted(valid, key=_flow_order))
-    grouped: dict[str, dict[tuple[str, str, str, int], list[Flow]]] = defaultdict(
-        lambda: defaultdict(list)
-    )
+    return None
+
+
+def _group_streams(context: AnalysisContext) -> dict[str, _Streams]:
+    grouped: dict[str, _Streams] = defaultdict(lambda: defaultdict(list))
     for flow in context.scoped_flows():
         if flow.direction.upper() == "OUTBOUND":
             peer, host, port = flow.destination_ip, flow.source_ip, flow.destination_port
@@ -285,6 +281,175 @@ def discover_behavior_candidates(
             continue
         key = (host, flow.sensor_id, flow.protocol.upper(), port)
         grouped[peer][key].append(flow)
+    return grouped
+
+
+def _retained_streams(
+    context: AnalysisContext, streams: _Streams, retry_duplicates: set[int], warnings: set[str]
+) -> _Streams:
+    suppressed = outbound_control_flood_flow_ids(
+        context, (flow for rows in streams.values() for flow in rows)
+    )
+    retained = {
+        key: [
+            flow for flow in rows if id(flow) not in suppressed and id(flow) not in retry_duplicates
+        ]
+        for key, rows in streams.items()
+    }
+    if any(len(retained[key]) < len(streams[key]) for key in streams):
+        warnings.add("SUPPRESSED_CONTROL_OR_RETRY_ROWS")
+    return {key: rows for key, rows in retained.items() if rows}
+
+
+def _packet_intervals(outbound: list[Flow], warnings: set[str]) -> tuple[bool, list[float]]:
+    packet_level = all(flow.packet_count == 1 and flow.duration_seconds == 0 for flow in outbound)
+    times = sorted({flow.timestamp.timestamp() for flow in outbound}) if packet_level else []
+    intervals = [right - left for left, right in zip(times, times[1:], strict=False)]
+    if not packet_level:
+        warnings.add("AGGREGATED_FLOW_TIMING_UNAVAILABLE")
+    return packet_level, intervals
+
+
+def _profile(
+    peer: str,
+    streams: _Streams,
+    key: _StreamKey,
+    rows: tuple[Flow, ...],
+    outbound: list[Flow],
+    warnings: set[str],
+) -> _Profile:
+    packet_level, intervals = _packet_intervals(outbound, warnings)
+    total_bytes = sum(flow.total_bytes for flow in rows)
+    outbound_share = (
+        sum(flow.total_bytes for flow in outbound) / total_bytes
+        if total_bytes and not any(flow.bidirectional for flow in rows)
+        else None
+    )
+    return _Profile(
+        peer,
+        rows,
+        key[0],
+        key[2],
+        key[3],
+        _dispersion(intervals) if len(intervals) >= MIN_RECORDS - 1 else None,
+        _dispersion([flow.total_bytes / flow.packet_count for flow in outbound]),
+        outbound_share,
+        packet_level,
+        tuple(sorted({key[0] for key in streams})),
+        tuple(sorted({key[2] for key in streams})),
+        tuple(sorted({key[3] for key in streams})),
+        min(flow.timestamp for rows in streams.values() for flow in rows),
+        max(
+            flow.timestamp + timedelta(seconds=flow.duration_seconds)
+            for rows in streams.values()
+            for flow in rows
+        ),
+    )
+
+
+def _cohort_baselines(cohort: list[_Profile]) -> list[_Baseline]:
+    baselines = []
+    for attribute in ("recurrence", "size_dispersion", "outbound_share"):
+        values = [value for profile in cohort if (value := getattr(profile, attribute)) is not None]
+        if len(values) < MIN_COHORT_PEERS:
+            continue
+        center = median(values)
+        scale = max(DISPERSION_FLOOR, 1.4826 * median(abs(v - center) for v in values))
+        baselines.append((attribute, center, scale, len(values)))
+    return baselines
+
+
+def _relative_factors(profile: _Profile, baselines: list[_Baseline]) -> list[PrefilterFactor]:
+    factors = []
+    for attribute, center, scale, cohort_peers in baselines:
+        observed = getattr(profile, attribute)
+        if observed is None:
+            continue
+        z = (abs(center - observed) if attribute == "outbound_share" else center - observed) / scale
+        if z < ROBUST_Z_THRESHOLD:
+            continue
+        factors.append(
+            PrefilterFactor(
+                name={
+                    "recurrence": "RELATIVE_RECURRENCE",
+                    "size_dispersion": "RELATIVE_RECORD_SIZE_STABILITY",
+                    "outbound_share": "RELATIVE_DIRECTION_BALANCE",
+                }[attribute],
+                points=round(min(30.0, 10.0 + z), 3),
+                explanation=(
+                    "Directional byte share differs from same-job service peers."
+                    if attribute == "outbound_share"
+                    else "Lower normalized dispersion than same-job service peers."
+                ),
+                metrics={
+                    "observed_value": observed,
+                    "cohort_median": center,
+                    "robust_z": z,
+                    "cohort_peers": cohort_peers,
+                    "record_count": len(profile.rows),
+                    "host": profile.host,
+                    "sensor": profile.rows[0].sensor_id,
+                    "protocol": profile.protocol,
+                    "service_port": profile.port,
+                },
+            )
+        )
+    return factors
+
+
+def _candidate(
+    context: AnalysisContext, profile: _Profile, factors: list[PrefilterFactor], warnings: set[str]
+) -> BehaviorCandidate:
+    clock = context.clock_offsets_ms.get(profile.rows[0].sensor_id, 0.0)
+    uncertain_clock = not _finite_nonnegative(abs(clock)) or abs(clock) > 2000
+    if uncertain_clock:
+        warnings.add("CAPTURE_CLOCK_UNCERTAINTY")
+        factors.append(
+            PrefilterFactor(
+                name="CAPTURE_CLOCK_UNCERTAINTY",
+                points=-10.0,
+                explanation=(
+                    "Reported sensor clock quality reduces confidence, not threat evidence."
+                ),
+                metrics={"clock_quality": "uncertain"},
+            )
+        )
+    return BehaviorCandidate(
+        candidate_ip=profile.peer,
+        anomaly_score=sum(factor.points for factor in factors),
+        internal_hosts=profile.hosts,
+        protocols=profile.protocols,
+        ports=profile.ports,
+        first_seen=profile.first_seen,
+        last_seen=profile.last_seen,
+        factors=tuple(factors),
+        limitations=(
+            "JOB_LOCAL_NO_HISTORICAL_BASELINE",
+            "CAPTURE_COMPLETENESS_UNVERIFIED",
+            "RECORD_MEANS_NOT_PACKET_SIZE_DISTRIBUTION",
+            "PRIMARY_STREAM_ONLY",
+            *(("CAPTURE_CLOCK_UNCERTAINTY",) if uncertain_clock else ()),
+            *(("AGGREGATED_FLOW_TIMING_UNAVAILABLE",) if not profile.packet_level else ()),
+        ),
+    )
+
+
+def discover_behavior_candidates(
+    context: AnalysisContext, *, trusted_peers: set[str] | None = None
+) -> BehaviorDiscoveryResult:
+    """Return relative behavior candidates without changing rule scores."""
+    failure = _admission_failure(context)
+    if failure is not None:
+        return failure
+    warnings: set[str] = set()
+    valid = []
+    for flow in context.flows:
+        if _valid_row(flow):
+            valid.append(flow)
+        else:
+            warnings.add("INVALID_FLOW_ROWS_SKIPPED")
+    context = replace(context, flows=sorted(valid, key=_flow_order))
+    grouped = _group_streams(context)
     if len(grouped) > MAX_PEERS:
         return BehaviorDiscoveryResult(
             (), 0, len(grouped), tuple(sorted(warnings | {f"PEER_BUDGET_EXCEEDED:{MAX_PEERS}"}))
@@ -297,20 +462,7 @@ def discover_behavior_candidates(
             (), 0, len(grouped), tuple(sorted(warnings | {"SUPPRESSION_UNAVAILABLE"}))
         )
     for peer, streams in sorted(grouped.items()):
-        suppressed = outbound_control_flood_flow_ids(
-            context, (flow for rows in streams.values() for flow in rows)
-        )
-        retained = {
-            key: [
-                flow
-                for flow in rows
-                if id(flow) not in suppressed and id(flow) not in retry_duplicates
-            ]
-            for key, rows in streams.items()
-        }
-        if any(len(retained[key]) < len(streams[key]) for key in streams):
-            warnings.add("SUPPRESSED_CONTROL_OR_RETRY_ROWS")
-        streams = {key: rows for key, rows in retained.items() if rows}
+        streams = _retained_streams(context, streams, retry_duplicates, warnings)
         if not streams:
             continue
         if trusted_peers and peer in trusted_peers:
@@ -325,41 +477,8 @@ def discover_behavior_candidates(
         if len(outbound) < MIN_RECORDS:
             warnings.add("INSUFFICIENT_STREAM_SAMPLES")
             continue
-        packet_level = all(
-            flow.packet_count == 1 and flow.duration_seconds == 0 for flow in outbound
-        )
-        times = sorted({flow.timestamp.timestamp() for flow in outbound}) if packet_level else []
-        intervals = [right - left for left, right in zip(times, times[1:], strict=False)]
-        if not packet_level:
-            warnings.add("AGGREGATED_FLOW_TIMING_UNAVAILABLE")
-        total_bytes = sum(flow.total_bytes for flow in rows)
-        outbound_share = (
-            sum(flow.total_bytes for flow in outbound) / total_bytes
-            if total_bytes and not any(flow.bidirectional for flow in rows)
-            else None
-        )
-        profiles.append(
-            _Profile(
-                peer,
-                rows,
-                key[0],
-                key[2],
-                key[3],
-                _dispersion(intervals) if len(intervals) >= MIN_RECORDS - 1 else None,
-                _dispersion([flow.total_bytes / flow.packet_count for flow in outbound]),
-                outbound_share,
-                packet_level,
-                tuple(sorted({key[0] for key in streams})),
-                tuple(sorted({key[2] for key in streams})),
-                tuple(sorted({key[3] for key in streams})),
-                min(flow.timestamp for rows in streams.values() for flow in rows),
-                max(
-                    flow.timestamp + timedelta(seconds=flow.duration_seconds)
-                    for rows in streams.values()
-                    for flow in rows
-                ),
-            )
-        )
+        profiles.append(_profile(peer, streams, key, rows, outbound, warnings))
+
     cohorts: dict[tuple[str, int, bool], list[_Profile]] = defaultdict(list)
     for profile in profiles:
         cohorts[profile.protocol, profile.port, profile.packet_level].append(profile)
@@ -368,93 +487,12 @@ def discover_behavior_candidates(
         if len(cohort) < MIN_COHORT_PEERS:
             warnings.add("INSUFFICIENT_SERVICE_COHORT")
             continue
-        baselines = []
-        for attribute in ("recurrence", "size_dispersion", "outbound_share"):
-            values = [
-                value for profile in cohort if (value := getattr(profile, attribute)) is not None
-            ]
-            if len(values) < MIN_COHORT_PEERS:
-                continue
-            center = median(values)
-            scale = max(DISPERSION_FLOOR, 1.4826 * median(abs(v - center) for v in values))
-            baselines.append((attribute, center, scale, len(values)))
+        baselines = _cohort_baselines(cohort)
         for profile in cohort:
-            factors = []
-            for attribute, center, scale, cohort_peers in baselines:
-                observed = getattr(profile, attribute)
-                if observed is None:
-                    continue
-                z = (
-                    abs(center - observed) if attribute == "outbound_share" else center - observed
-                ) / scale
-                if z < ROBUST_Z_THRESHOLD:
-                    continue
-                factors.append(
-                    PrefilterFactor(
-                        name={
-                            "recurrence": "RELATIVE_RECURRENCE",
-                            "size_dispersion": "RELATIVE_RECORD_SIZE_STABILITY",
-                            "outbound_share": "RELATIVE_DIRECTION_BALANCE",
-                        }[attribute],
-                        points=round(min(30.0, 10.0 + z), 3),
-                        explanation=(
-                            "Directional byte share differs from same-job service peers."
-                            if attribute == "outbound_share"
-                            else "Lower normalized dispersion than same-job service peers."
-                        ),
-                        metrics={
-                            "observed_value": observed,
-                            "cohort_median": center,
-                            "robust_z": z,
-                            "cohort_peers": cohort_peers,
-                            "record_count": len(profile.rows),
-                            "host": profile.host,
-                            "sensor": profile.rows[0].sensor_id,
-                            "protocol": profile.protocol,
-                            "service_port": profile.port,
-                        },
-                    )
-                )
+            factors = _relative_factors(profile, baselines)
             if len(factors) < 2:
                 continue
-            clock = context.clock_offsets_ms.get(profile.rows[0].sensor_id, 0.0)
-            uncertain_clock = not _finite_nonnegative(abs(clock)) or abs(clock) > 2000
-            if uncertain_clock:
-                warnings.add("CAPTURE_CLOCK_UNCERTAINTY")
-                factors.append(
-                    PrefilterFactor(
-                        name="CAPTURE_CLOCK_UNCERTAINTY",
-                        points=-10.0,
-                        explanation=(
-                            "Reported sensor clock quality reduces confidence, not threat evidence."
-                        ),
-                        metrics={"clock_quality": "uncertain"},
-                    )
-                )
-            candidates.append(
-                BehaviorCandidate(
-                    candidate_ip=profile.peer,
-                    anomaly_score=sum(factor.points for factor in factors),
-                    internal_hosts=profile.hosts,
-                    protocols=profile.protocols,
-                    ports=profile.ports,
-                    first_seen=profile.first_seen,
-                    last_seen=profile.last_seen,
-                    factors=tuple(factors),
-                    limitations=(
-                        "JOB_LOCAL_NO_HISTORICAL_BASELINE",
-                        "CAPTURE_COMPLETENESS_UNVERIFIED",
-                        "RECORD_MEANS_NOT_PACKET_SIZE_DISTRIBUTION",
-                        "PRIMARY_STREAM_ONLY",
-                        *(("CAPTURE_CLOCK_UNCERTAINTY",) if uncertain_clock else ()),
-                        *(
-                            ("AGGREGATED_FLOW_TIMING_UNAVAILABLE",)
-                            if not profile.packet_level
-                            else ()
-                        ),
-                    ),
-                )
-            )
+            candidates.append(_candidate(context, profile, factors, warnings))
     return BehaviorDiscoveryResult(
         tuple(sorted(candidates, key=lambda item: (-item.anomaly_score, item.candidate_ip))),
         len(profiles),
