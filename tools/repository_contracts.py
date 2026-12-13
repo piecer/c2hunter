@@ -155,22 +155,23 @@ STATIC = {
 }
 PUBLICATION = (
     "tests/test_result_publication.py::"
-    "test_first_success_preserves_parts_and_duplicate_keeps_analyst_edit[postgres]"
+    "test_first_success_preserves_parts_and_duplicate_keeps_analyst_edit"
 )
 CONTRACTS = "tests/test_repository_contracts.py"
+SHARED_CASES = (
+    PUBLICATION,
+    f"{CONTRACTS}::test_signature_round_trip",
+    f"{CONTRACTS}::test_signature_delete_http",
+    f"{CONTRACTS}::test_sensor_replacement_and_group_isolation",
+    f"{CONTRACTS}::test_integration_settings_conflict_and_reuse",
+    f"{CONTRACTS}::test_flow_label_order_and_reassignment",
+    f"{CONTRACTS}::test_allowlist_replacement_and_delete",
+)
 ADAPTERS = {
-    f"{CONTRACTS}::{case}[{backend}]": backend
-    for case in (
-        "test_signature_round_trip",
-        "test_signature_delete_http",
-        "test_sensor_replacement_and_group_isolation",
-        "test_integration_settings_conflict_and_reuse",
-        "test_flow_label_order_and_reassignment",
-        "test_allowlist_replacement_and_delete",
-    )
+    f"{case}[{backend}]": backend
+    for case in SHARED_CASES
     for backend in ("memory", "sqlite", "postgres")
 }
-ADAPTERS[PUBLICATION] = "postgres"
 SQLITE_OWNERSHIP = {
     "test_sqlite_delete_rollback_and_reuse",
     *parametrized(

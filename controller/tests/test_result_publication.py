@@ -22,11 +22,17 @@ def test_first_success_preserves_parts_and_duplicate_keeps_analyst_edit(adapter:
     assert application.state.process_results_once() is True
     application.state.wait_for_candidate_enrichment()
     assert adapter.get_job("job")["status"] == "COMPLETED"
-    assert adapter.get_candidates("job")[0]["id"] == "new"
+    published = adapter.get_candidates("job")
+    assert [candidate["id"] for candidate in published] == ["new"]
+    assert published[0]["score"] == 90
+    assert not published[0].get("excluded", False)
     assert adapter.get_job("job")["flow_records"] == original["flow_records"]
     assert adapter.get_job("job")["payload_signatures"] == original["payload_signatures"]
     adapter.update_candidate("new", {"score": 12, "excluded": True})
     saved = adapter.get_candidates("job")
+    assert [candidate["id"] for candidate in saved] == ["new"]
+    assert saved[0]["score"] == 12
+    assert saved[0]["excluded"] is True
     assert application.state.process_results_once() is True
     assert adapter.get_candidates("job") == saved
     assert delivery.acked == ["delivery-1", "delivery-1"]

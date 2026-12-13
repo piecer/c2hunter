@@ -102,7 +102,7 @@ def test_flow_label_order_and_reassignment(adapter):
 def test_allowlist_replacement_and_delete(adapter):
     assert adapter.list_allowlist() == []
     assert adapter.delete_allowlist("shared") is False
-    item = {"id": "shared", "description": "old"}
+    item = {"id": "shared", "description": "old", "enabled": False}
     replacement = {"id": "shared", "description": "new"}
     assert adapter.save_allowlist(item) == item
     assert adapter.list_allowlist() == [item]

@@ -18,6 +18,7 @@ SCRIPT = Path("tools/repository_contracts.py")
 DSN = "C2H_TEST_OWNED_POSTGRES_DSN"
 CANARY = "unpublished-fixture-canary"
 NATIVE_SUITES = ("candidate_result", "candidate_workflow", "detector_preset")
+PUBLICATION_CASE = "test_first_success_preserves_parts_and_duplicate_keeps_analyst_edit"
 SHARED_CASES = (
     "test_signature_round_trip",
     "test_signature_delete_http",
@@ -249,8 +250,7 @@ def matrix(tmp_path, native_cases):
     )
     (tests / "test_result_publication.py").write_text(
         "import pytest\n@pytest.mark.parametrize('adapter', ['memory', 'sqlite', 'postgres'])\n"
-        "def test_first_success_preserves_parts_and_duplicate_keeps_analyst_edit(adapter):\n"
-        "    assert adapter == 'postgres'\n"
+        f"def {PUBLICATION_CASE}(adapter): pass\n"
     )
     (tests / "conftest.py").write_text(
         textwrap.dedent(
@@ -335,6 +335,18 @@ def test_launcher_rejects_substitution_of_repository_contracts(matrix, case):
     assert "pytest exit 0" in result.stderr
 
 
+@pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
+def test_launcher_rejects_equal_count_publication_substitution(matrix, backend):
+    (matrix / "fault").write_text("none")
+    path = matrix / "controller/tests/test_result_publication.py"
+    source = path.read_text()
+    assert source.count(repr(backend)) == 1
+    path.write_text(source.replace(repr(backend), "'replacement'"))
+    result = run_gate(matrix, **{DSN: f"host='{matrix}/absent' dbname=owned"})
+    assert result.returncode != 0
+    assert "pytest exit 0" in result.stderr
+
+
 def test_launcher_accepts_and_checks_additional_native_cases(matrix):
     (matrix / "fault").write_text("none")
     path = matrix / "controller/tests/test_detector_preset_postgres.py"
@@ -402,6 +414,4 @@ def test_launcher_requires_complete_passing_collection_and_private_fixture(matri
         for adapter in ("memory", "sqlite", "postgres"):
             for case in SHARED_CASES:
                 assert f"{case}[{adapter}]" in result.stdout
-        assert "test_first_success_preserves_parts_and_duplicate_keeps_analyst_edit[postgres]" in (
-            result.stdout
-        )
+            assert f"{PUBLICATION_CASE}[{adapter}]" in result.stdout
