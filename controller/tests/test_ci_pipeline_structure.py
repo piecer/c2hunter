@@ -83,6 +83,7 @@ WORK_JOBS = (
     "shard-plan",
     "python",
     "python-verify",
+    "repository-contracts",
     "unit-go",
     "unit-worker",
     "unit-tools",
@@ -144,6 +145,7 @@ def test_job_graph_has_parallel_work_and_a_complete_always_gate() -> None:
     assert needs
     assert needs[1].split(", ") == ["change-plan", *WORK_JOBS]
     assert "NEEDS_JSON: ${{ toJSON(needs) }}" in gate
+    assert "        with: { fetch-depth: 0 }\n" in jobs["lint"]
 
 
 def gate_script() -> str:
@@ -151,6 +153,59 @@ def gate_script() -> str:
     marker = "        run: |\n"
     assert marker in gate, "Missing executable final CI gate"
     return textwrap.dedent(gate.split(marker, 1)[1])
+
+
+@pytest.mark.parametrize("fault", ["none", "initdb", "start", "make", "stop"])
+def test_repository_job_owns_private_cluster_and_propagates_failure(tmp_path, fault):
+    block = job_blocks()["repository-contracts"]
+    assert "continue-on-error" not in block and "secrets." not in block
+    assert "path: artifacts/ci/repository-contracts.log" in block
+    script = textwrap.dedent(block.split("        run: |\n", 1)[1].split("      - uses:", 1)[0])
+    # Exercise the workflow shell with observation-only command doubles, never host PostgreSQL.
+    assert script.count("pg_bin=/usr/lib/postgresql/16/bin") == 1
+    script = script.replace("pg_bin=/usr/lib/postgresql/16/bin", 'pg_bin="$PWD/bin"')
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    for name in ("mkdir", "mktemp", "rm", "id", "tee"):
+        (commands / name).symlink_to(Path("/usr/bin") / name)
+    for name in ("initdb", "pg_ctl", "make"):
+        path = commands / name
+        path.write_text(
+            "#!/bin/bash\nset -eu\n"
+            'case "${0##*/}" in\n'
+            '  initdb) op=initdb; mkdir "$2" ;;\n'
+            '  pg_ctl) op=${!#}; if [[ $op == start ]]; then : > "$2/postmaster.pid"; fi ;;\n'
+            '  make) op=make; echo "$C2H_TEST_OWNED_POSTGRES_DSN" > dsn ;;\n'
+            'esac\necho "$op $*" >> calls\n[[ $op != "$FAULT" ]]\n'
+        )
+        path.chmod(0o700)
+    runner = tmp_path / "temp"
+    runner.mkdir()
+    result = subprocess.run(
+        ["/bin/bash", "-eo", "pipefail", "-c", script],
+        cwd=tmp_path,
+        env={
+            "PATH": str(commands),
+            "RUNNER_TEMP": str(runner),
+            "C2H_TEST_OWNED_POSTGRES_DSN": "caller",
+            "FAULT": fault,
+        },
+        capture_output=True,
+        timeout=10,
+    )
+    assert (result.returncode == 0) == (fault == "none"), result.stderr
+    calls = (tmp_path / "calls").read_text().splitlines()
+    expected = ["initdb"] if fault == "initdb" else ["initdb", "start", "stop"]
+    root = Path(calls[0].split()[2]).parent
+    assert root.parent == runner
+    assert "--auth-local=peer" in calls[0] and "--auth-host=reject" in calls[0]
+    if fault not in ("initdb", "start"):
+        expected.insert(2, "make")
+        assert f"-h '' -k '{root}'" in calls[1]
+        assert calls[2] == "make test-repository-contracts"
+        assert (tmp_path / "dsn").read_text().startswith(f"host='{root}' ")
+    assert [call.split()[0] for call in calls] == expected
+    assert root.exists() == (fault == "stop")
 
 
 def test_selector_and_final_gate_bind_current_attempt_policy() -> None:
@@ -530,6 +585,9 @@ def test_reconciliation_downloads_all_raw_artifacts_without_flattening(job, prod
 
 
 def test_ci_make_targets_bind_the_real_engine_and_separate_input_output_roots():
+    assert recipe("test-repository-contracts") == [
+        "\t$(VENV)/bin/python tools/repository_contracts.py"
+    ]
     expected = {
         "ci-plan": "plan --output artifacts/ci-shards/plan.json",
         "ci-test-python": "run --plan artifacts/ci-shards/plan.json --suite plain "

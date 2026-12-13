@@ -17,6 +17,7 @@ COMPOSE := docker compose --env-file .env
 
 .PHONY: setup lint lint-security test test-unit test-integration test-coverage test-coverage-controller test-coverage-analysis test-coverage-sensor test-e2e test-ai evaluate-ai benchmark-ai benchmark-ddos-analysis benchmark-pcap-export backtest-high-volume build sensor-agent up down generate-test-pcaps benchmark-1m clean
 .PHONY: test-unit-go test-unit-python test-unit-worker test-unit-tools test-unit-web test-scenarios
+.PHONY: test-repository-contracts
 .PHONY: ci-plan ci-test-python ci-verify-python ci-test-coverage-controller ci-merge-coverage-controller
 
 setup:
@@ -48,6 +49,8 @@ down:
 lint:
 	$(VENV)/bin/python tools/check_tracked_elf.py
 	$(VENV)/bin/python tools/check_analysis_structure.py
+	$(VENV)/bin/python tools/check_controller_structure.py
+	$(VENV)/bin/python tools/check_maintainability.py
 	@test -z "$$(gofmt -l sensor)" || { gofmt -l sensor; exit 1; }
 	cd sensor && go vet ./...
 	$(RUFF) check controller analysis tools
@@ -76,6 +79,9 @@ test-unit-go:
 
 test-unit-python:
 	$(PYTEST) -q controller/tests analysis/tests
+
+test-repository-contracts:
+	$(VENV)/bin/python tools/repository_contracts.py
 
 test-unit-worker:
 	PYTHONPATH=sensor/worker/src $(PYTEST) -q sensor/worker/tests

@@ -8,7 +8,11 @@
 
 | 변경하려는 책임 | 소유 모듈 | 여기에 넣지 않는 것 |
 |---|---|---|
-| HTTP 조립, route, 인증 연결, 결과 publication | `controller/src/c2hunter_controller/app.py` | 새로운 후보 표현/점수 계산 규칙 |
+| 저장소·서비스 선택, 인증·수명 연결, 라우터 등록 순서 | `controller/src/c2hunter_controller/app.py` | 개별 HTTP 핸들러, 결과 저장·ACK, 후보 표현/점수 계산 규칙 |
+| 공통 HTTP 미들웨어·오류 응답, 계정 경계 | `controller/src/c2hunter_controller/controller_http.py`, `controller/src/c2hunter_controller/auth_http.py` | 기능별 요청 처리, 저장소 선택 |
+| 작업 접수·재분석 HTTP | `controller/src/c2hunter_controller/analysis_jobs_api.py` | 원본 보존·예약 정책, worker 결과 처리 |
+| 작업 전달·PCAP 준비, 인라인 실행 | `controller/src/c2hunter_controller/analysis_dispatch.py`, `controller/src/c2hunter_controller/analysis_execution.py` | HTTP 등록, 결과 큐 ACK |
+| worker 결과와 ACK, 작업 예약·종료 감사 연결 | `controller/src/c2hunter_controller/result_publication.py`, `controller/src/c2hunter_controller/job_publication.py` | backend별 트랜잭션 구현 |
 | 명시적 application lifespan, 결과 consumer, investigation 수명 연결 | `controller/src/c2hunter_controller/app_lifespan.py` | 임의 hook registry, 서비스/설정 dependency bag, borrowed 저장소 close |
 | 감사 보존 native callback과 retention generation | `controller/src/c2hunter_controller/auth_retention.py` | router handler 등록, 다른 서비스의 종료 정책 |
 | 후보 public projection, TI 요약, workflow 결합/정렬 | `controller/src/c2hunter_controller/candidate_read.py` | HTTP route, provider 호출, 결과 저장/ACK |
@@ -17,6 +21,10 @@
 | C2 flow/context/scoring 옵션 공통 구성 | `analysis/src/c2hunter_analysis/c2_input.py` | adapter별 필수 키/기본값, detector 실행, 출력 직렬화 |
 | Controller/Worker C2 진입점 | `controller/src/c2hunter_controller/jobs.py`, `sensor/worker/src/c2hunter_worker/analysis.py` | 공통 flow 변환/옵션 계산의 복제 |
 | Enrichment pool/future/capacity/background repository 소유 | `controller/src/c2hunter_controller/candidate_enrichment_runtime.py` | provider 정책, management 등록, primary repository 종료 |
+| 후보 자동화, 연동 설정·클라이언트 선택 | `controller/src/c2hunter_controller/candidate_automation.py`, `controller/src/c2hunter_controller/integration_policy.py` | executor 세대 교체, HTTP 등록 |
+| 기능별 저장 포트 | `controller/src/c2hunter_controller/repository_ports.py`, `controller/src/c2hunter_controller/repository_domain_ports.py` | 구현 선택, SQL, 새 광역 인터페이스 |
+| 호환 Repository 합성, Memory·SQLite 공개 클래스 | `controller/src/c2hunter_controller/repositories.py` | 포트 메서드 재선언, 추출한 작업·인덱스 구현 복제 |
+| PostgreSQL 공개 클래스, 연결·공유 cursor 관리 | `controller/src/c2hunter_controller/production.py` | 스키마 초기화 본문, MinIO 객체 전송 구현 |
 | Detector weight preset 저장 도메인 | `controller/src/c2hunter_controller/_detector_preset_storage.py` | schema 변경, generic CRUD, 다른 도메인의 transaction 소유 |
 | 후보 결과 저장·교체, 단건/필터/page/ref/set 조회 | `controller/src/c2hunter_controller/_candidate_result_storage.py` | workflow 변경, job publication/삭제, schema 변경, 새 transaction 정책 |
 | 후보 판단/조치/TI/MISP 이력, claim, workflow 집계 | `controller/src/c2hunter_controller/_candidate_workflow_storage.py` | 후보 결과 replacement/page/ref, publication, provider 실행, 새 transaction 정책 |
@@ -33,17 +41,108 @@
 | 목록 envelope, 기존 formatting, query 표시 | `web/src/listData.ts`, `viewFormatting.ts`, `AsyncState.tsx` | 페이지 업무 규칙, 인증 상태 |
 | Web transport/인증 epoch | `web/src/api.ts`, `authentication.ts` | 개별 화면 표현 |
 
+## 검증 대상 모듈
+
+| 책임 | 소유 모듈 | 진입점 | 회귀시험 | 검증 함수 |
+|---|---|---|---|---|
+| Python 복잡도와 크기 | `tools/check_maintainability.py` | `violations` | `controller/tests/test_maintainability_gate.py` | `test_only_one_unmodified_move_can_inherit_debt` |
+| Controller 의존성 | `tools/check_controller_structure.py` | `check_structure` | `controller/tests/test_controller_structure.py` | `test_controller_cannot_import_app_at_runtime` |
+| 실DB 계약 실행 | `tools/repository_contracts.py` | `run_matrix` | `controller/tests/test_repository_contracts_gate.py` | `test_launcher_requires_complete_passing_collection_and_private_fixture` |
+| 앱 자원 조립과 라우터 등록 순서 | `controller/src/c2hunter_controller/app.py` | `create_app` | `controller/tests/test_controller_route_contract.py` | `test_effective_route_inventory` |
+| 보안·요청 관측 미들웨어와 HTTP 오류 응답 | `controller/src/c2hunter_controller/controller_http.py` | `install_http_boundary` | `controller/tests/test_operational_sensor_api.py` | `test_health_readiness_metrics_and_structured_validation_error` |
+| 앱별 메트릭 등록과 관측 실패 격리 | `controller/src/c2hunter_controller/controller_metrics.py` | `bind_metrics` | `controller/tests/test_ai_analysis_api.py` | `test_ai_metrics_failure_does_not_fail_enqueue` |
+| 메모리 목록의 페이지 분할과 전체 건수 | `controller/src/c2hunter_controller/api_pagination.py` | `_page` | `controller/tests/test_analysis_jobs_router.py` | `test_list_projects_all_matches_before_pagination_and_detail_uses_summary` |
+| 개발용 로그인 허용 여부와 세션 발급 | `controller/src/c2hunter_controller/dev_login_api.py` | `dev_login_router` | `controller/tests/test_web_api_contract.py` | `test_development_login_is_disabled_by_default_and_explicit_when_enabled` |
+| 센서 등록·인증 토큰 해시 | `controller/src/c2hunter_controller/sensor_identity.py` | `_token_hash` | `controller/tests/test_sensor_gateway_api.py` | `test_enrollment_returns_secret_once_and_persists_only_hash` |
+| 센서 등록 요청 발급·조회·철회·수락 | `controller/src/c2hunter_controller/enrollments_api.py` | `enrollments_router` | `controller/tests/test_sensor_gateway_api.py` | `test_enrollment_returns_secret_once_and_persists_only_hash` |
+| 센서 설정·자격 증명·heartbeat·flow 수집·PCAP 전송 | `controller/src/c2hunter_controller/sensors_api.py` | `sensors_router` | `controller/tests/test_sensor_gateway_api.py` | `test_sensor_pcap_upload_is_authenticated_idempotent_listed_and_downloadable` |
+| 읽기 전용 대시보드와 heartbeat 제한 시간 전달 | `controller/src/c2hunter_controller/dashboard_api.py` | `dashboard_router` | `controller/tests/test_dashboard_router.py` | `test_dashboard_registered_from_a_read_only_router` |
+| 서명 관리 HTTP와 삭제 결과 매핑 | `controller/src/c2hunter_controller/payload_signatures_api.py` | `payload_signature_router` | `controller/tests/test_repository_contracts.py` | `test_signature_delete_http` |
+| 작업 생성·조회와 재분석의 라우터 등록 그룹 | `controller/src/c2hunter_controller/analysis_jobs_api.py` | `analysis_jobs_routers` | `controller/tests/test_analysis_jobs_router.py` | `test_registration_groups_keep_names_and_order` |
+| 요청 동일성·멱등 재시도와 정상 참조 스냅샷 | `controller/src/c2hunter_controller/analysis_job_requests.py` | `RequestIdentity` | `controller/tests/test_analysis_jobs_router.py` | `test_ordinary_ddos_replay_preserves_omission_and_checks_reference_before_binding` |
+| 작업 목록 요약과 일반 요청의 센서 검증·예약·실행 선택 | `controller/src/c2hunter_controller/analysis_job_service.py` | `create_job` | `controller/tests/test_analysis_jobs_router.py` | `test_sensor_admission_precedes_allocation_and_historical_dispatch` |
+| 단일 요청 PCAP 파싱·예약·저장·전송 | `controller/src/c2hunter_controller/analysis_job_binary.py` | `create_job` | `controller/tests/test_analysis_jobs_router.py` | `test_binary_only_winner_enqueues_after_metadata_save` |
+| 단계별 PCAP 업로드의 크기 제한과 원본 확정 | `controller/src/c2hunter_controller/analysis_job_upload.py` | `upload_capture` | `controller/tests/test_analysis_jobs_router.py` | `test_staged_capture_is_immutable_and_retries_do_not_republish` |
+| 재분석 원본·옵션 검증과 자식 작업 예약 | `controller/src/c2hunter_controller/reanalysis_service.py` | `reanalyze` | `controller/tests/test_analysis_jobs_router.py` | `test_reanalysis_durable_winner_only_and_reservation_loser_conflict` |
+| LIVE 참여 센서 판정과 동시 캡처 필터 충돌 검사 | `controller/src/c2hunter_controller/live_capture_policy.py` | `capture_participant_sensor_ids` | `controller/tests/test_sensor_gateway_api.py` | `test_capture_limit_completion_moves_live_job_to_uploading` |
+| 정책 스냅샷·LIVE 진행·PCAP 준비와 worker 전송 | `controller/src/c2hunter_controller/analysis_dispatch.py` | `bind_dispatch` | `controller/tests/test_pcap_preparation_worker.py` | `test_app_exposes_one_durable_preparation_tick` |
+| 인라인 분석 실행과 최종 저장 경합 처리 | `controller/src/c2hunter_controller/analysis_execution.py` | `bind_inline_analysis` | `controller/tests/test_inline_publication.py` | `test_inline_returns_terminal_winner_without_replacement` |
+| 인라인·worker 공통 DDoS 보고서 검증과 요약 | `controller/src/c2hunter_controller/analysis_report.py` | `_validated_ddos_report` | `controller/tests/test_ddos_attack_api.py` | `test_controller_rejects_malformed_worker_ddos_report` |
+| 작업 예약·최종 저장과 감사 기록 연결 | `controller/src/c2hunter_controller/job_publication.py` | `bind_publication` | `controller/tests/test_account_auth_app_jobs.py` | `test_analysis_reserves_before_publication_and_inline_terminal` |
+| worker 결과 처리·ACK와 기한이 된 LIVE 작업 전환 | `controller/src/c2hunter_controller/result_publication.py` | `bind_results` | `controller/tests/test_result_publication_callers.py` | `test_controller_cas_loser_acks_without_enriching` |
+| 작업별 탐지 지침·메타데이터 수정·취소·삭제 | `controller/src/c2hunter_controller/job_actions_api.py` | `job_actions_router` | `controller/tests/test_analysis_history_pcap_api.py` | `test_analysis_history_can_update_metadata_and_delete_terminal_job` |
+| 작업별 flow 조회·payload 미리보기·라벨 | `controller/src/c2hunter_controller/job_flows_api.py` | `job_flows_router` | `controller/tests/test_flow_review.py` | `test_flow_api_accepts_repeated_include_and_exclude_filters` |
+| 작업별 후보 목록·상세와 이력 결합 | `controller/src/c2hunter_controller/job_candidates_api.py` | `job_candidates_router` | `controller/tests/test_candidate_enrichment_api.py` | `test_analysis_candidate_list_reads_only_selected_workflow_records` |
+| AI 실행·평가·피드백·산출물 HTTP | `controller/src/c2hunter_controller/ai_runs_api.py` | `ai_runs_router` | `controller/tests/test_ai_analysis_api.py` | `test_ai_run_api_completes_lists_and_exposes_validated_assessment` |
+| AI 실행 생성 검증과 인라인·큐 전달 | `controller/src/c2hunter_controller/ai_run_service.py` | `build_run_creator` | `controller/tests/test_ai_analysis_api.py` | `test_ai_run_api_enqueues_reference_without_model_payload` |
+| 전역 후보 목록·일괄 처리·개별 작업 라우터 | `controller/src/c2hunter_controller/candidates_api.py` | `candidate_router` | `controller/tests/test_candidates_router.py` | `test_global_candidates_are_registered_by_their_router` |
+| 후보 DB 페이지 조회와 파생 조건별 필터·정렬 | `controller/src/c2hunter_controller/candidate_query.py` | `list_candidates` | `controller/tests/test_candidate_enrichment_api.py` | `test_default_candidate_list_uses_repository_page_query` |
+| 후보 판단·조치·일괄 처리와 수동 외부 연동 | `controller/src/c2hunter_controller/candidate_workflow_service.py` | `create_candidate_bulk_operation` | `controller/tests/test_candidate_enrichment_api.py` | `test_candidate_bulk_verdict_returns_item_level_partial_results` |
+| 후보 enrichment 예약과 자동 조치·관리 등록 | `controller/src/c2hunter_controller/candidate_automation.py` | `bind_candidate_automation` | `controller/tests/test_candidate_enrichment_api.py` | `test_new_candidates_are_automatically_enriched_when_integrations_are_configured` |
+| 연동 설정·클라이언트 선택과 외부 요청 직렬화 | `controller/src/c2hunter_controller/integration_policy.py` | `bind_integrations` | `controller/tests/test_candidate_enrichment_api.py` | `test_external_ti_requests_are_serialized_with_configured_delay` |
+| 연동 설정 조회·버전 조건부 저장과 실행 세대 교체 요청 | `controller/src/c2hunter_controller/integration_settings_api.py` | `settings_write_router` | `controller/tests/test_candidate_enrichment_failures.py` | `test_factory_failure_precedes_persistent_settings_change` |
+| PCAP 내보내기 HTTP 경로와 의존성 연결 | `controller/src/c2hunter_controller/pcap_exports_api.py` | `pcap_exports_router` | `controller/tests/test_pcap_exports_router.py` | `test_router_keeps_route_names_order_and_read_only_repository_port` |
+| 내보내기 소유자 확인·상태 조회·취소 | `controller/src/c2hunter_controller/pcap_export_http_access.py` | `ExportAccess` | `controller/tests/test_pcap_exports_router.py` | `test_status_prefers_owned_lifecycle_over_legacy_metadata` |
+| 내보내기 재시도·원본 검증과 큐 등록 | `controller/src/c2hunter_controller/pcap_export_http_create.py` | `create_export` | `controller/tests/test_pcap_exports_router.py` | `test_async_replay_precedes_snapshot_and_preserves_location_and_retry_headers` |
+| 동기 내보내기 대기·완료·실패 시 임시 산출물 정리 | `controller/src/c2hunter_controller/pcap_export_http_sync.py` | `SyncExecution` | `controller/tests/test_pcap_exports_router.py` | `test_sync_failure_terminalizes_then_compensates_only_staged_artifacts` |
+| 다운로드 권한·무결성 검사와 임시 파일 스트리밍 | `controller/src/c2hunter_controller/pcap_export_http_download.py` | `download_export` | `controller/tests/test_pcap_exports_router.py` | `test_authorized_download_preserves_io_specific_headers_and_closes_spool` |
+| 내보내기 원본 목록과 요청 전체 스캔 한도 | `controller/src/c2hunter_controller/pcap_export_scan.py` | `ExportScan` | `controller/tests/test_pcap_export_parity.py` | `test_segment_budget_is_request_wide` |
+| 호환 저장소 프로토콜 합성과 Memory·SQLite 구현 조립 | `controller/src/c2hunter_controller/repositories.py` | `Repository` | `controller/tests/test_repository_ports.py` | `test_facade_composes_disjoint_storage_capabilities` |
+| 서명·작업·후보 등 기능별 저장 계약과 소비자용 조합 | `controller/src/c2hunter_controller/repository_ports.py` | `SignatureStore` | `controller/tests/test_repository_ports.py` | `test_signature_router_consumes_only_the_four_signature_operations` |
+| baseline·캡처·인덱스·AI 도메인 타입을 쓰는 저장 계약 | `controller/src/c2hunter_controller/repository_domain_ports.py` | `CaptureStore` | `controller/tests/test_repository_ports.py` | `test_facade_composes_disjoint_storage_capabilities` |
+| 백엔드 표식 타입으로 구현 계열과 하위 클래스 판별 | `controller/src/c2hunter_controller/repository_backend.py` | `backend_kind` | `controller/tests/test_backend_injection.py` | `test_investigation_backend_is_nominal_and_preserves_subclasses` |
+| 크기가 제한된 캡처 읽기와 스트림 해제 | `controller/src/c2hunter_controller/capture_source.py` | `CaptureSource` | `controller/tests/test_repository_capture_streams.py` | `test_capture_source_close_keeps_close_error_primary_and_releases_once` |
+| 캡처 준비 임대·내보내기 스냅샷·인덱스 원본 일치 검사 | `controller/src/c2hunter_controller/_capture_policy.py` | `_claim_pcap_preparation_metadata` | `controller/tests/test_pcap_preparation_worker.py` | `test_pcap_preparation_claim_is_exclusive_until_lease_expires` |
+| Memory 작업·캡처·구조 인덱스와 내보내기 큐 | `controller/src/c2hunter_controller/memory_repository.py` | `MemoryJobStorage` | `controller/tests/test_local_repository_boundaries.py` | `test_local_job_storage_has_no_facade_dependency` |
+| SQLite 작업·결과 공개·캡처와 내보내기 큐 | `controller/src/c2hunter_controller/sqlite_repository.py` | `SQLiteJobStorage` | `controller/tests/test_sqlite_job_atomicity.py` | `test_sql_failure_after_each_job_part_rolls_back` |
+| SQLite 연결 초기화·마이그레이션과 작업 구성 요소 쓰기 | `controller/src/c2hunter_controller/_sqlite_objects.py` | `SQLiteObjectStore` | `controller/tests/test_local_repository_boundaries.py` | `test_sqlite_initialize_and_structural_operations_have_distinct_owners` |
+| SQLite 구조 인덱스 준비·공개·조회 | `controller/src/c2hunter_controller/_sqlite_structural_index.py` | `SQLiteStructuralStorage` | `controller/tests/test_local_repository_boundaries.py` | `test_sqlite_initialize_and_structural_operations_have_distinct_owners` |
+| Memory·SQLite LIVE 세그먼트 큐와 구조 인덱스 공개 | `controller/src/c2hunter_controller/_live_index_storage.py` | `LiveIndexOperations` | `controller/tests/test_index_storage_boundaries.py` | `test_one_owner_for_each_local_index_domain` |
+| Memory·SQLite posting 큐와 인덱스 세대 공개·조회 | `controller/src/c2hunter_controller/_posting_index_storage.py` | `PostingIndexRepositoryMixin` | `controller/tests/test_index_storage_boundaries.py` | `test_one_owner_for_each_local_index_domain` |
+| PostgreSQL 구현 조립·연결과 공유 cursor의 트랜잭션 소유권 | `controller/src/c2hunter_controller/production.py` | `PostgresRepository` | `controller/tests/test_postgres_extraction.py` | `test_storage_implementation_resolves_before_repository_stubs` |
+| MinIO 캡처·산출물 객체 읽기·쓰기·삭제 | `controller/src/c2hunter_controller/minio_blob_store.py` | `MinioBlobStore` | `controller/tests/test_production.py` | `test_minio_open_stream_reads_bounded_chunks_and_releases_once` |
+| PostgreSQL 공통 세션 계약·공유 연결 직렬화·복사 훅 | `controller/src/c2hunter_controller/_postgres_session.py` | `PostgresSession` | `controller/tests/test_postgres_extraction.py` | `test_copy_hook_replaced_during_nested_audit_preserves_owner` |
+| PostgreSQL 명시적 스키마 초기화와 마이그레이션 | `controller/src/c2hunter_controller/_postgres_schema.py` | `PostgresSchemaMixin` | `controller/tests/test_production_boundaries.py` | `test_migration_uses_late_hooks_and_leaves_runtime_connection_alone` |
+| PostgreSQL 센서 설정·등록·상태와 불변 PCAP 세그먼트 | `controller/src/c2hunter_controller/_postgres_sensor_storage.py` | `PostgresSensorStorage` | `controller/tests/test_pcap_offset_index_postgres.py` | `test_postgres_sensor_upload_uses_immutable_key_without_repository_lock` |
+| PostgreSQL 멱등 작업 생성·메타데이터와 분할 flow 저장 | `controller/src/c2hunter_controller/_postgres_job_storage.py` | `PostgresJobStorage` | `controller/tests/test_reanalysis_reservation_admission.py` | `test_postgres_adapter_calls_auth_after_tentative_claim_before_parts` |
+| PostgreSQL 캡처 버전 확정·범위 읽기와 실패한 업로드 정리 | `controller/src/c2hunter_controller/_postgres_job_capture.py` | `PostgresJobCapture` | `controller/tests/test_pcap_offset_index_postgres.py` | `test_postgres_ambiguous_commit_never_compensates_committed_capture_winner` |
+| PostgreSQL 준비 작업 임대·갱신과 처리 결과 확정 | `controller/src/c2hunter_controller/_postgres_job_preparation.py` | `PostgresJobPreparation` | `controller/tests/test_postgres_empty_flow_persistence.py` | `test_denied_preparation_never_writes_empty_marker` |
+| PostgreSQL 시작·종료 상태 전이와 후보 결과의 원자적 공개 | `controller/src/c2hunter_controller/_postgres_job_publication.py` | `PostgresJobPublication` | `controller/tests/test_result_publication.py` | `test_first_success_preserves_parts_and_duplicate_keeps_analyst_edit` |
+| PostgreSQL 작업 삭제 제한과 커밋 후 객체 정리 | `controller/src/c2hunter_controller/_postgres_job_deletion.py` | `PostgresJobDeletion` | `controller/tests/test_production.py` | `test_delete_job_refuses_active_postgresql_ai_run` |
+| PostgreSQL LIVE 큐와 구조 인덱스 준비·공개·조회 | `controller/src/c2hunter_controller/_postgres_index_storage.py` | `PostgresIndexStorage` | `controller/tests/test_postgres_extraction_live.py` | `test_live_late_cas_loss_rolls_back_then_writer_can_retry` |
+| PostgreSQL posting 행 변환과 원본별 잠금 순서 | `controller/src/c2hunter_controller/_postgres_posting_rows.py` | `PostgresPostingRows` | `controller/tests/test_pcap_posting_index_postgres.py` | `test_postgres_job_deletion_removes_exact_posting_lifecycle_before_blob_cleanup` |
+| PostgreSQL posting 요청·작업 임대·복구 | `controller/src/c2hunter_controller/_postgres_posting_queue.py` | `PostgresPostingQueue` | `controller/tests/test_pcap_posting_index_postgres.py` | `test_postgres_request_and_claim_use_database_clock_and_skip_locked` |
+| PostgreSQL posting 세대별 청크 저장·공개·조회·중단 | `controller/src/c2hunter_controller/_postgres_posting_storage.py` | `PostgresPostingStorage` | `controller/tests/test_pcap_posting_index_postgres.py` | `test_postgres_publication_checks_every_mutation_rowcount_and_lock_order` |
+| PostgreSQL 내보내기 등록·임대·완료·보존 기간 처리 | `controller/src/c2hunter_controller/_postgres_export_queue.py` | `PostgresExportQueue` | `controller/tests/test_pcap_export_postgres_matrix.py` | `test_postgres_claim_uses_skip_locked_and_attempt_token_cas_updates` |
+| PostgreSQL 내보내기 산출물 공개·스트리밍과 실패한 객체 정리 | `controller/src/c2hunter_controller/_postgres_export_artifacts.py` | `PostgresExportArtifacts` | `controller/tests/test_production.py` | `test_postgres_publication_failure_compensates_uploaded_object` |
+
 ## 의존성 방향
 
 ```text
-Controller app
-  ├─ candidate_read / dashboard_read
-  └─ c2_result_admission → analysis.candidate_selection
+Controller app (자원 구성·등록 및 콜백 주입)
+  ├─ controller_http / controller_metrics / operations_api
+  ├─ app_lifespan → auth_retention / candidate_enrichment_runtime
+  ├─ dashboard_api → dashboard_read → candidate_read
+  ├─ candidates_api → candidate_query / candidate_workflow_service → candidate_read
+  ├─ integration_policy → integrations
+  ├─ candidate_automation / integration_settings_api → candidate_enrichment_runtime
+  ├─ analysis_jobs_api → analysis_job_service / analysis_job_binary / analysis_job_upload / reanalysis_service
+  ├─ analysis_dispatch → live_capture_policy / pcap_preparation_worker
+  ├─ analysis_execution / result_publication → analysis_report / job_publication (주입)
+  ├─ result_publication → c2_result_admission → analysis.candidate_selection
+  ├─ ai_runs_api → ai_run_service
+  ├─ pcap_exports_api → pcap_export_http_create → pcap_export_http_sync → pcap_export_service → pcap_export_scan
+  └─ pcap_exports_api → pcap_export_http_download → pcap_export_http_access
 Controller jobs / Worker analysis → analysis.c2_input → analysis.domain
-Controller app → candidate_enrichment_runtime
-Controller app → app_lifespan → auth_retention / candidate_enrichment_runtime
-Repository facades → _detector_preset_storage / _candidate_workflow_storage
-Repository facades → _candidate_result_storage
+
+저장소 소비자 → 필요한 repository_ports / repository_domain_ports 조합
+repositories.Repository → 호환용 전체 포트 합성
+repositories.MemoryRepository → memory_repository
+repositories.SQLiteRepository → _sqlite_structural_index → sqlite_repository → _sqlite_objects
+Memory / SQLite → _live_index_storage / _posting_index_storage
+production.PostgresRepository → _postgres_schema / _postgres_job_* / _postgres_sensor_storage
+                            → _postgres_index_storage / _postgres_posting_* / _postgres_export_*
+세 구현 → _detector_preset_storage / _candidate_workflow_storage / _candidate_result_storage
 
 Analysis detector registry
   ├─ detector_beacons → _detector_common → domain / tcp_sessions
@@ -63,6 +162,12 @@ Web App → FlowReview.JobFlowReviewPanel
 - 추출한 detector 구현은 registry facade를 역수입하지 않는다. 공개 import 경로는
   `c2hunter_analysis.detectors`의 명시적 re-export로 유지한다.
 - read model과 Web leaf는 composition root(`app.py`/`App.tsx`)를 역수입하지 않는다.
+- `create_app`은 기능별 라우터를 순서대로 포함한다. 작업 생성과 재분석, 후보 목록과 개별
+  작업처럼 같은 기능의 등록을 나눠 둔 곳은 경로 우선순위도 확인한다. `operations_api`는
+  준비 상태 검사 함수를 주입받아 요청마다 호출하며, 저장소 구현을 선택하지 않는다.
+- `Repository`는 호환용 프로토콜이다. 소비자는 필요한 포트만 조합한다. 구현 계열을
+  구별할 때는 `repository_backend.backend_kind`가 표식 클래스를 검사한다. 포트 메서드나
+  임의 속성이 있다는 이유로 특정 DB로 판단하지 않는다.
 - 재사용이 필요하다는 이유만으로 모든 것을 `utils.py`에 넣지 않는다. 도메인 책임이
   명확한 모듈에 두고, 작은 독립 책임이 실제로 여러 곳에서 쓰일 때만 공유한다.
 - 저장소 read adapter의 추출은 SQL 최적화나 snapshot/transaction 보장을 새로 제공하지
@@ -78,8 +183,10 @@ Web App → FlowReview.JobFlowReviewPanel
   job 설정이 권위다.
 - 안정 ID는 기존 UUID5 namespace와 `c2hunter:{job_id}:candidate:{index}` 규칙을 따른다.
   필터링/정렬/선택 이후 index를 정하며 기존 ID의 `setdefault` 의미를 보존한다.
-- admission은 후보와 selection metadata를 반환한다. 호출자가 기존 publication 경계에서
-  job에 반영하며, durable write/CAS 이후에만 기존 enrichment/ACK 경로가 진행된다.
+- `c2_result_admission`은 후보와 selection metadata를 반환한다. `result_publication`은 이를
+  job에 반영하고 `job_publication`에서 주입받은 함수로 저장·감사를 처리한다. 완료 경쟁에서
+  이긴 C2 결과만 enrichment를 예약한다. 패자는 예약 없이 ACK하고, 저장 예외 시 ACK하지
+  않는다. 누락·이미 종료된 작업과 시작 이벤트의 ACK 분기도 따로 유지한다.
 - operational evidence는 결과의 관측/시각/host/sensor 사실로 남지만 C2 점수와 감점의
   독립 근거로 사용하지 않는다.
 - detector weight 소수값을 중간에서 반올림하지 않는다. adjustment 순서·설명과 최종
@@ -94,9 +201,21 @@ Web App → FlowReview.JobFlowReviewPanel
 
 ### 자원과 트랜잭션 소유권
 
+- SQLite의 범용 객체 저장과 서명 삭제는 직접 시작한 트랜잭션만 완료한다. 서명 PATCH의
+  UPDATE나 COMMIT이 실패하면 직접 시작한 쓰기를 롤백한다. 이후 DELETE의 성공은 독립
+  reader와 재개방으로 확인한다. 호출자가 이미 연 트랜잭션의 완료는 호출자 책임이다.
+- `_sqlite_write`는 같은 연결에서 앞선 쓰기가 남긴 트랜잭션을 호출자가 연 것으로
+  오인하지 않도록 각 독립 쓰기 경계에서 실패를 정리한다. 허용 목록 삭제·감사 기록도
+  이 경계를 사용한다. 캡처 저장·미공개 내보내기 일괄 정리·LIVE 인덱스 큐 변경이
+  호출자 트랜잭션을 빌리면 SAVEPOINT로 해당 작업만 되돌린다. 내보내기 보상은
+  별도 `BEGIN IMMEDIATE`가 필요하므로 이미 열린 트랜잭션에서는 거부한다.
+- SQLite LIVE 인덱스 게시가 `BEGIN IMMEDIATE`에 성공하면 staging 읽기부터 게시까지
+  같은 트랜잭션을 사용한다. 거부·오류 시 롤백하고, BEGIN 자체가 실패한 경우에는
+  호출자의 트랜잭션을 변경하지 않는다.
 - `FastAPI(lifespan=controller_lifespan)`은 router include 전에 설정한다. framework의 child
   lifespan/state 합성을 유지하고, legacy startup/shutdown 리스트를 다시 실행하지 않는다.
-  `app.state.lifecycle`은 고정된 여섯 종류의 owner를 조립한다. HTTP/provider 구성은 app에 둔다.
+  `app.state.lifecycle`은 고정된 여섯 종류의 owner를 조립한다. 앱은 각 owner와 콜백을
+  연결하고 `app_lifespan`은 시작·종료 순서를 관리한다.
 - 시작은 local AI → investigation → local analysis → ordinary consumer → retention first pass,
   종료는 retention → local AI → investigation → baseline → local analysis → result owner 순서다.
   단순 LIFO로 바꾸지 않는다. 시작 실패에서도 이미 획득/시도한 자원과 constructor-owned 자원의
@@ -109,7 +228,8 @@ Web App → FlowReview.JobFlowReviewPanel
   `CancelledError`를 대체하지 않고 cause로 남긴다. 반복 retention context 지원을 전체
   production application의 restart 보장으로 해석하지 않는다.
 - Enrichment의 active/retired pool과 semaphore 세대, futures, background repository는
-  runtime owner가 관리한다. app는 정책 선택과 provider 처리를 유지한다. ticket은 원래
+  runtime owner가 관리한다. `integration_policy`는 설정 해석·provider 선택과 요청 직렬화를,
+  `candidate_automation`은 예약·자동 조치와 관리 등록을 맡는다. ticket은 원래
   세대의 permit을 한 번만 반환하며, borrowed primary repository는 닫지 않는다.
 - 종료는 admission fence/cancel, 기존 shared request gate/result consumer 정지, pools drain,
   worker repository close의 기존 순서를 따른다. callback 등록/cancel과 drain을 소유권 lock
@@ -118,7 +238,8 @@ Web App → FlowReview.JobFlowReviewPanel
   drain은 pre-fence admission·callback 설치·finalizer가 끝나기 전 완료를 반환하지 않는다.
   submit이 enqueue 후 실패해도 aborted wrapper는 provider를 실행하지 않는다. 실패한 세대는
   fence하며 자동 재제출하지 않는다. 명시적 설정 변경으로 같은 크기의 새 세대를 만들 수 있다.
-- 설정 변경은 같은 app 안에서 prepare → versioned CAS-save → publish를 직렬화한다.
+- `integration_settings_api`는 버전 조건부 저장 함수를 `CandidateEnrichmentRuntime.configure`에
+  전달한다. 같은 app 안에서 prepare → versioned CAS-save → publish를 직렬화한다.
   factory 실패는 저장 전에 발생하고, CAS/save 실패의 staging cleanup이 원래 오류를 가리지 않는다.
   publish 뒤 old pool retirement 실패를 이유로 이미 저장한 설정을 되돌리지 않는다.
 - `stop()`은 ordinary cancellation/rejection 오류를 기록하고 나머지 취소를 시도한다.
@@ -139,8 +260,9 @@ Web App → FlowReview.JobFlowReviewPanel
   transaction 판정을 바꾸지 않는다. read/audit helper가 caller의 transaction을 완료하면 안 된다.
 - Memory의 nested merge와 SQL의 replacement, history 정렬, Python/PG의 malformed verdict
   판정은 같은 정책으로 정규화하지 않는다. workflow 집계의 PG SQL을 전체 history hydration으로
-  바꾸지 않는다. SQLite MISP claim 오류는 기존처럼 caller rollback이 필요하며, 순수 추출을
-  이 경로의 자동 복구로 설명하지 않는다.
+  바꾸지 않는다. SQLite MISP claim과 preset 삭제는 단순 추출 이후 실패 처리를 보완했다.
+  독립 실행 중 SQL이나 COMMIT이 실패하면 잠금을 놓기 전에 롤백하고, 호출자가 이미
+  시작한 트랜잭션은 완료하지 않는다.
 
 ### 후보 결과 저장·조회
 
@@ -149,8 +271,10 @@ Web App → FlowReview.JobFlowReviewPanel
   `query_candidate_refs`, `list_candidate_sets` 구현을 소유한다. 공개 repository signature와
   Protocol은 유지하며, API의 public projection은 계속 `candidate_read.py`가 담당한다.
 - 단순 결과 replacement는 job 완료 publication이 아니다. `complete_job_with_candidates`의
-  validation/CAS/원자적 publication, job 삭제의 export/AI fence와 연쇄 정리는 기존 facade에 둔다.
-  workflow의 변경·판단·이력·집계도 result helper로 합치지 않는다.
+  검증·CAS·원자적 저장은 Memory의 `repositories.MemoryRepository`, SQLite의
+  `sqlite_repository.SQLiteJobStorage`, PostgreSQL의 `_postgres_job_publication.PostgresJobPublication`이
+  맡는다. 작업 삭제와 export/AI 경합 처리는 각각 `memory_repository`, `sqlite_repository`,
+  `_postgres_job_deletion`을 확인한다. workflow의 변경·판단·이력·집계도 result helper로 합치지 않는다.
 - Memory의 parent 검사·deep copy·insertion order를 유지한다. page/ref는 기존처럼 호출 시점의
   `query_candidates`를 사용하며, helper 추출을 이유로 새로운 바깥 lock을 추가하지 않는다.
 - SQLite replacement의 `BEGIN IMMEDIATE`, parent 확인, DELETE/INSERT, commit/rollback과
@@ -259,6 +383,9 @@ npm --prefix web run test:unit -- \
 
 # 구조 검사 자체의 합성 positive/negative controls와 CI recipe
 .venv/bin/pytest -q \
+  controller/tests/test_module_owners.py \
+  controller/tests/test_maintainability_gate.py \
+  controller/tests/test_controller_structure.py \
   controller/tests/test_analysis_structure.py \
   controller/tests/test_ci_pipeline_structure.py
 ```
@@ -271,6 +398,32 @@ Web route 추출은 `npm --prefix web run test:e2e -- e2e/view-navigation.spec.t
 배포 검증은 다른 결과다. `make build`는 container image까지 만들지만 서비스를 재시작하지 않는다.
 
 ## 자동 구조 검사
+
+`make lint`는 기존 Analysis 검사와 함께 Controller의 런타임 역참조·신규 순환,
+Python 복잡도와 크기를 검사한다. 기존 간선은 `tools/check_controller_structure.py`에
+기록한 범위만 유지한다. 하위 모듈을 가져올 때 실행되는 외부 패키지의 `__init__.py`도
+순환 검사에 포함한다. 구현 클래스의 직접 참조, 모듈 별칭을 통한 선택과 명시적 재노출을
+추적한다. 명시적 모듈 대입과 import로 연결된 별칭은 더 이상 새 연결이 나오지 않을 때까지
+전파한 뒤 검사한다. 이 연결을 런타임 순환 간선으로 추가하지 않는다.
+`minio_blob_store`의 도우미는 허용하되 별표 import는 금지한다.
+동적 import나 임의의 Python 이름 바인딩 전반을 차단하는 보안 경계는 아니다.
+`controller/tests/test_module_owners.py`는 두 표의 Python 경로와 검증 대상 표의 모듈별
+진입점·시험 함수 정의를 AST로 확인한다. `controller/src/c2hunter_controller/`와 `tools/`에서
+아래 고정 기준선에 없는 Python 모듈은 이 표에 한 행씩 등록한다. 파일 시스템을 직접 비교해
+미추적 추가 파일과 커밋된 파일을 똑같이 검사한다. Controller 패키지 바로 아래의
+`app_{BASE,LOCAL,REMOTE,BACKUP}_숫자.py` 병합 사본은 제외한다. 설명의 정확성과 시험이
+해당 책임을 실제로 검증하는지는 코드 리뷰에서 확인한다.
+
+`tools/maintainability_baseline.json`은 0855558의 고정 기록이다. `comparison`은
+중첩 정의를 제외하고 `all`은 포함한다. 두 배열은 함수 수, CC 11~20, 21~40, 40 초과 순이다.
+`functions`의 값은 [CC, def부터 마지막 줄까지 길이]다. 산식은 검사기 `decisions` 기준이며
+Ruff의 C901과 섞지 않는다. 비교 범위와 리뷰 기준은 [기여 방법](../CONTRIBUTING.md)을 따른다.
+
+전체 HTTP 스냅샷은 `controller/tests/fixtures/controller_openapi.json`에 있다. 정책과
+실제 등록 목록을 별도로 검증한다. 의도한 API 변경만 전체 diff 검토 후 갱신한다.
+`make test-repository-contracts`는 기존 후보 저장·판단·preset·publication과 서명 삭제를
+전용 PostgreSQL에서 확인한다. 보통의 로컬 pytest에서 PG가 생략된 결과는 대체 증거가 아니다.
+SQLite는 로컬 분석 worker의 파일 기반 실행 경로에 필요하다. 계정용 SQLite와 구분한다.
 
 `make lint`가 `tools/check_analysis_structure.py`를 실행한다.
 
@@ -307,6 +460,5 @@ candidate-workflow 저장 책임, 명시적 lifespan, enrichment 실패 보정�
 [3차 실행 계획](../.hermes/plans/2026-12-08_174249-maintainability-phase3.md)에 기록한다.
 후보 결과 replacement/page/ref/query/set 분리의 보존 계약과 실행 결과는
 [후보 결과 저장·조회 실행 계획](../.hermes/plans/2026-12-08_224832-candidate-result-storage.md)에 기록한다.
-나머지 job publication·capture/artifact·sensor 저장 도메인 분리,
 전역 generation/capacity 상한과 worker persistence/crash 복구는 별도 계약이 필요한 후속 과제다.
 소유권 추출이나 일부 실패 보정을 기존의 모든 동시성 문제 해결로 표현하지 않는다.

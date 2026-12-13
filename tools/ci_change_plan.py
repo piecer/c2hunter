@@ -32,6 +32,7 @@ JOBS = KEEP | {
     "shard-plan",
     "python",
     "python-verify",
+    "repository-contracts",
     "unit-go",
     "unit-worker",
     "unit-tools",
