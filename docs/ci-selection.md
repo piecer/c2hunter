@@ -19,10 +19,46 @@ not eligible. All other paths—including TS/TSX, shared fixtures, documentation
 backend code, dependency files, configuration and CI itself—select `full`.
 
 The retained checks are `lint`, `security`, `unit-web`, `e2e` and `build`.
-Their commands and setup are unchanged. In particular, Web tests may still run
-Python fixture producers, and the full build still includes backend builds.
-The Python/Controller shard groups, other backend unit/coverage groups and
-scenario generation are deliberate job-level skips, not passed backend tests.
+Web tests may still run Python fixture producers, and the full build still
+includes backend builds. The Python/Controller shard groups, `repository-contracts`,
+other backend unit/coverage groups and scenario generation are deliberate
+job-level skips, not passed backend tests.
+
+## Repository contracts (full only)
+
+`repository-contracts` runs `make test-repository-contracts` separately from the
+plain and coverage shards. The job initializes a fresh PostgreSQL 16 cluster
+under a private runner-temp directory, using peer authentication on its own
+Unix socket, no TCP listener and no existing service or database secret. The
+job's exit trap stops the cluster before removing its directory. A failed stop
+fails the job and leaves cleanup to runner disposal, as does forced termination.
+
+For a local run, **first provision a disposable database you own exclusively**.
+Export its DSN as `C2H_TEST_OWNED_POSTGRES_DSN` and run the same Make target.
+Specify the database and an absolute socket directory or a numeric loopback
+address with an explicit port. This variable asserts ownership; local addressing
+alone cannot prove it. Never use a shared or production database. The local
+provisioner must dispose of the database even after failures. The launcher
+derives a private `H2H3_PG_FIXTURE` JSON file from that same DSN and removes it
+after pytest. It does not reuse an inherited fixture, driver defaults or pytest
+options; unset `PYTEST_ADDOPTS`. The fixtures create and drop a fresh schema
+per PostgreSQL test. Blob-store doubles do not test an object storage service.
+
+The gate runs the candidate result, candidate workflow and detector preset
+PostgreSQL suites, the PostgreSQL result-publication case and the repository
+contract file. It checks native connections and isolated schema identities,
+excluding protocol-only tests from native counts. Both signature contracts
+must pass on memory, SQLite and PostgreSQL with the matching adapter. The
+launcher pins required test IDs (including native parameter combinations and
+SQLite transaction ownership for saves, deletes and deletion after a failed
+PATCH), not just per-suite counts. New cases in the
+selected files must also pass. The launcher reconciles collected node IDs
+with execution and every test phase;
+missing, duplicate, deselected, skipped, expected-failure or failed cases and
+an unavailable database fail the job. Only bounded verdicts, not raw pytest
+diagnostics or the fixture, go into the job log. Ordinary local opt-in skips
+are not PostgreSQL evidence. A skipped, cancelled, failed or missing
+`repository-contracts` job cannot satisfy the full `ci` gate.
 
 ## Event and failure handling
 
@@ -36,6 +72,13 @@ just the final commit. It does not claim to inspect every intermediate commit.
 New branches, unavailable or invalid diff endpoints, empty diffs, unsupported
 events, tags and manual `workflow_dispatch` runs use full validation. Invalid
 checkout identity or policy binding is a hard failure, not permission to skip.
+
+The lint ratchet is separate from job selection. A first push with a zero
+`before` or a manual run compares with the unique merge base of the tested
+checkout and `refs/remotes/origin/master`, not just the last commit's parent.
+For a manual run already on master history, supply `comparison_base` as the
+full SHA of an earlier ancestor. Without a distinct base lint fails, even
+when the selector requests full validation. See [CONTRIBUTING](../CONTRIBUTING.md).
 
 ## Final gate and evidence
 

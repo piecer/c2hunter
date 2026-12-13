@@ -3,6 +3,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      comparison_base:
+        description: 'Earlier full commit SHA for lint on master; leave blank on topic branches'
+        type: string
+        required: false
 permissions:
   contents: read
 concurrency:
@@ -35,6 +40,7 @@ jobs:
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
       - uses: actions/setup-python@v5
         with: { python-version: '3.12', cache: pip }
       - uses: actions/setup-go@v5
@@ -273,6 +279,52 @@ jobs:
           name: ci-python-verify-${{ github.run_attempt }}
           include-hidden-files: true
           path: artifacts/
+  repository-contracts:
+    needs: [change-plan, lint]
+    if: needs.change-plan.outputs.mode == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12', cache: pip }
+      - uses: actions/setup-go@v5
+        with: { go-version: '1.26.11', cache-dependency-path: sensor/go.sum }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22.14.0', cache: npm, cache-dependency-path: web/package-lock.json }
+      - run: make setup
+        timeout-minutes: 330
+      - name: Require repository contracts on a private PostgreSQL cluster
+        timeout-minutes: 330
+        shell: bash
+        run: |
+          set -eu
+          set -o pipefail
+          umask 077
+          mkdir -p artifacts/ci
+          pg_bin=/usr/lib/postgresql/16/bin
+          pg_user=$(id -un)
+          pg_root=$(mktemp -d "${RUNNER_TEMP:?}/pg.XXXXXXXX")
+          cleanup() {
+            if [[ -f "$pg_root/data/postmaster.pid" ]]; then
+              "$pg_bin/pg_ctl" -D "$pg_root/data" -m fast -w -t 60 stop || exit 1
+            fi
+            rm -rf -- "$pg_root"
+          }
+          trap cleanup EXIT
+          "$pg_bin/initdb" -D "$pg_root/data" --auth-local=peer --auth-host=reject --locale=C -E UTF8
+          "$pg_bin/pg_ctl" -D "$pg_root/data" -l "$pg_root/server.log" -w -t 60 \
+            -o "-h '' -k '$pg_root' -p 5432" start
+          export C2H_TEST_OWNED_POSTGRES_DSN="host='$pg_root' port=5432 dbname=postgres user='$pg_user'"
+          make test-repository-contracts 2>&1 | tee artifacts/ci/repository-contracts.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-repository-contracts-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: artifacts/ci/repository-contracts.log
+          if-no-files-found: error
   unit-go:
     needs: [change-plan, lint]
     if: needs.change-plan.outputs.mode == 'full'
@@ -622,7 +674,7 @@ jobs:
             artifacts/
   ci:
     if: always()
-    needs: [change-plan, lint, security, shard-plan, python, python-verify, unit-go, unit-worker, unit-tools, unit-web, coverage-controller, coverage-controller-merge, coverage-analysis, coverage-sensor, scenarios, e2e, build]
+    needs: [change-plan, lint, security, shard-plan, python, python-verify, repository-contracts, unit-go, unit-worker, unit-tools, unit-web, coverage-controller, coverage-controller-merge, coverage-analysis, coverage-sensor, scenarios, e2e, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
