@@ -53,6 +53,20 @@ conflicts, flow label ordering and reassignment, allowlist replacement and
 deletion, and preservation of analyst edits on duplicate delivery must pass on
 memory, SQLite and PostgreSQL with the matching adapter. The publication test
 reads back the edited score and exclusion flag before replaying the delivery.
+
+For non-historical AI runs, all three adapters must preserve the first terminal
+state (`COMPLETED`, `FAILED` or `CANCELLED`) on replay and late updates.
+Duplicate assessments and feedback keep the first row, while artifacts can
+be revised. PostgreSQL returns the ignored proposal for assessments and
+feedback; SQLite does so for feedback only. The tests check both the return
+value and the stored row.
+
+Historical requests bind the persisted source, not the order of JSON keys
+before storage. All three adapters must reject a changed source before
+admission and replay the saved snapshot after admission. Independent SQL
+connections also verify that explicit audit appends preserve repeated events
+and their original data in order.
+
 The launcher pins required test IDs (including native parameter combinations and
 SQLite transaction ownership for saves, deletes and deletion after a failed
 PATCH), not just per-suite counts. New cases in the

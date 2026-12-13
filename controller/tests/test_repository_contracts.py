@@ -9,10 +9,14 @@ import pytest
 from fastapi.testclient import TestClient
 from publication_fixtures import publication_adapter  # noqa: F401
 
+from c2hunter_controller import historical_ai
 from c2hunter_controller.app import create_app
 from c2hunter_controller.config import Settings
+from c2hunter_controller.historical_ai_builder import build_historical_target_snapshot
 from c2hunter_controller.production import PostgresRepository
-from c2hunter_controller.repositories import SQLiteRepository
+from c2hunter_controller.repositories import MemoryRepository, SQLiteRepository
+from tests.historical_ai_fixtures import rule
+from tests.test_historical_ai_storage import prepared as prepare_historical_ai
 
 
 def signature():
@@ -113,6 +117,175 @@ def test_allowlist_replacement_and_delete(adapter):
     assert adapter.delete_allowlist("shared") is True
     assert adapter.list_allowlist() == []
     assert adapter.delete_allowlist("shared") is False
+
+
+def ai_run():
+    return {
+        "id": "run",
+        "analysis_job_id": "job",
+        "idempotency_key": "request",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "status": "QUEUED",
+    }
+
+
+@pytest.fixture
+def ai_reader(adapter):
+    worker = adapter.for_background_worker()
+    if isinstance(adapter, MemoryRepository):
+        assert worker is adapter
+        yield adapter
+    else:
+        with closing(worker):
+            assert worker.connection is not adapter.connection
+            yield worker
+
+
+def test_ai_run_replay_and_terminal_winner(adapter, ai_reader):
+    # Keep one required ID per backend and reuse the request key across jobs.
+    for status in ("COMPLETED", "FAILED", "CANCELLED"):
+        job_id = f"job-{status}"
+        run_id = f"run-{status}"
+        run = {**ai_run(), "id": run_id, "analysis_job_id": job_id}
+        adapter.save_job({"id": job_id, "status": "COMPLETED"})
+        assert ai_reader.get_ai_run(run_id) is None
+        assert ai_reader.get_ai_run_by_request(job_id, "request") is None
+        assert ai_reader.list_ai_runs(job_id) == []
+        with pytest.raises(ValueError, match="^historical admission requires atomic owner$"):
+            adapter.create_ai_run({**run, "baseline_mode": "historical"})
+        assert adapter.create_ai_run(run) == (run, True)
+        assert ai_reader.get_ai_run(run_id) == run
+        assert ai_reader.get_ai_run_by_request("other", "request") is None
+        assert ai_reader.get_ai_run_by_request(job_id, "other") is None
+        winner = {**run, "status": status}
+        assert adapter.save_ai_run(winner) == winner
+        assert ai_reader.get_ai_run(run_id) == winner
+        replay, created = adapter.create_ai_run({**run, "id": "loser"})
+        assert created is False and replay == winner
+        replay.clear()
+        assert ai_reader.get_ai_run("loser") is None
+        late = "FAILED" if status == "COMPLETED" else "COMPLETED"
+        assert adapter.save_ai_run({**run, "status": late}) == winner
+        assert ai_reader.get_ai_run_by_request(job_id, "request") == winner
+        assert ai_reader.list_ai_runs(job_id) == [winner]
+        assert ai_reader.list_ai_runs("other") == []
+
+
+def test_ai_descendant_duplicate_policies(adapter, ai_reader):
+    run = ai_run()
+    adapter.save_job({"id": "job", "status": "COMPLETED"})
+    assert adapter.create_ai_run(run) == (run, True)
+    stamp = run["created_at"]
+    assessment = {"id": "a", "ai_run_id": "run", "created_at": stamp, "score": 80}
+    assert ai_reader.get_ai_assessment("a") is None
+    assert ai_reader.list_ai_assessments("run") == []
+    assert adapter.save_ai_assessment(assessment) == assessment
+    assert ai_reader.get_ai_assessment("a") == assessment
+    changed = {**assessment, "score": 10}
+    # PostgreSQL returns the proposal even though the first insert wins.
+    expected = changed if isinstance(adapter, PostgresRepository) else assessment
+    assert adapter.save_ai_assessment(changed) == expected
+    assert ai_reader.get_ai_assessment("a") == assessment
+    assert ai_reader.list_ai_assessments("run") == [assessment]
+    assert ai_reader.list_ai_assessments("other") == []
+
+    child = {"assessment_id": "a", "created_at": stamp}
+    artifact = {**child, "id": "report", "artifact_type": "report", "body": "first"}
+    assert ai_reader.get_ai_artifact("report") is None
+    assert ai_reader.list_ai_artifacts("a") == []
+    assert adapter.save_ai_artifact(artifact) == artifact
+    assert ai_reader.get_ai_artifact("report") == artifact
+    revised = {**artifact, "body": "revised"}
+    assert adapter.save_ai_artifact(revised) == revised
+    assert ai_reader.get_ai_artifact("report") == revised
+    assert ai_reader.list_ai_artifacts("a") == [revised]
+    assert ai_reader.list_ai_artifacts("other") == []
+
+    feedback = {**child, "id": "review", "comment": "first"}
+    assert ai_reader.list_ai_feedback("a") == []
+    assert adapter.save_ai_feedback(feedback) == feedback
+    assert ai_reader.list_ai_feedback("a") == [feedback]
+    duplicate = {**feedback, "comment": "second"}
+    # Both SQL adapters return the ignored proposal; memory returns the stored row.
+    expected = feedback if isinstance(adapter, MemoryRepository) else duplicate
+    assert adapter.save_ai_feedback(duplicate) == expected
+    assert ai_reader.list_ai_feedback("a") == [feedback]
+    assert ai_reader.list_ai_feedback("other") == []
+
+
+def historical_request(adapter):
+    template, inputs, _ = prepare_historical_ai(adapter)
+    reference = template.payload.baseline_reference
+    assert reference is not None
+    # Bind the persisted projection: JSONB need not preserve input key order.
+    target = adapter.read_historical_source(
+        template.analysis_job_id,
+        purpose="COMPARISON",
+        scope=inputs["scope"].config,
+        quality_review=reference.quality_review,
+    )
+    assert len(target.candidates) == 1
+    raw = template.to_mapping()
+    raw["payload"]["baseline_reference"]["target_source_binding_sha256"] = (
+        target.source_binding_sha256
+    )
+    payload = historical_ai.FrozenAIAnalysisRunCreate.model_validate(raw["payload"])
+    raw["request_fingerprint"] = historical_ai.request_fingerprint(
+        template.analysis_job_id, template.actor, payload
+    )
+    return historical_ai.HistoricalAdmissionRequest.model_validate(raw)
+
+
+def test_historical_ai_admission_replays_snapshot(adapter):
+    request = historical_request(adapter)
+    job_id = request.analysis_job_id
+    adapter.save_candidates(job_id, [rule(score=79)])
+    with pytest.raises(historical_ai.HistoricalAIError, match="^BASELINE_SOURCE_CHANGED$"):
+        adapter.admit_historical_ai_run(request, build_historical_target_snapshot)
+    assert adapter.get_ai_run(request.run_id) is None
+    assert adapter.get_ai_run_by_request(job_id, request.payload.idempotency_key) is None
+    adapter.save_candidates(job_id, [rule()])
+    run, created = adapter.admit_historical_ai_run(request, build_historical_target_snapshot)
+    assert created is True
+    assert run["id"] == request.run_id
+    assert run["baseline_mode"] == "historical"
+    assert run["_historical_admission"]["snapshot_canonical_json"]
+    assert adapter.get_ai_run(run["id"]) == run
+    adapter.save_candidates(job_id, [rule(score=70)])
+    assert adapter.get_candidates(job_id)[0]["score"] == 70
+    replay, created = adapter.admit_historical_ai_run(
+        request, lambda *_: pytest.fail("rebuilt historical replay")
+    )
+    assert created is False and replay == run
+    replay["_historical_admission"].clear()
+    assert adapter.get_ai_run_by_request(job_id, request.payload.idempotency_key) == run
+    assert adapter.list_ai_runs(job_id) == [run]
+
+
+def audit_rows(adapter):
+    if isinstance(adapter, MemoryRepository):
+        return [(e["kind"], e["object_id"], e["data"]) for e in adapter.audit_events]
+    query = "SELECT kind,object_id,data FROM audit_events ORDER BY sequence"
+    if isinstance(adapter, SQLiteRepository):
+        uri = adapter.local_runtime_database_path.as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as reader:
+            return [(k, oid, json.loads(data)) for k, oid, data in reader.execute(query)]
+    import psycopg
+
+    with psycopg.connect(adapter.database_url, autocommit=True) as reader:
+        return reader.execute(query).fetchall()
+
+
+def test_explicit_audit_appends_detached_events(adapter):
+    assert audit_rows(adapter) == []
+    data = {"changes": ["first"]}
+    event = ("review", "item", {"changes": ["first"]})
+    assert adapter.append_audit_event("review", "item", data) is None
+    data["changes"].clear()
+    assert audit_rows(adapter) == [event]
+    adapter.append_audit_event("review", "item", {"changes": ["first"]})
+    adapter.append_audit_event("publish", "other", {})
+    assert audit_rows(adapter) == [event, event, ("publish", "other", {})]
 
 
 def test_sqlite_delete_rollback_and_reuse(tmp_path):
