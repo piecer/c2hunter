@@ -6,6 +6,7 @@ import json
 import os
 import struct
 import subprocess
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -332,6 +333,21 @@ class FaultySpool(io.BytesIO):
         if self.fail == "close":
             raise OSError(5, "private")
         super().close()
+
+
+@pytest.mark.parametrize("memory_limit", [1, 1024])
+def test_staged_readback_rewinds_for_delivery_only_after_success(memory_limit: int) -> None:
+    with tempfile.SpooledTemporaryFile(max_size=memory_limit, mode="w+b") as spool:
+        spool.write(b"capture")
+        with pytest.raises(ValueError, match="invalid capture"):
+            with capture_sink.staged_capture_readback(spool) as staged:
+                assert staged.read(3) == b"cap"
+                raise ValueError("invalid capture")
+        assert spool.tell() == 3
+
+        with capture_sink.staged_capture_readback(spool) as staged:
+            assert staged.read() == b"capture"
+        assert spool.read() == b"capture"
 
 
 @pytest.mark.parametrize("failure", ["write", "flush", "seek", "read"])

@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import tempfile
 from collections.abc import Iterator
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from types import TracebackType
 from typing import BinaryIO, Self, cast
 
@@ -25,6 +25,17 @@ _STORAGE_MESSAGE = "capture temporary storage operation failed"
 
 def _storage_error(exc: OSError) -> CaptureStorageError:
     return CaptureStorageError(_STORAGE_MESSAGE)
+
+
+@contextmanager
+def staged_capture_readback(
+    spool: tempfile.SpooledTemporaryFile[bytes],
+) -> Iterator[tempfile.SpooledTemporaryFile[bytes]]:
+    """Read back local output, rewinding for delivery only if validation succeeds."""
+    spool.flush()
+    spool.seek(0)
+    yield spool
+    spool.seek(0)
 
 
 class CaptureSink:
