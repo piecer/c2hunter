@@ -1,0 +1,226 @@
+"""Persist claimed worker results before ACK; advance due captures using the same queue."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+from pydantic import ValidationError
+
+from . import repository_ports as ports
+from .analysis_report import _ddos_summary, _validated_ddos_report
+from .c2_result_admission import admit_c2_result
+from .config import Settings
+from .jobs import JobState, StateMachine
+from .queueing import ControllerQueue
+
+
+@dataclass(frozen=True, slots=True)
+class ResultProcessing:
+    persist: Callable[[dict[str, Any]], None]
+    process_once: Callable[[], bool]
+    process_due: Callable[[], bool]
+    consume: Callable[[], None]
+
+
+def bind_results(
+    repo: ports.JobStore,
+    work_queue: ControllerQueue,
+    config: Settings,
+    machine: StateMachine,
+    finish_analysis: Callable[[str], None],
+    complete_analysis: Callable[[dict[str, Any], list[dict[str, Any]]], bool],
+    schedule_candidate_enrichment: Callable[[str, list[dict[str, Any]]], None],
+    terminal_analysis: Callable[[dict[str, Any]], bool],
+    enqueue_analysis: Callable[[dict[str, Any]], dict[str, Any]],
+    process_pcap_preparations_once: Callable[[], bool],
+    *,
+    clock: Callable[[], datetime],
+    iso_parser: Callable[[], Callable[[str], datetime]],
+) -> ResultProcessing:
+    def persist_claimed_result(result: dict[str, Any]) -> None:
+        receipt = str(result.get("receipt", ""))
+        job = repo.get_job_summary(str(result.get("job_id", "")))
+        if job is None:
+            work_queue.ack_result(receipt)
+            return
+        module = job.get("analysis", {}).get("module", "c2")
+
+        if JobState(job["status"]) in {
+            JobState.COMPLETED,
+            JobState.PARTIALLY_COMPLETED,
+            JobState.FAILED,
+            JobState.CANCELLED,
+        }:
+            finish_analysis(str(job["id"]))
+            work_queue.ack_result(receipt)
+            return
+        if result.get("status") == "EVENT":
+            if result.get("event") == "ANALYSIS_STARTED":
+                occurred_at = str(result.get("occurred_at") or clock().isoformat())
+                repo.mark_analysis_started(
+                    str(job["id"]),
+                    occurred_at,
+                    attempt=(
+                        int(result["preparation_attempt"])
+                        if result.get("preparation_attempt") is not None
+                        else None
+                    ),
+                    lease_token=(
+                        str(result["preparation_lease_token"])
+                        if result.get("preparation_lease_token") is not None
+                        else None
+                    ),
+                )
+            work_queue.ack_result(receipt)
+            return
+        persist_terminal_result(job, result, module, receipt)
+
+    def persist_terminal_result(
+        job: dict[str, Any], result: dict[str, Any], module: str, receipt: str
+    ) -> None:
+        candidates: list[dict[str, Any]] = []
+        if result.get("status") == "COMPLETED":
+            if module != "ddos_attack" and "pcap_attack_guidance" in result.get("result", {}):
+                job["error_code"] = "INVALID_DDOS_RESULT"
+                job["error"] = "worker returned PCAP guidance for an incompatible module"
+                machine.transition(job, JobState.FAILED, "invalid PCAP guidance owner")
+                terminal_analysis(job)
+                work_queue.ack_result(receipt)
+                return
+            if module == "network_anomaly":
+                job["network_anomaly"] = result["result"]["network_anomaly"]
+                candidates = []
+            elif module == "ddos_attack":
+                try:
+                    report = _validated_ddos_report(result["result"]["ddos_attack"], job)
+                    from .pcap_attack_guidance_schema import validate_job_guidance
+
+                    admitted = {**job, "ddos_attack": report}
+                    admitted.pop("pcap_attack_guidance", None)
+                    if "pcap_attack_guidance" in result["result"]:
+                        admitted["pcap_attack_guidance"] = result["result"]["pcap_attack_guidance"]
+                    guide = validate_job_guidance(admitted)
+                except (KeyError, TypeError, ValueError, ValidationError):
+                    job["error_code"] = "INVALID_DDOS_RESULT"
+                    job["error"] = "worker returned an invalid DDoS report"
+                    machine.transition(job, JobState.FAILED, "invalid DDoS worker result")
+                    terminal_analysis(job)
+                    work_queue.ack_result(receipt)
+                    return
+                job["ddos_attack"] = report
+                job.pop("pcap_attack_guidance", None)
+                if guide is not None:
+                    job["pcap_attack_guidance"] = guide
+                job["ddos_attack_summary"] = _ddos_summary(report)
+                candidates = []
+            elif module == "c2":
+                try:
+                    candidates, job["candidate_selection"] = admit_c2_result(
+                        job.get("analysis", {}), result.get("result", {}), job["id"]
+                    )
+                except (TypeError, ValueError):
+                    job["error_code"] = "INVALID_C2_RESULT"
+                    job["error"] = "worker returned an invalid C2 candidate selection"
+                    machine.transition(job, JobState.FAILED, "invalid C2 worker result")
+                    terminal_analysis(job)
+                    work_queue.ack_result(receipt)
+                    return
+            else:
+                job["error_code"] = "UNSUPPORTED_ANALYSIS_MODULE"
+                job["error"] = "worker result references an unsupported analysis module"
+                machine.transition(job, JobState.FAILED, "unsupported analysis module result")
+                terminal_analysis(job)
+                work_queue.ack_result(receipt)
+                return
+            job["candidate_count"] = len(candidates)
+            machine.transition(job, JobState.COMPLETED, "worker result persisted")
+        else:
+            worker_errors = {
+                "PAYLOAD_LOAD_FAILED": "worker could not load the analysis payload",
+                "ANALYSIS_EXECUTION_FAILED": "worker analysis failed",
+                "UNSUPPORTED_ANALYSIS_MODULE": (
+                    "worker does not support the requested analysis module"
+                ),
+                "INVALID_JOB_ENVELOPE": "worker job envelope is invalid",
+                "ANALYSIS_WORKER_LOST": "analysis worker stopped before a durable result",
+            }
+            error_code = str(result.get("error_code", "WORKER_EXECUTION_FAILED"))
+            if error_code not in worker_errors:
+                error_code = "WORKER_EXECUTION_FAILED"
+            job["error_code"] = error_code
+            job["error"] = worker_errors.get(error_code, "worker execution failed")
+            machine.transition(job, JobState.FAILED, "worker returned an error")
+        publish_terminal_result(job, result, module, candidates, receipt)
+
+    def publish_terminal_result(
+        job: dict[str, Any],
+        result: dict[str, Any],
+        module: str,
+        candidates: list[dict[str, Any]],
+        receipt: str,
+    ) -> None:
+        processing = job.get("processing")
+        if isinstance(processing, dict):
+            occurred_at = str(job.get("completed_at") or clock().isoformat())
+            job["processing"] = {
+                **processing,
+                "phase": "COMPLETED" if job["status"] == JobState.COMPLETED else "FAILED",
+                "phase_started_at": occurred_at,
+                "updated_at": occurred_at,
+            }
+        if result.get("status") == "COMPLETED":
+            won = complete_analysis(job, candidates)
+            if won and module == "c2":
+                schedule_candidate_enrichment(str(job["id"]), candidates)
+        else:
+            terminal_analysis(job)
+        work_queue.ack_result(receipt)
+
+    def process_results_once() -> bool:
+        result = work_queue.claim_result(timeout=0)
+        if result is None:
+            return False
+        persist_claimed_result(result)
+        return True
+
+    def process_due_live_jobs_once() -> bool:
+        now = clock()
+        processed = False
+        for candidate in repo.list_active_live_jobs():
+            status = candidate.get("status")
+            end_time = iso_parser()(str(candidate["end_time"]))
+            if end_time > now:
+                continue
+            current = repo.get_job(str(candidate["id"]))
+            if current is None or current.get("status") != status:
+                continue
+            if status == "CAPTURING":
+                machine.transition(
+                    current,
+                    JobState.UPLOADING,
+                    "capture ended; waiting for sensor flow batches",
+                )
+                repo.save_job_metadata(current)
+            elif end_time + timedelta(seconds=config.flow_ingestion_grace_seconds) <= now:
+                enqueue_analysis(current)
+            else:
+                continue
+            processed = True
+        return processed
+
+    def consume_results_once() -> None:
+        process_due_live_jobs_once()
+        process_pcap_preparations_once()
+        result = work_queue.claim_result(timeout=1)
+        if result is not None:
+            persist_claimed_result(result)
+
+    return ResultProcessing(
+        persist_claimed_result,
+        process_results_once,
+        process_due_live_jobs_once,
+        consume_results_once,
+    )

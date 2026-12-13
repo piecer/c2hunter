@@ -14,7 +14,7 @@ from .candidate_read import (
 )
 
 if TYPE_CHECKING:
-    from .repositories import Repository
+    from .repository_ports import DashboardReader
 
 
 def _utc_datetime(value: Any) -> datetime | None:
@@ -27,15 +27,9 @@ def _utc_datetime(value: Any) -> datetime | None:
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
-def _dashboard_snapshot(
-    repo: Repository,
-    now: datetime | None = None,
-    heartbeat_timeout_seconds: int = 30,
-) -> dict[str, Any]:
-    generated_at = (now or datetime.now(UTC)).astimezone(UTC)
-    window_start = generated_at - timedelta(hours=24)
-    sensors = repo.list_sensors()
-    jobs = repo.list_jobs()
+def _dashboard_candidates(
+    repo: DashboardReader, jobs: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], int]:
     jobs_by_id = {str(job["id"]): job for job in jobs}
     workflow = _candidate_workflow_index(repo)
     candidates = [
@@ -55,14 +49,12 @@ def _dashboard_snapshot(
         for candidate in candidates
         if candidate.get("candidate_kind") == "COMMUNICATION_STATUS"
     ]
+    return threat_candidates, len(communication_status_candidates)
 
-    active_statuses = {
-        "WAITING_FOR_SENSOR",
-        "CAPTURING",
-        "UPLOADING",
-        "INGESTING",
-        "ANALYZING",
-    }
+
+def _sensor_statuses(
+    sensors: list[dict[str, Any]], generated_at: datetime, heartbeat_timeout_seconds: int
+) -> dict[str, str]:
     sensor_status_by_id: dict[str, str] = {}
     for sensor in sensors:
         status = str(sensor.get("derived_status") or sensor.get("status") or "UNKNOWN").upper()
@@ -72,8 +64,12 @@ def _dashboard_snapshot(
         ):
             status = "OFFLINE"
         sensor_status_by_id[str(sensor["sensor_id"])] = status
-    sensor_statuses = list(sensor_status_by_id.values())
+    return sensor_status_by_id
 
+
+def _sensor_quality(
+    sensors: list[dict[str, Any]], sensor_status_by_id: dict[str, str]
+) -> list[dict[str, Any]]:
     sensor_quality = []
     for sensor in sensors:
         received_packets = int(sensor.get("received_packets", 0) or 0)
@@ -101,14 +97,12 @@ def _dashboard_snapshot(
             str(sensor["name"]),
         )
     )
-    severity_counts = {
-        severity: sum(
-            str(candidate.get("severity", "LOW")).upper() == severity
-            for candidate in threat_candidates
-        )
-        for severity in ("CRITICAL", "HIGH", "MEDIUM", "LOW")
-    }
+    return sensor_quality
 
+
+def _candidate_trend(
+    threat_candidates: list[dict[str, Any]], generated_at: datetime
+) -> list[dict[str, Any]]:
     hour_start = generated_at.replace(minute=0, second=0, microsecond=0)
     trend_hours = [hour_start - timedelta(hours=offset) for offset in range(23, -1, -1)]
     trend_counts = {hour: 0 for hour in trend_hours}
@@ -119,9 +113,11 @@ def _dashboard_snapshot(
         bucket = first_seen.replace(minute=0, second=0, microsecond=0)
         if bucket in trend_counts:
             trend_counts[bucket] += 1
+    return [{"hour": hour.isoformat(), "count": trend_counts[hour]} for hour in trend_hours]
 
-    workflow_counts = _candidate_workflow_counts(threat_candidates)
-    priority_candidates = sorted(
+
+def _priority_candidates(threat_candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
         (
             candidate
             for candidate in threat_candidates
@@ -131,15 +127,12 @@ def _dashboard_snapshot(
         key=lambda candidate: str(candidate.get("last_seen", "")),
         reverse=True,
     )[:5]
-    recent_analyses = sorted(
-        jobs,
-        key=lambda job: str(job.get("created_at", "")),
-        reverse=True,
-    )[:5]
 
-    sensor_attention: list[dict[str, Any]] = []
-    analysis_attention: list[dict[str, Any]] = []
-    candidate_attention: list[dict[str, Any]] = []
+
+def _sensor_attention(
+    sensors: list[dict[str, Any]], sensor_status_by_id: dict[str, str]
+) -> list[dict[str, str]]:
+    sensor_attention: list[dict[str, str]] = []
     for sensor in sensors:
         status = sensor_status_by_id[str(sensor["sensor_id"])]
         if status not in {"OFFLINE", "DEGRADED"}:
@@ -154,6 +147,11 @@ def _dashboard_snapshot(
                 "href": f"/sensors/{sensor['sensor_id']}",
             }
         )
+    return sensor_attention
+
+
+def _analysis_attention(recent_analyses: list[dict[str, Any]]) -> list[dict[str, str]]:
+    analysis_attention: list[dict[str, str]] = []
     for job in recent_analyses:
         status = str(job.get("status"))
         if status not in {"FAILED", "PARTIALLY_COMPLETED"}:
@@ -169,6 +167,11 @@ def _dashboard_snapshot(
                 "href": f"/analyses/{job['id']}",
             }
         )
+    return analysis_attention
+
+
+def _candidate_attention(priority_candidates: list[dict[str, Any]]) -> list[dict[str, str]]:
+    candidate_attention: list[dict[str, str]] = []
     for candidate in priority_candidates:
         if candidate.get("severity") != "CRITICAL":
             continue
@@ -181,8 +184,15 @@ def _dashboard_snapshot(
                 "href": f"/candidates/{candidate['id']}",
             }
         )
+    return candidate_attention
 
-    attention = (
+
+def _prioritize_attention(
+    sensor_attention: list[dict[str, str]],
+    analysis_attention: list[dict[str, str]],
+    candidate_attention: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    return (
         sensor_attention[:3]
         + analysis_attention[:3]
         + candidate_attention[:2]
@@ -190,6 +200,71 @@ def _dashboard_snapshot(
         + analysis_attention[3:]
         + candidate_attention[2:]
     )[:8]
+
+
+def _finished_since(jobs: list[dict[str, Any]], status: str, window_start: datetime) -> int:
+    return sum(
+        job.get("status") == status
+        and (_utc_datetime(job.get("completed_at")) or datetime.min.replace(tzinfo=UTC))
+        >= window_start
+        for job in jobs
+    )
+
+
+def _analysis_counts(jobs: list[dict[str, Any]], window_start: datetime) -> dict[str, Any]:
+    active_statuses = {
+        "WAITING_FOR_SENSOR",
+        "CAPTURING",
+        "UPLOADING",
+        "INGESTING",
+        "ANALYZING",
+    }
+    return {
+        "total": len(jobs),
+        "active": sum(str(job.get("status")) in active_statuses for job in jobs),
+        "by_status": {
+            status: sum(job.get("status") == status for job in jobs) for status in active_statuses
+        },
+        "completed_24h": _finished_since(jobs, "COMPLETED", window_start),
+        "failed_24h": _finished_since(jobs, "FAILED", window_start),
+        "partially_completed_24h": _finished_since(jobs, "PARTIALLY_COMPLETED", window_start),
+    }
+
+
+def _dashboard_snapshot(
+    repo: DashboardReader,
+    now: datetime | None = None,
+    heartbeat_timeout_seconds: int = 30,
+) -> dict[str, Any]:
+    generated_at = (now or datetime.now(UTC)).astimezone(UTC)
+    window_start = generated_at - timedelta(hours=24)
+    sensors = repo.list_sensors()
+    jobs = repo.list_jobs()
+    threat_candidates, communication_count = _dashboard_candidates(repo, jobs)
+
+    sensor_status_by_id = _sensor_statuses(sensors, generated_at, heartbeat_timeout_seconds)
+    sensor_statuses = list(sensor_status_by_id.values())
+    sensor_quality = _sensor_quality(sensors, sensor_status_by_id)
+    severity_counts = {
+        severity: sum(
+            str(candidate.get("severity", "LOW")).upper() == severity
+            for candidate in threat_candidates
+        )
+        for severity in ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+    }
+    candidate_trend = _candidate_trend(threat_candidates, generated_at)
+    workflow_counts = _candidate_workflow_counts(threat_candidates)
+    priority_candidates = _priority_candidates(threat_candidates)
+    recent_analyses = sorted(
+        jobs,
+        key=lambda job: str(job.get("created_at", "")),
+        reverse=True,
+    )[:5]
+    attention = _prioritize_attention(
+        _sensor_attention(sensors, sensor_status_by_id),
+        _analysis_attention(recent_analyses),
+        _candidate_attention(priority_candidates),
+    )
 
     return {
         "generated_at": generated_at.isoformat(),
@@ -202,35 +277,10 @@ def _dashboard_snapshot(
                 int(sensor.get("dropped_packets", 0) or 0) for sensor in sensors
             ),
         },
-        "analyses": {
-            "total": len(jobs),
-            "active": sum(str(job.get("status")) in active_statuses for job in jobs),
-            "by_status": {
-                status: sum(job.get("status") == status for job in jobs)
-                for status in active_statuses
-            },
-            "completed_24h": sum(
-                job.get("status") == "COMPLETED"
-                and (_utc_datetime(job.get("completed_at")) or datetime.min.replace(tzinfo=UTC))
-                >= window_start
-                for job in jobs
-            ),
-            "failed_24h": sum(
-                job.get("status") == "FAILED"
-                and (_utc_datetime(job.get("completed_at")) or datetime.min.replace(tzinfo=UTC))
-                >= window_start
-                for job in jobs
-            ),
-            "partially_completed_24h": sum(
-                job.get("status") == "PARTIALLY_COMPLETED"
-                and (_utc_datetime(job.get("completed_at")) or datetime.min.replace(tzinfo=UTC))
-                >= window_start
-                for job in jobs
-            ),
-        },
+        "analyses": _analysis_counts(jobs, window_start),
         "candidates": {
             "total": len(threat_candidates),
-            "communication_status": len(communication_status_candidates),
+            "communication_status": communication_count,
             "critical": severity_counts["CRITICAL"],
             "high": severity_counts["HIGH"],
             "medium": severity_counts["MEDIUM"],
@@ -242,9 +292,7 @@ def _dashboard_snapshot(
             ),
             **workflow_counts,
         },
-        "candidate_trend": [
-            {"hour": hour.isoformat(), "count": trend_counts[hour]} for hour in trend_hours
-        ],
+        "candidate_trend": candidate_trend,
         "priority_candidates": [
             {
                 "id": candidate["id"],
@@ -275,5 +323,5 @@ def _dashboard_snapshot(
             for job in recent_analyses
         ],
         "sensor_quality": sensor_quality,
-        "attention": attention[:8],
+        "attention": attention,
     }

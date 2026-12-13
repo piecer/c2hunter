@@ -79,6 +79,52 @@ def _shape(kind: type[Any]) -> dict[str, Any]:
     return shape
 
 
+def _generation_maximum(metadata: list[Any]) -> int | None:
+    maximum = None
+    for item in metadata:
+        for constraint in (item, *getattr(item, "metadata", ())):
+            bound = getattr(constraint, "max_length", None)
+            pattern = getattr(constraint, "pattern", None)
+            if pattern == r"^[0-9a-f]{64}$":
+                bound = 64
+            elif pattern == (
+                r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+            ):
+                bound = 36
+            if bound is not None:
+                maximum = bound if maximum is None else min(maximum, bound)
+    return maximum
+
+
+def _preflight_union(
+    value: Any, args: tuple[Any, ...], maximum: int | None, nodes: list[int], depth: int
+) -> None:
+    if args == (ApprovalReceipt, ControlReceipt):
+        # Only this closed mixed receipt union is action-discriminated.
+        if type(value) in (ApprovalReceipt, ControlReceipt):
+            _require(not value.__pydantic_extra__)
+            value = vars(value)
+        _require(type(value) is dict and len(value) <= 8)
+        _require(all(type(name) is str for name in value))
+        action = value.get("action")
+        _require(type(action) is str)
+        if action == "APPROVE":
+            receipt_kind: type[ApprovalReceipt] | type[ControlReceipt] = ApprovalReceipt
+        else:
+            _require(action in get_args(ControlAction))
+            receipt_kind = ControlReceipt
+        _preflight(value, receipt_kind, nodes=nodes, depth=depth)
+        return
+    # Generation's unions are nullable scalars/records, never competing shapes.
+    if value is None and type(None) in args:
+        return
+    choices = [item for item in args if item is not type(None)]
+    _require(len(choices) == 1)
+    choice = Annotated[choices[0], Field(max_length=maximum)] if maximum is not None else choices[0]
+    _preflight(value, choice, nodes=nodes, depth=depth)
+
+
 def _preflight(value: Any, kind: Any, *, nodes: list[int] | None = None, depth: int = 0) -> None:
     """Bounded read-only shape/type admission, before any recursive value copy.
 
@@ -93,46 +139,10 @@ def _preflight(value: Any, kind: Any, *, nodes: list[int] | None = None, depth: 
     maximum = None
     if origin is Annotated:
         kind, *metadata = args
-        for item in metadata:
-            for constraint in (item, *getattr(item, "metadata", ())):
-                bound = getattr(constraint, "max_length", None)
-                pattern = getattr(constraint, "pattern", None)
-                if pattern == r"^[0-9a-f]{64}$":
-                    bound = 64
-                elif pattern == (
-                    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
-                    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-                ):
-                    bound = 36
-                if bound is not None:
-                    maximum = bound if maximum is None else min(maximum, bound)
+        maximum = _generation_maximum(metadata)
         origin, args = get_origin(kind), get_args(kind)
     if origin in (UnionType, Union):
-        if args == (ApprovalReceipt, ControlReceipt):
-            # Only this closed mixed receipt union is action-discriminated.
-            if type(value) in (ApprovalReceipt, ControlReceipt):
-                _require(not value.__pydantic_extra__)
-                value = vars(value)
-            _require(type(value) is dict and len(value) <= 8)
-            _require(all(type(name) is str for name in value))
-            action = value.get("action")
-            _require(type(action) is str)
-            if action == "APPROVE":
-                receipt_kind: type[ApprovalReceipt] | type[ControlReceipt] = ApprovalReceipt
-            else:
-                _require(action in get_args(ControlAction))
-                receipt_kind = ControlReceipt
-            _preflight(value, receipt_kind, nodes=nodes, depth=depth)
-            return
-        # Generation's unions are nullable scalars/records, never competing shapes.
-        if value is None and type(None) in args:
-            return
-        choices = [item for item in args if item is not type(None)]
-        _require(len(choices) == 1)
-        choice = (
-            Annotated[choices[0], Field(max_length=maximum)] if maximum is not None else choices[0]
-        )
-        _preflight(value, choice, nodes=nodes, depth=depth)
+        _preflight_union(value, args, maximum, nodes, depth)
         return
     if origin is tuple:
         _require(type(value) in (list, tuple))
@@ -376,6 +386,86 @@ def _snapshot_shape(kind: Any) -> dict[str, Any]:
     return shape
 
 
+def _snapshot_flow_measurements(raw: dict[str, Any]) -> None:
+    for name, item in raw.items():
+        if name == "tcp_flags":
+            if item is not None:
+                for key, number in item.items():
+                    _require(type(key) is str and type(number) in (int, float))
+        elif name == "tcp_syn_only_observations":
+            if item is not None:
+                _snapshot_raw(item, "syns")
+        else:
+            _snapshot_preflight(item, _snapshot_shape(Flow)[name])
+
+
+def _snapshot_flow(value: Any) -> None:
+    raw = vars(value) if type(value) is Flow else value
+    _require(type(raw) is dict and set(raw) == {field.name for field in fields(Flow)})
+    # Keep all measurements; admission reads their declared scalar kinds,
+    # never projects a Flow onto the smaller original-row field allowlist.
+    for name, limit in (("packet_sizes", 128), ("tcp_syn_only_observations", 256)):
+        items = raw[name]
+        if items is None and name == "tcp_syn_only_observations":
+            continue
+        _require(type(items) in (tuple, list) and len(items) <= limit)
+    flags = raw["tcp_flags"]
+    _require(flags is None or (isinstance(flags, Mapping) and len(flags) <= 16))
+    _snapshot_flow_measurements(raw)
+
+
+def _check_original_flow_row(row: Any) -> None:
+    if type(row) is h.OriginalFlowProjection:
+        row = vars(row)
+    _require(type(row) is dict and len(row) <= len(h.OriginalFlowProjection.model_fields))
+    _require(all(type(k) is str and k in h.OriginalFlowProjection.model_fields for k in row))
+    cell = row.get("fields")
+    if type(cell) is h.FrozenObject:
+        _require(type(cell.entries) is tuple and len(cell.entries) <= len(h.FLOW_FIELDS))
+    else:
+        _require(type(cell) is dict and len(cell) <= len(h.FLOW_FIELDS))
+    entries = _snapshot_items(cell)
+    seen = set()
+    for key, _ in entries:
+        _require(type(key) is str and key in h.FLOW_FIELDS and key not in seen)
+        seen.add(key)
+
+
+def _admit_snapshot_source(value: dict[str, Any]) -> None:
+    # The authoritative counter borrows original row entries. Bound and
+    # close those containers before it scans keys, but never visit SYN
+    # members until the source-wide count (not just each row) is admitted.
+    original: Any = value.get("original")
+    if type(original) is h.OriginalJobProjection:
+        original = vars(original)
+    _require(type(original) is dict)
+    _require(len(original) <= len(h.OriginalJobProjection.model_fields))
+    _require(all(type(k) is str and k in h.OriginalJobProjection.model_fields for k in original))
+    rows = original.get("flow_records")
+    _require(type(rows) in (list, tuple) and len(rows) <= 8192)
+    for row in rows:
+        _check_original_flow_row(row)
+    admit_collections: Any = SourceProjection.strict_collection_caps
+    admit_collections(value)
+
+
+def _snapshot_dto(value: Any, kind: type[h.FrozenDTO], depth: int) -> None:
+    if isinstance(value, h.FrozenDTO):
+        _require(not value.__pydantic_extra__)
+        _require(set(vars(value)) == set(type(value).model_fields))
+        value = vars(value)
+    _require(type(value) is dict)
+    shape = _snapshot_shape(kind)
+    _require(len(value) <= len(shape))
+    _require(all(type(name) is str and name in shape for name in value))
+    if kind is SourceProjection:
+        _admit_snapshot_source(value)
+    for name, item in value.items():
+        _snapshot_preflight(item, shape[name], depth=depth + 1)
+    if kind is h.OriginalJobProjection:
+        h._admit_original_job(value, projected=True)
+
+
 def _snapshot_preflight(value: Any, kind: Any, *, depth: int = 0) -> None:
     """Snapshot closure has original cells, tagged observations and opaque Flows.
 
@@ -437,78 +527,10 @@ def _snapshot_preflight(value: Any, kind: Any, *, depth: int = 0) -> None:
         )
         return
     if kind is Flow:
-        raw = vars(value) if type(value) is Flow else value
-        _require(type(raw) is dict and set(raw) == {field.name for field in fields(Flow)})
-        # Keep all measurements; admission reads their declared scalar kinds,
-        # never projects a Flow onto the smaller original-row field allowlist.
-        for name, limit in (("packet_sizes", 128), ("tcp_syn_only_observations", 256)):
-            items = raw[name]
-            if items is None and name == "tcp_syn_only_observations":
-                continue
-            _require(type(items) in (tuple, list) and len(items) <= limit)
-        flags = raw["tcp_flags"]
-        _require(flags is None or (isinstance(flags, Mapping) and len(flags) <= 16))
-        for name, item in raw.items():
-            if name == "tcp_flags":
-                if item is not None:
-                    for key, number in item.items():
-                        _require(type(key) is str and type(number) in (int, float))
-            elif name == "tcp_syn_only_observations":
-                if item is not None:
-                    _snapshot_raw(item, "syns")
-            else:
-                _snapshot_preflight(item, _snapshot_shape(Flow)[name])
+        _snapshot_flow(value)
         return
     if isinstance(kind, type) and issubclass(kind, h.FrozenDTO):
-        if isinstance(value, h.FrozenDTO):
-            _require(not value.__pydantic_extra__)
-            _require(set(vars(value)) == set(type(value).model_fields))
-            value = vars(value)
-        _require(type(value) is dict)
-        shape = _snapshot_shape(kind)
-        _require(len(value) <= len(shape))
-        _require(all(type(name) is str and name in shape for name in value))
-        if kind is SourceProjection:
-            # The authoritative counter borrows original row entries. Bound and
-            # close those containers before it scans keys, but never visit SYN
-            # members until the source-wide count (not just each row) is admitted.
-            original = value.get("original")
-            if type(original) is h.OriginalJobProjection:
-                original = vars(original)
-            _require(type(original) is dict)
-            _require(len(original) <= len(h.OriginalJobProjection.model_fields))
-            _require(
-                all(type(k) is str and k in h.OriginalJobProjection.model_fields for k in original)
-            )
-            rows = original.get("flow_records")
-            _require(type(rows) in (list, tuple) and len(rows) <= 8192)
-            for row in rows:
-                if type(row) is h.OriginalFlowProjection:
-                    row = vars(row)
-                _require(
-                    type(row) is dict and len(row) <= len(h.OriginalFlowProjection.model_fields)
-                )
-                _require(
-                    all(type(k) is str and k in h.OriginalFlowProjection.model_fields for k in row)
-                )
-                cell = row.get("fields")
-                if type(cell) is h.FrozenObject:
-                    _require(
-                        type(cell.entries) is tuple and len(cell.entries) <= len(h.FLOW_FIELDS)
-                    )
-                else:
-                    _require(type(cell) is dict and len(cell) <= len(h.FLOW_FIELDS))
-                entries = _snapshot_items(cell)
-                seen = set()
-                for key, _ in entries:
-                    _require(type(key) is str and key in h.FLOW_FIELDS and key not in seen)
-                    seen.add(key)
-            admit_collections: Any = SourceProjection.strict_collection_caps
-            admit_collections(value)
-        for name, item in value.items():
-            _snapshot_preflight(item, shape[name], depth=depth + 1)
-        if kind is h.OriginalJobProjection:
-            h._admit_original_job(value, projected=True)
+        _snapshot_dto(value, kind, depth)
         return
     # Keep unbounded source Text's existing 8MiB envelope, not generation's 2MiB.
     if kind in (str, datetime):

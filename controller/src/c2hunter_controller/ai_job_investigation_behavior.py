@@ -49,25 +49,7 @@ FIELDS = (
 )
 
 
-def _context(metadata: dict[str, Any], rows: list[dict[str, Any]]) -> AnalysisContext:
-    sensors = metadata["sensor_ids"]
-    cidrs = metadata["internal_networks"]
-    operations = metadata["operations"]["sensors"]
-    parameters = metadata["analysis"]
-    if (
-        type(sensors) is not list
-        or type(cidrs) is not list
-        or type(operations) is not dict
-        or any(len(v) > 128 for v in (sensors, cidrs, operations, parameters))
-        or not rows
-    ):
-        raise ValueError("unsupported context")
-    if any(type(v) is not str or not 1 <= len(v) <= 200 for v in sensors):
-        raise ValueError("unsupported sensors")
-    for cidr in cidrs:
-        if type(cidr) is not str or len(cidr) > 256:
-            raise ValueError("unsupported CIDR")
-        ip_network(cidr, strict=False)
+def _validate_suppression(parameters: dict[str, Any]) -> None:
     for name, low, high in (
         ("tcp_syn_retry_min_intervals", 3, 15),
         ("tcp_syn_retry_min_interval_ms", 1, 300000),
@@ -90,87 +72,135 @@ def _context(metadata: dict[str, Any], rows: list[dict[str, Any]]) -> AnalysisCo
         < parameters.get("tcp_syn_retry_min_interval_ms", 500)
     ):
         raise ValueError("unsupported suppression parameter")
+
+
+def _clock_offsets(operations: dict[str, Any]) -> dict[str, float]:
     offsets = {}
     for sensor, status in operations.items():
         offset = status["clock_offset_ms"]
         if type(offset) not in (int, float) or not isfinite(offset) or abs(offset) > 2**53:
             raise ValueError("unsupported clock")
         offsets[sensor] = float(offset)
+    return offsets
+
+
+def _flow_values(raw: dict[str, Any]) -> dict[str, Any]:
+    values = {key: raw[key] for key in FIELDS}
+    values["source_ip"] = literal_ip(values["source_ip"])
+    values["destination_ip"] = literal_ip(values["destination_ip"])
+    if any(type(values[k]) is not int or not 0 <= values[k] <= 2**53 for k in COUNTERS):
+        raise ValueError("unsupported counter")
+    if any(type(values[k]) is not bool for k in BOOLS):
+        raise ValueError("unsupported boolean")
+    if any(
+        v is not None and (type(v) is not str or len(v) > 256)
+        for v in (values[k] for k in PAYLOADS)
+    ):
+        raise ValueError("unsupported payload observation")
+    return values
+
+
+def _validate_flow_measurements(values: dict[str, Any], offsets: dict[str, float]) -> None:
+    if values["sensor_id"] not in offsets:
+        raise ValueError("unobserved clock")
+    length = values["payload_length"]
+    if length is not None and (type(length) is not int or not 0 <= length < 2**40):
+        raise ValueError("unsupported payload length")
+    duration = values["duration_seconds"]
+    if type(duration) not in (int, float) or not isfinite(duration):
+        raise ValueError("unsupported duration")
+
+
+def _normalize_tcp_fields(values: dict[str, Any], syn_count: int) -> int:
+    flags = values["tcp_flags"]
+    if flags is not None and (type(flags) is not dict or len(flags) > 16):
+        raise ValueError("unsupported flags")
+    observations = values["tcp_syn_only_observations"]
+    if observations is not None:
+        if type(observations) is not list:
+            raise ValueError("unsupported SYN observations")
+        syn_count += len(observations)
+        if syn_count > 256:
+            raise ValueError("unsupported SYN budget")
+        for item in observations:
+            if type(item) is dict and set(item) != {"offset_us", "sequence"}:
+                raise ValueError("unsupported SYN shape")
+    values["tcp_syn_only_observations"] = normalize_tcp_syn_observations(observations)
+    values["tcp_flags"] = None if flags is None else dict(flags)
+    return syn_count
+
+
+def _validate_tcp_counters(flow: Flow) -> None:
+    counters = [getattr(flow, name) for name in COUNTERS[2:]]
+    if (
+        any(v > flow.packet_count for v in counters)
+        or (not flow.tcp_flags_observed and any(counters))
+        or (flow.tcp_flags_observed and flow.protocol.upper() != "TCP")
+        or flow.tcp_syn_only_count + flow.tcp_syn_ack_count > flow.tcp_syn_count
+        or flow.tcp_syn_ack_count + flow.tcp_ack_only_count > flow.tcp_ack_count
+        or sum(
+            (
+                flow.tcp_syn_only_count,
+                flow.tcp_syn_ack_count,
+                flow.tcp_ack_only_count,
+                flow.tcp_rst_count,
+            )
+        )
+        > flow.packet_count
+    ):
+        raise ValueError("unsupported TCP counter relations")
+
+
+def _validate_syn_observations(flow: Flow) -> None:
+    syn = flow.tcp_syn_only_observations
+    if syn is not None:
+        offsets_us = [item[0] for item in syn]
+        if (
+            not flow.tcp_flags_observed
+            or flow.protocol.upper() != "TCP"
+            or offsets_us != sorted(set(offsets_us))
+            or (offsets_us and offsets_us[-1] > round(flow.duration_seconds * 1000000))
+            or (
+                not flow.tcp_syn_only_observations_truncated and len(syn) != flow.tcp_syn_only_count
+            )
+        ):
+            raise ValueError("unsupported SYN relations")
+    elif flow.tcp_syn_only_observations_truncated:
+        raise ValueError("unsupported SYN absence")
+
+
+def _context(metadata: dict[str, Any], rows: list[dict[str, Any]]) -> AnalysisContext:
+    sensors = metadata["sensor_ids"]
+    cidrs = metadata["internal_networks"]
+    operations = metadata["operations"]["sensors"]
+    parameters = metadata["analysis"]
+    if (
+        type(sensors) is not list
+        or type(cidrs) is not list
+        or type(operations) is not dict
+        or any(len(v) > 128 for v in (sensors, cidrs, operations, parameters))
+        or not rows
+    ):
+        raise ValueError("unsupported context")
+    if any(type(v) is not str or not 1 <= len(v) <= 200 for v in sensors):
+        raise ValueError("unsupported sensors")
+    for cidr in cidrs:
+        if type(cidr) is not str or len(cidr) > 256:
+            raise ValueError("unsupported CIDR")
+        ip_network(cidr, strict=False)
+    _validate_suppression(parameters)
+    offsets = _clock_offsets(operations)
     flows = []
     syn_count = 0
     for raw in rows:
-        values = {key: raw[key] for key in FIELDS}
-        values["source_ip"] = literal_ip(values["source_ip"])
-        values["destination_ip"] = literal_ip(values["destination_ip"])
-        if any(type(values[k]) is not int or not 0 <= values[k] <= 2**53 for k in COUNTERS):
-            raise ValueError("unsupported counter")
-        if any(type(values[k]) is not bool for k in BOOLS):
-            raise ValueError("unsupported boolean")
-        if any(
-            v is not None and (type(v) is not str or len(v) > 256)
-            for v in (values[k] for k in PAYLOADS)
-        ):
-            raise ValueError("unsupported payload observation")
-        if values["sensor_id"] not in offsets:
-            raise ValueError("unobserved clock")
-        length = values["payload_length"]
-        if length is not None and (type(length) is not int or not 0 <= length < 2**40):
-            raise ValueError("unsupported payload length")
-        duration = values["duration_seconds"]
-        if type(duration) not in (int, float) or not isfinite(duration):
-            raise ValueError("unsupported duration")
-        flags = values["tcp_flags"]
-        if flags is not None and (type(flags) is not dict or len(flags) > 16):
-            raise ValueError("unsupported flags")
-        observations = values["tcp_syn_only_observations"]
-        if observations is not None:
-            if type(observations) is not list:
-                raise ValueError("unsupported SYN observations")
-            syn_count += len(observations)
-            if syn_count > 256:
-                raise ValueError("unsupported SYN budget")
-            for item in observations:
-                if type(item) is dict and set(item) != {"offset_us", "sequence"}:
-                    raise ValueError("unsupported SYN shape")
-        values["tcp_syn_only_observations"] = normalize_tcp_syn_observations(observations)
-        values["tcp_flags"] = None if flags is None else dict(flags)
+        values = _flow_values(raw)
+        _validate_flow_measurements(values, offsets)
+        syn_count = _normalize_tcp_fields(values, syn_count)
         flow = Flow(timestamp=datetime.fromisoformat(raw["timestamp"]), **values)
         if not detector._valid_row(flow):
             raise ValueError("unsupported row")
-        counters = [getattr(flow, name) for name in COUNTERS[2:]]
-        if (
-            any(v > flow.packet_count for v in counters)
-            or (not flow.tcp_flags_observed and any(counters))
-            or (flow.tcp_flags_observed and flow.protocol.upper() != "TCP")
-            or flow.tcp_syn_only_count + flow.tcp_syn_ack_count > flow.tcp_syn_count
-            or flow.tcp_syn_ack_count + flow.tcp_ack_only_count > flow.tcp_ack_count
-            or sum(
-                (
-                    flow.tcp_syn_only_count,
-                    flow.tcp_syn_ack_count,
-                    flow.tcp_ack_only_count,
-                    flow.tcp_rst_count,
-                )
-            )
-            > flow.packet_count
-        ):
-            raise ValueError("unsupported TCP counter relations")
-        syn = flow.tcp_syn_only_observations
-        if syn is not None:
-            offsets_us = [item[0] for item in syn]
-            if (
-                not flow.tcp_flags_observed
-                or flow.protocol.upper() != "TCP"
-                or offsets_us != sorted(set(offsets_us))
-                or (offsets_us and offsets_us[-1] > round(flow.duration_seconds * 1000000))
-                or (
-                    not flow.tcp_syn_only_observations_truncated
-                    and len(syn) != flow.tcp_syn_only_count
-                )
-            ):
-                raise ValueError("unsupported SYN relations")
-        elif flow.tcp_syn_only_observations_truncated:
-            raise ValueError("unsupported SYN absence")
+        _validate_tcp_counters(flow)
+        _validate_syn_observations(flow)
         flows.append(flow)
     # This is the observed row window, not invented capture start/end metadata.
     return AnalysisContext(

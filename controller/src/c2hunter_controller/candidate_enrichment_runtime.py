@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 if TYPE_CHECKING:
-    from .repositories import Repository
+    from .repository_ports import EnrichmentStore
 
 Rejection = Literal["capacity", "stopping", "submission"]
 T = TypeVar("T")
@@ -46,7 +46,7 @@ class CandidateEnrichmentRuntime:
         *,
         workers: int,
         queue_capacity: int,
-        repository: Repository,
+        repository: EnrichmentStore,
         is_background_repository: Callable[[object], bool],
         executor_factory: Callable[..., ThreadPoolExecutor],
         wait_for_futures: Callable[[set[Future[Any]]], Any],
@@ -67,7 +67,7 @@ class CandidateEnrichmentRuntime:
         self._configuration_lock = threading.Lock()
         self._stopping = threading.Event()
         self._repository_lock = threading.Lock()
-        self._repositories: list[Repository] = []
+        self._repositories: list[EnrichmentStore] = []
         self._repository_local = threading.local()
         self._capacity = threading.BoundedSemaphore(queue_capacity)
         self._generation = _Generation(self.executor, self._capacity)
@@ -99,12 +99,12 @@ class CandidateEnrichmentRuntime:
         with self._lifecycle_lock:
             return {"workers": self._workers, "queue_capacity": self._queue_capacity}
 
-    def repository_for_worker(self) -> Repository:
+    def repository_for_worker(self) -> EnrichmentStore:
         if not self._is_background_repository(self._repository):
             return self._repository
         worker_repository = getattr(self._repository_local, "repository", None)
         if self._is_background_repository(worker_repository):
-            return cast("Repository", worker_repository)
+            return cast("EnrichmentStore", worker_repository)
         worker_repository = self._repository.for_background_worker()
         self._repository_local.repository = worker_repository
         with self._repository_lock:
@@ -112,7 +112,7 @@ class CandidateEnrichmentRuntime:
                 worker_repository is existing for existing in self._repositories
             ):
                 self._repositories.append(worker_repository)
-        return cast("Repository", worker_repository)
+        return cast("EnrichmentStore", worker_repository)
 
     def reconfigure(self, *, workers: int, queue_capacity: int) -> None:
         """Explicit local replacement; never automatically retry a failed generation."""

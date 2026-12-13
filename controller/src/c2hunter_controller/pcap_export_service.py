@@ -6,7 +6,7 @@ import json
 import logging
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import perf_counter
@@ -16,20 +16,30 @@ from c2hunter_analysis.pcap import PcapParseError, bounded_pcap_prefix, parse_pc
 from c2hunter_analysis.pcap_export import open_export_capture
 
 from .api_errors import ApiError
-from .capture_sink import CaptureLimitTooSmall, CaptureRecordError, CaptureStorageError
+from .capture_sink import (
+    CaptureArtifact,
+    CaptureLimitTooSmall,
+    CaptureRecordError,
+    CaptureStorageError,
+)
 from .config import Settings
 from .jobs import JobState
 from .pcap import (
+    CaptureBuildResult,
+    CompiledPacketPredicate,
     ExportPacketRecord,
     build_capture_result,
     build_capture_to_sink,
     compile_packet_predicate,
     filter_records,
 )
+from .pcap_export_scan import ExportScan, ExportSource, _is_sha256_hex_digest
 from .pcap_indexed_export import IndexedFallback, IndexedMatchBatch, IndexedMatchFactory
 from .pcap_stream import (
+    BoundedVerifiedCapture,
     CaptureIntegrityError,
     MatchedPacketRecord,
+    SourceScanResult,
     VerifiedMatchedPackets,
     open_bounded_verified_capture,
 )
@@ -38,9 +48,29 @@ from .repositories import (
     ArtifactProducerError,
     ArtifactStorageError,
     CaptureSource,
-    Repository,
 )
+from .repository_domain_ports import (
+    CaptureStream,
+    SegmentReader,
+    SegmentStreams,
+    StoredCaptureReader,
+)
+from .repository_ports import ArtifactWriter, CandidateLookup, JobReader, JobSummary
 from .schemas import PcapExportCreate
+
+
+class ExportExecutionStore(
+    JobReader,
+    JobSummary,
+    CandidateLookup,
+    StoredCaptureReader,
+    CaptureStream,
+    SegmentReader,
+    SegmentStreams,
+    ArtifactWriter,
+    Protocol,
+): ...
+
 
 logger = logging.getLogger(__name__)
 
@@ -118,14 +148,6 @@ def _raw_packet_hex_size(value: Any) -> int:
     return len(raw_packet) // 2
 
 
-def _is_sha256_hex_digest(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == 64
-        and all(character in "0123456789abcdefABCDEF" for character in value)
-    )
-
-
 def _close_capture_source_preserving_primary(source: CaptureSource, context: str) -> None:
     if source.closed:
         return
@@ -144,12 +166,230 @@ def _measure_pcap_export_stage(stage_seconds: dict[str, float], stage: str) -> I
         stage_seconds[stage] = stage_seconds.get(stage, 0.0) + perf_counter() - started
 
 
+@dataclass(frozen=True)
+class _ExportRequest:
+    payload: PcapExportCreate
+    job: dict[str, Any]
+    normalized: dict[str, Any]
+    source_snapshot: dict[str, Any] | None
+    stage_seconds: dict[str, float]
+    checkpoint: Callable[..., None]
+    check_cancelled: Callable[[], None] | None
+    check_deadline: Callable[[], None] | None
+
+    def recheck_guards(self) -> None:
+        # Lease loss, cancellation and timeout must escape even in shadow mode.
+        if self.check_cancelled is not None:
+            self.check_cancelled()
+        if self.check_deadline is not None and self.check_deadline is not self.check_cancelled:
+            self.check_deadline()
+
+
+@dataclass
+class _Rollout:
+    indexed_batch: IndexedMatchBatch | None = None
+    shadow_batch: IndexedMatchBatch | None = None
+    shadow_parity: ShadowParity = "not_applicable"
+    fallback_reason: RolloutFallbackReason = "none"
+    path: RolloutPath = "sequential"
+
+    def finish_selection(self, mode: str) -> None:
+        if mode == "active" and self.path == "sequential":
+            self.fallback_reason = "unsupported_source"
+            self.path = "fallback"
+        elif mode == "shadow" and self.shadow_parity == "not_applicable":
+            self.shadow_parity = "not_sampled"
+
+
+def _validate_open_segment(
+    stored_metadata: dict[str, Any],
+    source: CaptureSource,
+    descriptor: dict[str, Any],
+    source_job_id: str,
+    declared_size: int,
+) -> None:
+    stored_size_value = stored_metadata.get("size_bytes")
+    try:
+        if isinstance(stored_size_value, bool) or not isinstance(stored_size_value, int | str):
+            raise ValueError
+        stored_size = int(stored_size_value)
+    except (TypeError, ValueError) as exc:
+        _close_capture_source_preserving_primary(
+            source,
+            "Capture source close failed after invalid retained size metadata",
+        )
+        raise ApiError(
+            409,
+            "PCAP_SOURCE_INTEGRITY_ERROR",
+            "retained PCAP size metadata is invalid",
+        ) from exc
+    stored_digest = stored_metadata.get("sha256")
+    if not _is_sha256_hex_digest(stored_digest):
+        _close_capture_source_preserving_primary(
+            source,
+            "Capture source close failed after invalid retained digest metadata",
+        )
+        raise ApiError(
+            409,
+            "PCAP_SOURCE_INTEGRITY_ERROR",
+            "retained PCAP digest metadata is invalid",
+        )
+    if (
+        str(stored_metadata.get("id", "")) != str(descriptor.get("id", ""))
+        or str(stored_metadata.get("sensor_id", "")) != str(descriptor.get("sensor_id", ""))
+        or stored_metadata.get("analysis_job_id") != source_job_id
+        or stored_size != declared_size
+        or stored_digest != descriptor.get("sha256")
+    ):
+        _close_capture_source_preserving_primary(
+            source,
+            "Capture source close failed after retained metadata mismatch",
+        )
+        raise ApiError(
+            409,
+            "PCAP_SOURCE_INTEGRITY_ERROR",
+            "retained PCAP metadata mismatch",
+        )
+
+
+def _verify_after_decode(
+    session: BoundedVerifiedCapture, parse_error: PcapParseError | None
+) -> SourceScanResult:
+    try:
+        scan = session.drain_and_verify()
+    except CaptureIntegrityError as exc:
+        raise ApiError(409, "PCAP_SOURCE_INTEGRITY_ERROR", str(exc)) from exc
+    if parse_error is not None and not (
+        parse_error.code == "EMPTY_PCAP"
+        and scan.admitted_packets == 0
+        and (scan.byte_limited or scan.packet_limited)
+    ):
+        raise ApiError(422, parse_error.code, str(parse_error)) from parse_error
+    return scan
+
+
+def _validate_legacy_size(
+    stored_metadata: dict[str, Any],
+    capture_content: bytes,
+    descriptor: dict[str, Any],
+    retained_content: bytes | None,
+    is_canonical: bool,
+    source_job_id: str,
+    declared_size: int,
+) -> None:
+    stored_size_value = stored_metadata.get("size_bytes")
+    try:
+        if isinstance(stored_size_value, bool) or not isinstance(stored_size_value, int | str):
+            raise ValueError
+        stored_size = int(stored_size_value)
+    except (TypeError, ValueError) as exc:
+        raise ApiError(
+            409,
+            "PCAP_SOURCE_INTEGRITY_ERROR",
+            "retained PCAP size metadata is invalid",
+        ) from exc
+    if stored_size < 0 or stored_size != len(capture_content):
+        raise ApiError(409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained PCAP size mismatch")
+    if (
+        retained_content is None
+        and not is_canonical
+        and (
+            str(stored_metadata.get("id", "")) != str(descriptor.get("id", ""))
+            or str(stored_metadata.get("sensor_id", "")) != str(descriptor.get("sensor_id", ""))
+            or stored_metadata.get("analysis_job_id") != source_job_id
+            or stored_size != declared_size
+            or str(stored_metadata.get("sha256", "")) != str(descriptor.get("sha256", ""))
+        )
+    ):
+        raise ApiError(409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained PCAP metadata mismatch")
+
+
+_WriteCapture = Callable[[Iterator[ExportPacketRecord], int], CaptureArtifact]
+
+
+@dataclass(frozen=True)
+class _Output:
+    result: CaptureBuildResult | CaptureArtifact
+    artifact: CaptureArtifact | None
+    max_output_bytes: int
+
+    @property
+    def content(self) -> bytes:
+        return cast(CaptureBuildResult, self.result).content
+
+
+def _export_record(record: MatchedPacketRecord) -> ExportPacketRecord:
+    return ExportPacketRecord(
+        record.timestamp,
+        record.source_id,
+        record.source_order,
+        record.packet_index,
+        record.section_index,
+        record.interface_id,
+        record.interface_ordinal,
+        record.link_type,
+        record.raw_packet_bytes,
+        record.captured_length,
+        record.original_length,
+    )
+
+
+def _export_error(
+    scan: ExportScan,
+    capture_result: CaptureBuildResult | CaptureArtifact,
+    packet_count: int,
+) -> tuple[str | None, str | None]:
+    source_available = bool(scan.descriptors or scan.source_records)
+    if packet_count:
+        return None, None
+    if capture_result.matched_packet_count:
+        return (
+            "PCAP_OUTPUT_LIMIT_TOO_SMALL",
+            "output byte limit cannot fit a complete matched packet",
+        )
+    if scan.source_truncation_reasons and not scan.scanned_packet_count:
+        return (
+            "PCAP_SOURCE_SCAN_LIMIT_TOO_SMALL",
+            "source scan byte limit cannot fit the first complete packet",
+        )
+    if scan.source_truncation_reasons:
+        return "PCAP_SOURCE_SCAN_INCOMPLETE", "no packets matched in the incomplete source prefix"
+    if source_available:
+        return "PCAP_NO_MATCH", "no packets matched the applied filters"
+    return "PCAP_SOURCE_UNAVAILABLE", "retained source packet bytes are unavailable"
+
+
+@contextmanager
+def _saving_artifact(artifact: CaptureArtifact, stage_seconds: dict[str, float]) -> Iterator[None]:
+    try:
+        with artifact, _measure_pcap_export_stage(stage_seconds, "save"):
+            yield
+    except CaptureStorageError as exc:
+        raise ApiError(
+            500,
+            "PCAP_EXPORT_STORAGE_ERROR",
+            "temporary PCAP export storage failed",
+        ) from exc
+    except ArtifactStorageError as exc:
+        raise ApiError(
+            503,
+            "PCAP_EXPORT_STORAGE_ERROR",
+            "PCAP export persistence is temporarily unavailable",
+        ) from exc
+    except (ArtifactProducerError, ArtifactAlreadyExistsError) as exc:
+        raise ApiError(
+            500,
+            "PCAP_EXPORT_STORAGE_ERROR",
+            "PCAP export artifact production failed",
+        ) from exc
+
+
 class PcapExportExecutor:
     """Request-independent Stage 3-7 PCAP export processor and publisher."""
 
     def __init__(
         self,
-        repository: Repository,
+        repository: ExportExecutionStore,
         settings: Settings,
         dependencies: PcapExportDependencies | None = None,
     ) -> None:
@@ -194,19 +434,7 @@ class PcapExportExecutor:
             # not alter artifact publication, cancellation, or deadline semantics.
             logger.debug("PCAP indexed rollout observation failed", exc_info=True)
 
-    def execute(
-        self,
-        payload: PcapExportCreate,
-        stage_seconds: dict[str, float],
-        *,
-        export_id: str | None = None,
-        source_snapshot: dict[str, Any] | None = None,
-        checkpoint: Callable[..., None] | None = None,
-        check_cancelled: Callable[[], None] | None = None,
-        check_deadline: Callable[[], None] | None = None,
-    ) -> dict[str, Any]:
-        checkpoint = checkpoint or (lambda **_progress: None)
-        checkpoint(phase="SNAPSHOT_VALIDATION", percent=1)
+    def _validate_request(self, payload: PcapExportCreate) -> tuple[dict[str, Any], dict[str, Any]]:
         job = self.repository.get_job_summary(payload.job_id)
         if job is None:
             raise ApiError(404, "JOB_NOT_FOUND", "분석 작업을 찾을 수 없습니다")
@@ -225,631 +453,487 @@ class PcapExportExecutor:
             candidate_ip = candidate["candidate_ip"]
         normalized = payload.model_dump(mode="json", exclude_none=True, exclude={"idempotency_key"})
         normalized["candidate_ip"] = candidate_ip
-        source_job = job
-        visited: set[str] = set()
-        retained_capture: bytes | None = None
-        canonical_capture_metadata: dict[str, Any] | None = None
-        segment_metadata: list[dict[str, Any]] = []
-        immutable_manifest = (
-            list(source_snapshot.get("source_manifest", []))
-            if source_snapshot is not None and "source_manifest" in source_snapshot
-            else None
+        return job, normalized
+
+    def _resolve_source(
+        self,
+        job: dict[str, Any],
+        source_snapshot: dict[str, Any] | None,
+        stage_seconds: dict[str, float],
+    ) -> ExportSource:
+        if source_snapshot is None or "source_manifest" not in source_snapshot:
+            return self._discover_source(job, stage_seconds)
+        immutable_manifest = list(source_snapshot.get("source_manifest", []))
+        source_job_id = str(source_snapshot["source_job_id"])
+        resolved = self.repository.get_job_summary(source_job_id)
+        if resolved is None:
+            raise ApiError(409, "PCAP_SOURCE_PROVENANCE_INVALID", "PCAP source analysis missing")
+        if source_snapshot.get("source_kind") == "canonical_capture" and immutable_manifest:
+            return ExportSource(
+                resolved, source_job_id, canonical={**immutable_manifest[0], "_canonical": True}
+            )
+        return ExportSource(
+            resolved, source_job_id, segments=[dict(item) for item in immutable_manifest]
         )
-        if immutable_manifest is not None:
-            if source_snapshot is None:
+
+    def _discover_source(
+        self, source_job: dict[str, Any], stage_seconds: dict[str, float]
+    ) -> ExportSource:
+        visited: set[str] = set()
+        while True:
+            source_job_id = str(source_job["id"])
+            if source_job_id in visited:
                 raise ApiError(
-                    409,
-                    "PCAP_SOURCE_PROVENANCE_INVALID",
-                    "PCAP source snapshot is unavailable",
+                    409, "PCAP_SOURCE_PROVENANCE_INVALID", "PCAP source provenance cycle"
                 )
-            source_job_id = str(source_snapshot["source_job_id"])
-            resolved = self.repository.get_job_summary(source_job_id)
-            if resolved is None:
+            visited.add(source_job_id)
+            source_metadata = source_job.get("source")
+            if isinstance(source_metadata, dict) and source_metadata.get("packet_bytes_retained"):
+                return ExportSource(source_job, source_job_id, canonical=source_metadata)
+            with _measure_pcap_export_stage(stage_seconds, "source_read"):
+                retained_capture = self.repository.get_job_capture(source_job_id)
+            if retained_capture is not None:
+                return ExportSource(source_job, source_job_id, retained=retained_capture)
+            segment_metadata = self.repository.list_sensor_pcaps_for_job(source_job_id)
+            if segment_metadata:
+                if (
+                    source_job.get("mode") == "LIVE"
+                    and source_job.get("status") != JobState.COMPLETED
+                ):
+                    raise ApiError(
+                        409,
+                        "PCAP_SOURCE_NOT_FINAL",
+                        "LIVE analysis must be completed before PCAP export",
+                    )
+                return ExportSource(source_job, source_job_id, segments=segment_metadata)
+            parent_id = source_job.get("parent_job_id")
+            if not parent_id:
+                return ExportSource(source_job, source_job_id)
+            parent = self.repository.get_job_summary(str(parent_id))
+            if parent is None:
                 raise ApiError(
                     409, "PCAP_SOURCE_PROVENANCE_INVALID", "PCAP source analysis missing"
                 )
-            source_job = resolved
-            if source_snapshot.get("source_kind") == "canonical_capture" and immutable_manifest:
-                canonical_capture_metadata = {**immutable_manifest[0], "_canonical": True}
-            else:
-                segment_metadata = [dict(item) for item in immutable_manifest]
-        else:
-            while True:
-                source_job_id = str(source_job["id"])
-                if source_job_id in visited:
-                    raise ApiError(
-                        409, "PCAP_SOURCE_PROVENANCE_INVALID", "PCAP source provenance cycle"
-                    )
-                visited.add(source_job_id)
-                source_metadata = source_job.get("source")
-                if isinstance(source_metadata, dict) and source_metadata.get(
-                    "packet_bytes_retained"
-                ):
-                    canonical_capture_metadata = source_metadata
-                    break
-                with _measure_pcap_export_stage(stage_seconds, "source_read"):
-                    retained_capture = self.repository.get_job_capture(source_job_id)
-                if retained_capture is not None:
-                    break
-                segment_metadata = self.repository.list_sensor_pcaps_for_job(source_job_id)
-                if segment_metadata:
-                    if (
-                        source_job.get("mode") == "LIVE"
-                        and source_job.get("status") != JobState.COMPLETED
-                    ):
-                        raise ApiError(
-                            409,
-                            "PCAP_SOURCE_NOT_FINAL",
-                            "LIVE analysis must be completed before PCAP export",
-                        )
-                    break
-                parent_id = source_job.get("parent_job_id")
-                if not parent_id:
-                    break
-                parent = self.repository.get_job_summary(str(parent_id))
-                if parent is None:
-                    raise ApiError(
-                        409, "PCAP_SOURCE_PROVENANCE_INVALID", "PCAP source analysis missing"
-                    )
-                source_job = parent
+            source_job = parent
 
-        checkpoint(phase="SOURCE_FETCH", percent=5)
-        source_records: list[dict[str, Any]] = []
-        matched_records: list[MatchedPacketRecord] = []
-        source_manifest: list[dict[str, str]] = []
-        sensor_ids = source_job.get("sensor_ids") or ["uploaded"]
-        if canonical_capture_metadata is not None:
-            source_descriptors: list[tuple[dict[str, Any], bytes | None]] = [
-                (
+    def _sample_shadow(self, request: _ExportRequest, source_snapshot: dict[str, Any]) -> bool:
+        payload = request.payload
+        normalized = request.normalized
+        request_identity = str(
+            source_snapshot.get("request_fingerprint")
+            or source_snapshot.get("coalesce_fingerprint")
+            or hashlib.sha256(
+                canonical_json(
                     {
-                        "id": source_job_id,
-                        "sensor_id": str(sensor_ids[0]),
-                        "size_bytes": canonical_capture_metadata.get("size_bytes"),
-                        "sha256": canonical_capture_metadata.get("sha256"),
-                        "_canonical": True,
-                    },
-                    None,
-                )
-            ]
-        elif retained_capture is not None:
-            expected_digest = (source_job.get("source") or {}).get("sha256")
-            source_descriptors = [
-                (
-                    {
-                        "id": source_job_id,
-                        "sensor_id": str(sensor_ids[0]),
-                        "size_bytes": len(retained_capture),
-                        "sha256": str(expected_digest or ""),
-                    },
-                    retained_capture,
-                )
-            ]
-        else:
-            source_descriptors = [(segment, None) for segment in segment_metadata]
-
-        source_capture_count = len(source_descriptors)
-        use_streaming_pipeline = self.settings.pcap_export_pipeline == "streaming" and all(
-            content is None for _descriptor, content in source_descriptors
+                        "job_id": payload.job_id,
+                        "candidate_id": payload.candidate_id,
+                        "request": normalized,
+                    }
+                ).encode()
+            ).hexdigest()
         )
-        try:
-            declared_source_sizes = []
-            for descriptor, _content in source_descriptors:
-                size_value = descriptor.get("size_bytes")
-                if isinstance(size_value, bool) or not isinstance(size_value, int | str):
-                    raise ValueError
-                declared_source_sizes.append(int(size_value))
-        except (TypeError, ValueError) as exc:
-            raise ApiError(
-                409,
-                "PCAP_SOURCE_INTEGRITY_ERROR",
-                "retained PCAP size metadata is invalid",
-            ) from exc
-        if any(size < 0 for size in declared_source_sizes):
-            raise ApiError(
-                409,
-                "PCAP_SOURCE_INTEGRITY_ERROR",
-                "retained PCAP size metadata is invalid",
-            )
-        for descriptor, _content in source_descriptors:
-            if not _is_sha256_hex_digest(descriptor.get("sha256")):
-                raise ApiError(
-                    409,
-                    "PCAP_SOURCE_INTEGRITY_ERROR",
-                    "retained PCAP digest metadata is invalid",
-                )
-        source_total_bytes = sum(declared_source_sizes)
-        scan_max_bytes = cast(int, self.settings.pcap_export_scan_max_bytes)
-        scan_max_packets = cast(int, self.settings.pcap_export_scan_max_packets)
-        scanned_source_bytes = 0
-        scanned_source_capture_count = 0
-        remaining_packets = scan_max_packets
-        source_truncation_reasons: list[str] = []
-        checkpoint(phase="SOURCE_SCAN", percent=10)
-        indexed_batch: IndexedMatchBatch | None = None
-        shadow_batch: IndexedMatchBatch | None = None
-        shadow_parity: ShadowParity = "not_applicable"
-        fallback_reason: RolloutFallbackReason = "none"
-        rollout_path: RolloutPath = "sequential"
-        predicate = None
-        if use_streaming_pipeline and source_descriptors:
-            predicate = self.dependencies.predicate_compiler(
-                normalized, internal_networks=list(job["internal_networks"])
-            )
-            indexed_factory = self.dependencies.indexed_match_factory
-            shadow_sampled = False
-            if self.indexed_mode == "shadow" and source_snapshot is not None:
-                request_identity = str(
-                    source_snapshot.get("request_fingerprint")
-                    or source_snapshot.get("coalesce_fingerprint")
-                    or hashlib.sha256(
-                        canonical_json(
-                            {
-                                "job_id": payload.job_id,
-                                "candidate_id": payload.candidate_id,
-                                "request": normalized,
-                            }
-                        ).encode()
-                    ).hexdigest()
-                )
-                shadow_sampled = deterministic_shadow_sample(
-                    request_identity,
-                    str(source_snapshot.get("source_generation", "")),
-                    self.settings.pcap_indexed_export_canary_basis_points,
-                )
-                if not shadow_sampled:
-                    shadow_parity = "not_sampled"
-            should_try_indexed = self.indexed_mode == "active" or shadow_sampled
-            if indexed_factory is not None and source_snapshot is not None and should_try_indexed:
-                try:
-                    provisional_batch = indexed_factory(
-                        repository=self.repository,
-                        settings=self.settings,
-                        requested_job=job,
-                        source_snapshot=source_snapshot,
-                        canonical_request=normalized,
-                        candidate_id=payload.candidate_id,
-                        predicate=predicate,
-                        internal_networks=list(job["internal_networks"]),
-                        scan_max_bytes=scan_max_bytes,
-                        scan_max_packets=scan_max_packets,
-                        checkpoint=checkpoint,
-                        check_cancelled=check_cancelled,
-                        check_deadline=check_deadline,
-                    )
-                    if self.indexed_mode == "active":
-                        indexed_batch = provisional_batch
-                        rollout_path = "indexed"
-                    else:
-                        shadow_batch = provisional_batch
-                        rollout_path = "shadow"
-                except IndexedFallback as exc:
-                    if self.indexed_mode == "active":
-                        fallback_reason = exc.reason.value
-                        rollout_path = "fallback"
-                    else:
-                        shadow_parity = "error"
-                        rollout_path = "shadow"
-                except Exception:
-                    if self.indexed_mode != "shadow":
-                        raise
-                    # Re-run cooperative guards so cancellation/deadline/lease loss
-                    # escapes rather than being mistaken for a shadow-only error.
-                    if check_cancelled is not None:
-                        check_cancelled()
-                    if check_deadline is not None and check_deadline is not check_cancelled:
-                        check_deadline()
-                    shadow_parity = "error"
-                    rollout_path = "shadow"
-            elif self.indexed_mode == "active":
-                fallback_reason = (
+        return deterministic_shadow_sample(
+            request_identity,
+            str(source_snapshot.get("source_generation", "")),
+            self.settings.pcap_indexed_export_canary_basis_points,
+        )
+
+    def _try_indexed(
+        self,
+        request: _ExportRequest,
+        scan: ExportScan,
+        rollout: _Rollout,
+        predicate: CompiledPacketPredicate,
+        indexed_factory: IndexedMatchFactory | None,
+    ) -> None:
+        source_snapshot = request.source_snapshot
+        shadow_sampled = False
+        if self.indexed_mode == "shadow" and source_snapshot is not None:
+            shadow_sampled = self._sample_shadow(request, source_snapshot)
+            if not shadow_sampled:
+                rollout.shadow_parity = "not_sampled"
+        should_try_indexed = self.indexed_mode == "active" or shadow_sampled
+        if indexed_factory is None or source_snapshot is None or not should_try_indexed:
+            if self.indexed_mode == "active":
+                rollout.fallback_reason = (
                     "unsupported_source" if indexed_factory is not None else "index_unavailable"
                 )
-                rollout_path = "fallback"
-        if self.indexed_mode == "active" and rollout_path == "sequential":
-            fallback_reason = "unsupported_source"
-            rollout_path = "fallback"
-        elif self.indexed_mode == "shadow" and shadow_parity == "not_applicable":
-            shadow_parity = "not_sampled"
-        if indexed_batch is not None:
-            matched_records.extend(indexed_batch.records)
-            source_manifest.extend(
-                {"id": source_id, "sha256": digest}
-                for source_id, digest in indexed_batch.source_manifest
+                rollout.path = "fallback"
+            return
+        try:
+            provisional_batch = indexed_factory(
+                repository=self.repository,
+                settings=self.settings,
+                requested_job=request.job,
+                source_snapshot=source_snapshot,
+                canonical_request=request.normalized,
+                candidate_id=request.payload.candidate_id,
+                predicate=predicate,
+                internal_networks=list(request.job["internal_networks"]),
+                scan_max_bytes=scan.scan_max_bytes,
+                scan_max_packets=scan.scan_max_packets,
+                checkpoint=request.checkpoint,
+                check_cancelled=request.check_cancelled,
+                check_deadline=request.check_deadline,
             )
-            scanned_source_bytes = indexed_batch.scanned_source_bytes
-            scanned_source_capture_count = indexed_batch.scanned_source_capture_count
-            remaining_packets = scan_max_packets - indexed_batch.scanned_packet_count
-            source_truncation_reasons.extend(indexed_batch.truncation_reasons)
-        elif use_streaming_pipeline and source_descriptors:
-            if predicate is None:
-                raise RuntimeError("streaming PCAP predicate was not initialized")
-            for source_order, (descriptor, _retained_content) in enumerate(source_descriptors):
-                if remaining_packets < 1:
-                    source_truncation_reasons.append("SOURCE_PACKET_LIMIT")
-                    break
-                remaining_source_bytes = scan_max_bytes - scanned_source_bytes
-                if remaining_source_bytes < 1:
-                    source_truncation_reasons.append("SOURCE_BYTE_LIMIT")
-                    break
-                expected_digest = descriptor.get("sha256")
-                if not expected_digest:
-                    raise ApiError(
-                        409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained PCAP digest missing"
-                    )
-                is_canonical = descriptor.get("_canonical") is True
-                if is_canonical:
-                    checkpoint(phase="SOURCE_FETCH")
-                    with _measure_pcap_export_stage(stage_seconds, "source_read"):
-                        opened_source = self.repository.open_job_capture(source_job_id)
-                    if opened_source is None:
-                        raise ApiError(
-                            409,
-                            "PCAP_SOURCE_INTEGRITY_ERROR",
-                            "retained canonical PCAP missing",
-                        )
-                    stored_metadata = descriptor
-                    source = opened_source
-                else:
-                    checkpoint(phase="SOURCE_FETCH")
-                    with _measure_pcap_export_stage(stage_seconds, "source_read"):
-                        opened_segment = self.repository.open_sensor_pcap(str(descriptor["id"]))
-                    if opened_segment is None:
-                        raise ApiError(
-                            409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained PCAP segment missing"
-                        )
-                    stored_metadata, source = opened_segment
-                    stored_size_value = stored_metadata.get("size_bytes")
-                    try:
-                        if isinstance(stored_size_value, bool) or not isinstance(
-                            stored_size_value, int | str
-                        ):
-                            raise ValueError
-                        stored_size = int(stored_size_value)
-                    except (TypeError, ValueError) as exc:
-                        _close_capture_source_preserving_primary(
-                            source,
-                            "Capture source close failed after invalid retained size metadata",
-                        )
-                        raise ApiError(
-                            409,
-                            "PCAP_SOURCE_INTEGRITY_ERROR",
-                            "retained PCAP size metadata is invalid",
-                        ) from exc
-                    stored_digest = stored_metadata.get("sha256")
-                    if not _is_sha256_hex_digest(stored_digest):
-                        _close_capture_source_preserving_primary(
-                            source,
-                            "Capture source close failed after invalid retained digest metadata",
-                        )
-                        raise ApiError(
-                            409,
-                            "PCAP_SOURCE_INTEGRITY_ERROR",
-                            "retained PCAP digest metadata is invalid",
-                        )
-                    if (
-                        str(stored_metadata.get("id", "")) != str(descriptor.get("id", ""))
-                        or str(stored_metadata.get("sensor_id", ""))
-                        != str(descriptor.get("sensor_id", ""))
-                        or stored_metadata.get("analysis_job_id") != source_job_id
-                        or stored_size != declared_source_sizes[source_order]
-                        or stored_digest != descriptor.get("sha256")
-                    ):
-                        _close_capture_source_preserving_primary(
-                            source,
-                            "Capture source close failed after retained metadata mismatch",
-                        )
-                        raise ApiError(
-                            409,
-                            "PCAP_SOURCE_INTEGRITY_ERROR",
-                            "retained PCAP metadata mismatch",
-                        )
-                try:
-                    session = self.dependencies.bounded_source_factory(
-                        source,
-                        expected_size=declared_source_sizes[source_order],
-                        expected_sha256=str(expected_digest),
-                        max_admitted_bytes=remaining_source_bytes,
-                        max_admitted_packets=remaining_packets,
-                        stage_seconds=stage_seconds,
-                    )
-                except BaseException:
-                    # A successful factory call transfers ownership to the session.
-                    # On failure, this guard covers factories that did not take it.
-                    _close_capture_source_preserving_primary(
-                        source,
-                        "Capture source close failed after bounded capture factory failure",
-                    )
-                    raise
-                provisional: list[MatchedPacketRecord] = []
-                provisional_packets = 0
-                parse_error: PcapParseError | None = None
-                try:
-                    try:
-                        decoder = self.dependencies.decoder_factory(
-                            session.reader,
-                            source_id=str(stored_metadata["id"]),
-                            source_order=source_order,
-                            internal_networks=list(job["internal_networks"]),
-                        )
-                        packets = iter(decoder.iter_packets())
-                        while True:
-                            source_before = stage_seconds.get("source_read", 0.0)
-                            hash_before = stage_seconds.get("hash", 0.0)
-                            frame_before = stage_seconds.get("frame", 0.0)
-                            started_decode = perf_counter()
-                            try:
-                                packet = next(packets)
-                            except StopIteration:
-                                break
-                            finally:
-                                nested = (
-                                    stage_seconds.get("source_read", 0.0)
-                                    - source_before
-                                    + stage_seconds.get("hash", 0.0)
-                                    - hash_before
-                                    + stage_seconds.get("frame", 0.0)
-                                    - frame_before
-                                )
-                                stage_seconds["decode"] = stage_seconds.get("decode", 0.0) + max(
-                                    0.0, perf_counter() - started_decode - nested
-                                )
-                            provisional_packets += 1
-                            if provisional_packets % 256 == 0:
-                                checkpoint(
-                                    phase="SOURCE_SCAN",
-                                    scanned_packet_count=(
-                                        scan_max_packets - remaining_packets + provisional_packets
-                                    ),
-                                )
-                            if not packet.supported:
-                                continue
-                            with _measure_pcap_export_stage(stage_seconds, "filter"):
-                                matched = predicate.matches(
-                                    packet, sensor_id=str(stored_metadata["sensor_id"])
-                                )
-                            if not matched:
-                                continue
-                            provisional.append(
-                                MatchedPacketRecord.from_export_packet(
-                                    packet, sensor_id=str(stored_metadata["sensor_id"])
-                                )
-                            )
-                    except PcapParseError as exc:
-                        parse_error = exc
-                    except CaptureIntegrityError:
-                        # The session remembers the primary read failure; finalization
-                        # closes the source and re-raises it with integrity precedence.
-                        pass
-                    try:
-                        scan = session.drain_and_verify()
-                    except CaptureIntegrityError as exc:
-                        raise ApiError(409, "PCAP_SOURCE_INTEGRITY_ERROR", str(exc)) from exc
-                    if parse_error is not None and not (
-                        parse_error.code == "EMPTY_PCAP"
-                        and scan.admitted_packets == 0
-                        and (scan.byte_limited or scan.packet_limited)
-                    ):
-                        raise ApiError(422, parse_error.code, str(parse_error)) from parse_error
-                    source_manifest.append(
-                        {"id": str(stored_metadata["id"]), "sha256": scan.actual_sha256}
-                    )
-                    scanned_source_bytes += scan.admitted_bytes
-                    remaining_packets -= scan.admitted_packets
-                    if provisional_packets:
-                        scanned_source_capture_count += 1
-                    matched_records.extend(provisional)
-                    if scan.byte_limited:
-                        source_truncation_reasons.append("SOURCE_BYTE_LIMIT")
-                    if scan.packet_limited:
-                        source_truncation_reasons.append("SOURCE_PACKET_LIMIT")
-                    if scan.byte_limited or scan.packet_limited:
-                        break
-                finally:
-                    try:
-                        session.close()
-                    except BaseException:
-                        logger.debug(
-                            "Capture session close failed after export processing; "
-                            "preserving primary failure",
-                            exc_info=True,
-                        )
-        for source_order, (descriptor, retained_content) in enumerate(
-            source_descriptors if not use_streaming_pipeline else []
-        ):
-            declared_size = declared_source_sizes[source_order]
-            if remaining_packets < 1:
-                source_truncation_reasons.append("SOURCE_PACKET_LIMIT")
-                break
-            remaining_source_bytes = scan_max_bytes - scanned_source_bytes
-            if remaining_source_bytes < 1:
-                source_truncation_reasons.append("SOURCE_BYTE_LIMIT")
-                break
-            is_canonical = descriptor.get("_canonical") is True
-            if is_canonical:
-                with _measure_pcap_export_stage(stage_seconds, "source_read"):
-                    capture_content = self.repository.get_job_capture(source_job_id)
-                if capture_content is None:
-                    raise ApiError(
-                        409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained canonical PCAP missing"
-                    )
-                stored_metadata = descriptor
-            elif retained_content is None:
-                with _measure_pcap_export_stage(stage_seconds, "source_read"):
-                    stored_segment = self.repository.get_sensor_pcap(str(descriptor["id"]))
-                if stored_segment is None:
-                    raise ApiError(
-                        409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained PCAP segment missing"
-                    )
-                stored_metadata, capture_content = stored_segment
+            if self.indexed_mode == "active":
+                rollout.indexed_batch = provisional_batch
+                rollout.path = "indexed"
             else:
-                stored_metadata, capture_content = descriptor, retained_content
-            stored_size_value = stored_metadata.get("size_bytes")
-            try:
-                if isinstance(stored_size_value, bool) or not isinstance(
-                    stored_size_value, int | str
-                ):
-                    raise ValueError
-                stored_size = int(stored_size_value)
-            except (TypeError, ValueError) as exc:
+                rollout.shadow_batch = provisional_batch
+                rollout.path = "shadow"
+        except IndexedFallback as exc:
+            if self.indexed_mode == "active":
+                rollout.fallback_reason = exc.reason.value
+                rollout.path = "fallback"
+            else:
+                rollout.shadow_parity = "error"
+                rollout.path = "shadow"
+        except Exception:
+            if self.indexed_mode != "shadow":
+                raise
+            request.recheck_guards()
+            rollout.shadow_parity = "error"
+            rollout.path = "shadow"
+
+    def _open_stream(
+        self,
+        request: _ExportRequest,
+        scan: ExportScan,
+        descriptor: dict[str, Any],
+        source_order: int,
+    ) -> tuple[dict[str, Any], CaptureSource]:
+        is_canonical = descriptor.get("_canonical") is True
+        request.checkpoint(phase="SOURCE_FETCH")
+        if is_canonical:
+            with _measure_pcap_export_stage(request.stage_seconds, "source_read"):
+                opened_source = self.repository.open_job_capture(scan.source.job_id)
+            if opened_source is None:
                 raise ApiError(
-                    409,
-                    "PCAP_SOURCE_INTEGRITY_ERROR",
-                    "retained PCAP size metadata is invalid",
-                ) from exc
-            if stored_size < 0 or stored_size != len(capture_content):
-                raise ApiError(409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained PCAP size mismatch")
-            if (
-                retained_content is None
-                and not is_canonical
-                and (
-                    str(stored_metadata.get("id", "")) != str(descriptor.get("id", ""))
-                    or str(stored_metadata.get("sensor_id", ""))
-                    != str(descriptor.get("sensor_id", ""))
-                    or stored_metadata.get("analysis_job_id") != source_job_id
-                    or stored_size != declared_size
-                    or str(stored_metadata.get("sha256", "")) != str(descriptor.get("sha256", ""))
+                    409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained canonical PCAP missing"
                 )
-            ):
-                raise ApiError(
-                    409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained PCAP metadata mismatch"
+            return descriptor, opened_source
+        with _measure_pcap_export_stage(request.stage_seconds, "source_read"):
+            opened_segment = self.repository.open_sensor_pcap(str(descriptor["id"]))
+        if opened_segment is None:
+            raise ApiError(409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained PCAP segment missing")
+        stored_metadata, source = opened_segment
+        _validate_open_segment(
+            stored_metadata,
+            source,
+            descriptor,
+            scan.source.job_id,
+            scan.declared_sizes[source_order],
+        )
+        return stored_metadata, source
+
+    def _open_session(
+        self,
+        source: CaptureSource,
+        request: _ExportRequest,
+        scan: ExportScan,
+        source_order: int,
+        expected_digest: str,
+        remaining_source_bytes: int,
+    ) -> BoundedVerifiedCapture:
+        try:
+            session: BoundedVerifiedCapture = self.dependencies.bounded_source_factory(
+                source,
+                expected_size=scan.declared_sizes[source_order],
+                expected_sha256=str(expected_digest),
+                max_admitted_bytes=remaining_source_bytes,
+                max_admitted_packets=scan.remaining_packets,
+                stage_seconds=request.stage_seconds,
+            )
+        except BaseException:
+            # A successful factory call transfers ownership to the session.
+            # On failure, this guard covers factories that did not take it.
+            _close_capture_source_preserving_primary(
+                source,
+                "Capture source close failed after bounded capture factory failure",
+            )
+            raise
+        return session
+
+    def _decode_stream(
+        self,
+        request: _ExportRequest,
+        scan: ExportScan,
+        session: BoundedVerifiedCapture,
+        stored_metadata: dict[str, Any],
+        source_order: int,
+        predicate: CompiledPacketPredicate,
+    ) -> bool:
+        stage_seconds = request.stage_seconds
+        provisional: list[MatchedPacketRecord] = []
+        provisional_packets = 0
+        parse_error: PcapParseError | None = None
+        try:
+            decoder = self.dependencies.decoder_factory(
+                session.reader,
+                source_id=str(stored_metadata["id"]),
+                source_order=source_order,
+                internal_networks=list(request.job["internal_networks"]),
+            )
+            packets = iter(decoder.iter_packets())
+            while True:
+                source_before = stage_seconds.get("source_read", 0.0)
+                hash_before = stage_seconds.get("hash", 0.0)
+                frame_before = stage_seconds.get("frame", 0.0)
+                started_decode = perf_counter()
+                try:
+                    packet = next(packets)
+                except StopIteration:
+                    break
+                finally:
+                    nested = (
+                        stage_seconds.get("source_read", 0.0)
+                        - source_before
+                        + stage_seconds.get("hash", 0.0)
+                        - hash_before
+                        + stage_seconds.get("frame", 0.0)
+                        - frame_before
+                    )
+                    stage_seconds["decode"] = stage_seconds.get("decode", 0.0) + max(
+                        0.0, perf_counter() - started_decode - nested
+                    )
+                provisional_packets += 1
+                if provisional_packets % 256 == 0:
+                    request.checkpoint(
+                        phase="SOURCE_SCAN",
+                        scanned_packet_count=(
+                            scan.scan_max_packets - scan.remaining_packets + provisional_packets
+                        ),
+                    )
+                if not packet.supported:
+                    continue
+                with _measure_pcap_export_stage(stage_seconds, "filter"):
+                    matched = predicate.matches(packet, sensor_id=str(stored_metadata["sensor_id"]))
+                if not matched:
+                    continue
+                provisional.append(
+                    MatchedPacketRecord.from_export_packet(
+                        packet, sensor_id=str(stored_metadata["sensor_id"])
+                    )
                 )
-            with _measure_pcap_export_stage(stage_seconds, "hash"):
-                digest = hashlib.sha256(capture_content).hexdigest()
-            expected_digest = stored_metadata.get("sha256")
-            if expected_digest and not hmac.compare_digest(str(expected_digest), digest):
-                raise ApiError(409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained PCAP digest mismatch")
+        except PcapParseError as exc:
+            parse_error = exc
+        except CaptureIntegrityError:
+            # The session remembers the primary read failure; finalization
+            # closes the source and re-raises it with integrity precedence.
+            pass
+        result = _verify_after_decode(session, parse_error)
+        return scan.accept_verified(
+            str(stored_metadata["id"]), result, provisional_packets, provisional
+        )
+
+    def _scan_streams(
+        self, request: _ExportRequest, scan: ExportScan, predicate: CompiledPacketPredicate | None
+    ) -> None:
+        if predicate is None:
+            raise RuntimeError("streaming PCAP predicate was not initialized")
+        for source_order, (descriptor, _content) in enumerate(scan.descriptors):
+            remaining = scan.next_byte_budget()
+            if remaining is None:
+                break
+            expected_digest = descriptor.get("sha256")
             if not expected_digest:
                 raise ApiError(409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained PCAP digest missing")
-            source_manifest.append({"id": str(stored_metadata["id"]), "sha256": digest})
+            metadata, source = self._open_stream(request, scan, descriptor, source_order)
+            session = self._open_session(
+                source, request, scan, source_order, expected_digest, remaining
+            )
+            try:
+                if self._decode_stream(request, scan, session, metadata, source_order, predicate):
+                    break
+            finally:
+                try:
+                    session.close()
+                except BaseException:
+                    logger.debug(
+                        "Capture session close failed after export processing; "
+                        "preserving primary failure",
+                        exc_info=True,
+                    )
+
+    def _read_legacy(
+        self,
+        stage_seconds: dict[str, float],
+        source_job_id: str,
+        descriptor: dict[str, Any],
+        retained_content: bytes | None,
+        declared_size: int,
+    ) -> tuple[dict[str, Any], bytes, str]:
+        is_canonical = descriptor.get("_canonical") is True
+        if is_canonical:
+            with _measure_pcap_export_stage(stage_seconds, "source_read"):
+                capture_content = self.repository.get_job_capture(source_job_id)
+            if capture_content is None:
+                raise ApiError(
+                    409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained canonical PCAP missing"
+                )
+            stored_metadata = descriptor
+        elif retained_content is None:
+            with _measure_pcap_export_stage(stage_seconds, "source_read"):
+                stored_segment = self.repository.get_sensor_pcap(str(descriptor["id"]))
+            if stored_segment is None:
+                raise ApiError(409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained PCAP segment missing")
+            stored_metadata, capture_content = stored_segment
+        else:
+            stored_metadata, capture_content = descriptor, retained_content
+        _validate_legacy_size(
+            stored_metadata,
+            capture_content,
+            descriptor,
+            retained_content,
+            is_canonical,
+            source_job_id,
+            declared_size,
+        )
+        with _measure_pcap_export_stage(stage_seconds, "hash"):
+            digest = hashlib.sha256(capture_content).hexdigest()
+        expected_digest = stored_metadata.get("sha256")
+        if expected_digest and not hmac.compare_digest(str(expected_digest), digest):
+            raise ApiError(409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained PCAP digest mismatch")
+        if not expected_digest:
+            raise ApiError(409, "PCAP_SOURCE_INTEGRITY_ERROR", "retained PCAP digest missing")
+        return stored_metadata, capture_content, digest
+
+    def _scan_legacy(self, request: _ExportRequest, scan: ExportScan) -> None:
+        stage_seconds = request.stage_seconds
+        for source_order, (descriptor, retained_content) in enumerate(scan.descriptors):
+            declared_size = scan.declared_sizes[source_order]
+            remaining_source_bytes = scan.next_byte_budget()
+            if remaining_source_bytes is None:
+                break
+            stored_metadata, capture_content, digest = self._read_legacy(
+                stage_seconds, scan.source.job_id, descriptor, retained_content, declared_size
+            )
+            scan.source_manifest.append({"id": str(stored_metadata["id"]), "sha256": digest})
             try:
                 with _measure_pcap_export_stage(stage_seconds, "frame"):
                     bounded_prefix = self.dependencies.legacy_prefix_builder(
                         capture_content,
                         remaining_source_bytes,
-                        max_packets=remaining_packets,
+                        max_packets=scan.remaining_packets,
                     )
                 if bounded_prefix.packet_count == 0 and bounded_prefix.truncated:
-                    scanned_source_bytes += bounded_prefix.scanned_bytes
+                    scan.scanned_source_bytes += bounded_prefix.scanned_bytes
                     if bounded_prefix.byte_limited:
-                        source_truncation_reasons.append("SOURCE_BYTE_LIMIT")
+                        scan.source_truncation_reasons.append("SOURCE_BYTE_LIMIT")
                     if bounded_prefix.packet_limited:
-                        source_truncation_reasons.append("SOURCE_PACKET_LIMIT")
+                        scan.source_truncation_reasons.append("SOURCE_PACKET_LIMIT")
                     break
                 with _measure_pcap_export_stage(stage_seconds, "decode"):
                     parsed = self.dependencies.legacy_parser(
                         bounded_prefix.content,
                         sensor_id=str(stored_metadata["sensor_id"]),
-                        internal_networks=list(job["internal_networks"]),
-                        max_packets=remaining_packets,
+                        internal_networks=list(request.job["internal_networks"]),
+                        max_packets=scan.remaining_packets,
                         retain_packet_bytes=True,
                         retain_packet_bytes_as_bytes=True,
                         allow_no_supported_packets=True,
                     )
             except PcapParseError as exc:
                 raise ApiError(422, exc.code, str(exc)) from exc
-            scanned_source_bytes += bounded_prefix.scanned_bytes
-            scanned_source_capture_count += 1
-            remaining_packets -= parsed.captured_packet_count
-            source_records.extend(
+            scan.scanned_source_bytes += bounded_prefix.scanned_bytes
+            scan.scanned_source_capture_count += 1
+            scan.remaining_packets -= parsed.captured_packet_count
+            scan.source_records.extend(
                 {**record, "raw_packet_source_order": source_order} for record in parsed.records
             )
             if bounded_prefix.byte_limited:
-                source_truncation_reasons.append("SOURCE_BYTE_LIMIT")
+                scan.source_truncation_reasons.append("SOURCE_BYTE_LIMIT")
             if bounded_prefix.packet_limited:
-                source_truncation_reasons.append("SOURCE_PACKET_LIMIT")
+                scan.source_truncation_reasons.append("SOURCE_PACKET_LIMIT")
             if bounded_prefix.truncated:
                 break
 
-        if not source_descriptors:
-            hydrated_source_job = (
-                source_snapshot.get("_legacy_source_job") if source_snapshot is not None else None
-            ) or self.repository.get_job(source_job_id)
-            fallback_records = [
-                dict(record)
-                for record in (hydrated_source_job or {}).get("flow_records", [])
-                if record.get("raw_packet_hex")
-            ]
-            try:
-                fallback_sizes = [
-                    _raw_packet_hex_size(record["raw_packet_hex"]) for record in fallback_records
-                ]
-            except ValueError as exc:
-                raise ApiError(409, "PCAP_SOURCE_INTEGRITY_ERROR", str(exc)) from exc
-            source_total_bytes = sum(fallback_sizes)
-            source_records = []
-            predicate = self.dependencies.predicate_compiler(
-                normalized, internal_networks=list(job["internal_networks"])
-            )
-            for fallback_packet_index, (record, packet_size) in enumerate(
-                zip(fallback_records, fallback_sizes, strict=True)
-            ):
-                if fallback_packet_index % 256 == 0:
-                    checkpoint(phase="SOURCE_SCAN", scanned_packet_count=fallback_packet_index)
-                if scanned_source_bytes + packet_size > scan_max_bytes:
-                    source_truncation_reasons.append("SOURCE_BYTE_LIMIT")
-                    break
-                if len(source_records) >= scan_max_packets:
-                    source_truncation_reasons.append("SOURCE_PACKET_LIMIT")
-                    break
-                source_records.append(record)
-                scanned_source_bytes += packet_size
-                matched_record = MatchedPacketRecord.from_legacy_record(
-                    record,
-                    source_job_id=source_job_id,
-                    fallback_packet_index=fallback_packet_index,
-                    default_sensor_id=str(sensor_ids[0]),
-                )
-                with _measure_pcap_export_stage(stage_seconds, "filter"):
-                    matched = predicate.matches(matched_record, sensor_id=matched_record.sensor_id)
-                if matched:
-                    matched_records.append(matched_record)
-        scanned_packet_count = (
-            scan_max_packets - remaining_packets if source_descriptors else len(source_records)
-        )
-        checkpoint(
-            phase="FILTER",
-            percent=70,
-            scanned_source_bytes=scanned_source_bytes,
-            scanned_packet_count=scanned_packet_count,
-            matched_packet_count=len(matched_records),
-        )
-        artifact = None
-        capture_result: Any
+    def _scan_inline(self, request: _ExportRequest, scan: ExportScan) -> None:
+        source_job_id = scan.source.job_id
+        source_snapshot = request.source_snapshot
+        hydrated_source_job = (
+            source_snapshot.get("_legacy_source_job") if source_snapshot is not None else None
+        ) or self.repository.get_job(source_job_id)
+        fallback_records = [
+            dict(record)
+            for record in (hydrated_source_job or {}).get("flow_records", [])
+            if record.get("raw_packet_hex")
+        ]
         try:
-            checkpoint(phase="SERIALIZE", percent=80)
+            fallback_sizes = [
+                _raw_packet_hex_size(record["raw_packet_hex"]) for record in fallback_records
+            ]
+        except ValueError as exc:
+            raise ApiError(409, "PCAP_SOURCE_INTEGRITY_ERROR", str(exc)) from exc
+        scan.source_total_bytes = sum(fallback_sizes)
+        predicate = self.dependencies.predicate_compiler(
+            request.normalized, internal_networks=list(request.job["internal_networks"])
+        )
+        for fallback_packet_index, (record, packet_size) in enumerate(
+            zip(fallback_records, fallback_sizes, strict=True)
+        ):
+            if fallback_packet_index % 256 == 0:
+                request.checkpoint(phase="SOURCE_SCAN", scanned_packet_count=fallback_packet_index)
+            if scan.scanned_source_bytes + packet_size > scan.scan_max_bytes:
+                scan.source_truncation_reasons.append("SOURCE_BYTE_LIMIT")
+                break
+            if len(scan.source_records) >= scan.scan_max_packets:
+                scan.source_truncation_reasons.append("SOURCE_PACKET_LIMIT")
+                break
+            scan.source_records.append(record)
+            scan.scanned_source_bytes += packet_size
+            matched_record = MatchedPacketRecord.from_legacy_record(
+                record,
+                source_job_id=source_job_id,
+                fallback_packet_index=fallback_packet_index,
+                default_sensor_id=str(scan.sensor_ids[0]),
+            )
+            with _measure_pcap_export_stage(request.stage_seconds, "filter"):
+                matched = predicate.matches(matched_record, sensor_id=matched_record.sensor_id)
+            if matched:
+                scan.matched_records.append(matched_record)
+
+    def _scan_sources(
+        self,
+        request: _ExportRequest,
+        scan: ExportScan,
+        indexed_batch: IndexedMatchBatch | None,
+        predicate: CompiledPacketPredicate | None,
+    ) -> None:
+        if indexed_batch is not None:
+            scan.accept_indexed(indexed_batch)
+        elif not scan.descriptors:
+            self._scan_inline(request, scan)
+        elif scan.streaming:
+            self._scan_streams(request, scan, predicate)
+        else:
+            self._scan_legacy(request, scan)
+
+    def _serialize(
+        self,
+        request: _ExportRequest,
+        scan: ExportScan,
+        write_capture: _WriteCapture,
+    ) -> _Output:
+        stage_seconds = request.stage_seconds
+        artifact = None
+        capture_result: CaptureBuildResult | CaptureArtifact
+        try:
+            request.checkpoint(phase="SERIALIZE", percent=80)
             max_output_bytes = cast(int, self.settings.pcap_export_max_bytes)
             with _measure_pcap_export_stage(stage_seconds, "write"):
-                if use_streaming_pipeline and source_descriptors or not source_descriptors:
-                    verified_matches = VerifiedMatchedPackets(tuple(matched_records))
-                    export_records = (
-                        ExportPacketRecord(
-                            record.timestamp,
-                            record.source_id,
-                            record.source_order,
-                            record.packet_index,
-                            record.section_index,
-                            record.interface_id,
-                            record.interface_ordinal,
-                            record.link_type,
-                            record.raw_packet_bytes,
-                            record.captured_length,
-                            record.original_length,
-                        )
-                        for record in verified_matches
-                    )
-                    artifact = self.dependencies.capture_writer(
-                        export_records,
-                        max_output_bytes=max_output_bytes,
-                        spool_max_memory_bytes=self.settings.pcap_export_spool_max_memory_bytes,
-                        spool_directory=self.settings.pcap_export_spool_directory,
-                    )
+                if scan.streaming or not scan.descriptors:
+                    verified_matches = VerifiedMatchedPackets(tuple(scan.matched_records))
+                    export_records = (_export_record(record) for record in verified_matches)
+                    artifact = write_capture(export_records, max_output_bytes)
                     capture_result = artifact
                 else:
                     with _measure_pcap_export_stage(stage_seconds, "filter"):
                         records = self.dependencies.legacy_filter(
-                            source_records,
-                            normalized,
-                            internal_networks=list(job["internal_networks"]),
+                            scan.source_records,
+                            request.normalized,
+                            internal_networks=list(request.job["internal_networks"]),
                         )
                     capture_result = self.dependencies.legacy_capture_builder(
                         records, max_output_bytes=max_output_bytes
@@ -866,91 +950,64 @@ class PcapExportExecutor:
             raise ApiError(413, "PCAP_EXPORT_LIMIT_EXCEEDED", str(exc)) from exc
         except ValueError as exc:
             raise ApiError(413, "PCAP_EXPORT_LIMIT_EXCEEDED", str(exc)) from exc
-        observation_batch = indexed_batch
-        if shadow_batch is not None:
-            try:
-                authoritative_transcript = tuple(
-                    ExportPacketRecord(
-                        record.timestamp,
-                        record.source_id,
-                        record.source_order,
-                        record.packet_index,
-                        record.section_index,
-                        record.interface_id,
-                        record.interface_ordinal,
-                        record.link_type,
-                        record.raw_packet_bytes,
-                        record.captured_length,
-                        record.original_length,
-                    )
-                    for record in matched_records
+        return _Output(capture_result, artifact, max_output_bytes)
+
+    def _compare_shadow(
+        self,
+        scan: ExportScan,
+        rollout: _Rollout,
+        output: _Output,
+        write_capture: _WriteCapture,
+    ) -> IndexedMatchBatch | None:
+        shadow_batch = rollout.shadow_batch
+        if shadow_batch is None:
+            return rollout.indexed_batch
+        artifact = output.artifact
+        try:
+            authoritative_transcript = tuple(
+                _export_record(record) for record in scan.matched_records
+            )
+            shadow_transcript = tuple(_export_record(record) for record in shadow_batch.records)
+            shadow_artifact = write_capture(iter(shadow_transcript), output.max_output_bytes)
+            with shadow_artifact:
+                rollout.shadow_parity = (
+                    "match"
+                    if shadow_transcript == authoritative_transcript
+                    and artifact is not None
+                    and shadow_artifact.sha256 == artifact.sha256
+                    and shadow_artifact.size_bytes == artifact.size_bytes
+                    and shadow_artifact.capture_format == artifact.capture_format
+                    and shadow_artifact.matched_packet_count == artifact.matched_packet_count
+                    and shadow_artifact.exported_packet_count == artifact.exported_packet_count
+                    else "mismatch"
                 )
-                shadow_transcript = tuple(
-                    ExportPacketRecord(
-                        record.timestamp,
-                        record.source_id,
-                        record.source_order,
-                        record.packet_index,
-                        record.section_index,
-                        record.interface_id,
-                        record.interface_ordinal,
-                        record.link_type,
-                        record.raw_packet_bytes,
-                        record.captured_length,
-                        record.original_length,
-                    )
-                    for record in shadow_batch.records
-                )
-                shadow_artifact = self.dependencies.capture_writer(
-                    iter(shadow_transcript),
-                    max_output_bytes=max_output_bytes,
-                    spool_max_memory_bytes=self.settings.pcap_export_spool_max_memory_bytes,
-                    spool_directory=self.settings.pcap_export_spool_directory,
-                )
-                with shadow_artifact:
-                    shadow_parity = (
-                        "match"
-                        if shadow_transcript == authoritative_transcript
-                        and artifact is not None
-                        and shadow_artifact.sha256 == artifact.sha256
-                        and shadow_artifact.size_bytes == artifact.size_bytes
-                        and shadow_artifact.capture_format == artifact.capture_format
-                        and shadow_artifact.matched_packet_count == artifact.matched_packet_count
-                        and shadow_artifact.exported_packet_count == artifact.exported_packet_count
-                        else "mismatch"
-                    )
-                observation_batch = shadow_batch
-            except Exception:
-                shadow_parity = "error"
-                observation_batch = None
-                logger.debug("PCAP indexed shadow comparison failed", exc_info=True)
-        content_size = artifact.size_bytes if artifact is not None else len(capture_result.content)
+            return shadow_batch
+        except Exception:
+            rollout.shadow_parity = "error"
+            logger.debug("PCAP indexed shadow comparison failed", exc_info=True)
+            return None
+
+    def _metadata(
+        self,
+        request: _ExportRequest,
+        scan: ExportScan,
+        output: _Output,
+        export_id: str | None,
+    ) -> dict[str, Any]:
+        payload = request.payload
+        source_snapshot = request.source_snapshot
+        source_capture_count = len(scan.descriptors)
+        capture_result = output.result
+        artifact = output.artifact
+        content_size = artifact.size_bytes if artifact is not None else len(output.content)
         packet_count = capture_result.exported_packet_count
         capture_format = capture_result.capture_format
         truncation_reasons = list(
-            dict.fromkeys([*source_truncation_reasons, *capture_result.truncation_reasons])
+            dict.fromkeys([*scan.source_truncation_reasons, *capture_result.truncation_reasons])
         )
         export_id = export_id or str(uuid.uuid4())
         status = "COMPLETED" if packet_count else "FAILED"
-        source_available = bool(source_descriptors or source_records)
-        if packet_count:
-            error_code = None
-            error_message = None
-        elif capture_result.matched_packet_count:
-            error_code = "PCAP_OUTPUT_LIMIT_TOO_SMALL"
-            error_message = "output byte limit cannot fit a complete matched packet"
-        elif source_truncation_reasons and not scanned_packet_count:
-            error_code = "PCAP_SOURCE_SCAN_LIMIT_TOO_SMALL"
-            error_message = "source scan byte limit cannot fit the first complete packet"
-        elif source_truncation_reasons:
-            error_code = "PCAP_SOURCE_SCAN_INCOMPLETE"
-            error_message = "no packets matched in the incomplete source prefix"
-        elif source_available:
-            error_code = "PCAP_NO_MATCH"
-            error_message = "no packets matched the applied filters"
-        else:
-            error_code = "PCAP_SOURCE_UNAVAILABLE"
-            error_message = "retained source packet bytes are unavailable"
+        error_code, error_message = _export_error(scan, capture_result, packet_count)
         safe_job_id = (
             "".join(
                 character
@@ -964,7 +1021,7 @@ class PcapExportExecutor:
         metadata = {
             "id": export_id,
             "job_id": payload.job_id,
-            "source_job_id": str(source_job["id"]),
+            "source_job_id": str(scan.source.job["id"]),
             "candidate_id": payload.candidate_id,
             "status": status,
             "matched_packet_count": capture_result.matched_packet_count,
@@ -976,17 +1033,19 @@ class PcapExportExecutor:
             "sha256": "",
             "capture_format": capture_format,
             "filename": (f"c2hunter-{safe_job_id}-filtered{completeness}-{export_id}.{extension}"),
-            "filter": normalized,
+            "filter": request.normalized,
             "source_capture_count": source_capture_count,
-            "scanned_source_capture_count": scanned_source_capture_count,
-            "omitted_source_capture_count": (source_capture_count - scanned_source_capture_count),
-            "source_total_bytes": source_total_bytes,
-            "scanned_source_bytes": scanned_source_bytes,
-            "scanned_packet_count": scanned_packet_count,
-            "output_byte_limit": max_output_bytes,
-            "source_scan_byte_limit": scan_max_bytes,
-            "source_scan_packet_limit": scan_max_packets,
-            "source_manifest": source_manifest,
+            "scanned_source_capture_count": scan.scanned_source_capture_count,
+            "omitted_source_capture_count": (
+                source_capture_count - scan.scanned_source_capture_count
+            ),
+            "source_total_bytes": scan.source_total_bytes,
+            "scanned_source_bytes": scan.scanned_source_bytes,
+            "scanned_packet_count": scan.scanned_packet_count,
+            "output_byte_limit": output.max_output_bytes,
+            "source_scan_byte_limit": scan.scan_max_bytes,
+            "source_scan_packet_limit": scan.scan_max_packets,
+            "source_manifest": scan.source_manifest,
             "created_at": self.dependencies.clock().isoformat(),
             "error_code": error_code,
             "error": error_message,
@@ -1000,28 +1059,20 @@ class PcapExportExecutor:
             metadata["attempt"] = int(source_snapshot["attempt"])
             metadata["lease_token"] = str(source_snapshot["lease_token"])
             metadata["published"] = False
-        checkpoint(phase="PUBLISH", percent=95, exported_packet_count=packet_count)
-        if artifact is not None:
+        return metadata
+
+    def _save_bytes(
+        self,
+        metadata: dict[str, Any],
+        content: bytes,
+        stage_seconds: dict[str, float],
+    ) -> dict[str, Any] | None:
+        if self.settings.pcap_artifact_io == "streaming":
             try:
-                with artifact:
-                    with _measure_pcap_export_stage(stage_seconds, "save"):
-                        if self.settings.pcap_artifact_io == "streaming":
-                            stored_export = self.repository.save_export_stream(
-                                metadata,
-                                artifact.iter_chunks(),
-                                size_hint=artifact.size_bytes,
-                            )
-                        else:
-                            metadata["sha256"] = artifact.sha256
-                            stored_export = self.repository.save_export(
-                                metadata, artifact.read_bytes()
-                            )
-            except CaptureStorageError as exc:
-                raise ApiError(
-                    500,
-                    "PCAP_EXPORT_STORAGE_ERROR",
-                    "temporary PCAP export storage failed",
-                ) from exc
+                with _measure_pcap_export_stage(stage_seconds, "save"):
+                    stored_export = self.repository.save_export_stream(
+                        metadata, iter((content,)), size_hint=len(content)
+                    )
             except ArtifactStorageError as exc:
                 raise ApiError(
                     503,
@@ -1035,30 +1086,96 @@ class PcapExportExecutor:
                     "PCAP export artifact production failed",
                 ) from exc
         else:
-            content = capture_result.content
-            if self.settings.pcap_artifact_io == "streaming":
-                try:
-                    with _measure_pcap_export_stage(stage_seconds, "save"):
-                        stored_export = self.repository.save_export_stream(
-                            metadata, iter((content,)), size_hint=len(content)
-                        )
-                except ArtifactStorageError as exc:
-                    raise ApiError(
-                        503,
-                        "PCAP_EXPORT_STORAGE_ERROR",
-                        "PCAP export persistence is temporarily unavailable",
-                    ) from exc
-                except (ArtifactProducerError, ArtifactAlreadyExistsError) as exc:
-                    raise ApiError(
-                        500,
-                        "PCAP_EXPORT_STORAGE_ERROR",
-                        "PCAP export artifact production failed",
-                    ) from exc
-            else:
-                with _measure_pcap_export_stage(stage_seconds, "hash"):
-                    metadata["sha256"] = hashlib.sha256(content).hexdigest()
-                with _measure_pcap_export_stage(stage_seconds, "save"):
-                    stored_export = self.repository.save_export(metadata, content)
+            with _measure_pcap_export_stage(stage_seconds, "hash"):
+                metadata["sha256"] = hashlib.sha256(content).hexdigest()
+            with _measure_pcap_export_stage(stage_seconds, "save"):
+                stored_export = self.repository.save_export(metadata, content)
+        return stored_export
+
+    def execute(
+        self,
+        payload: PcapExportCreate,
+        stage_seconds: dict[str, float],
+        *,
+        export_id: str | None = None,
+        source_snapshot: dict[str, Any] | None = None,
+        checkpoint: Callable[..., None] | None = None,
+        check_cancelled: Callable[[], None] | None = None,
+        check_deadline: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        checkpoint = checkpoint or (lambda **_progress: None)
+        checkpoint(phase="SNAPSHOT_VALIDATION", percent=1)
+        job, normalized = self._validate_request(payload)
+        source = self._resolve_source(job, source_snapshot, stage_seconds)
+        checkpoint(phase="SOURCE_FETCH", percent=5)
+        scan = ExportScan.start(source, self.settings)
+        checkpoint(phase="SOURCE_SCAN", percent=10)
+        request = _ExportRequest(
+            payload,
+            job,
+            normalized,
+            source_snapshot,
+            stage_seconds,
+            checkpoint,
+            check_cancelled,
+            check_deadline,
+        )
+        rollout = _Rollout()
+        predicate = None
+        if scan.streaming and scan.descriptors:
+            predicate = self.dependencies.predicate_compiler(
+                normalized, internal_networks=list(job["internal_networks"])
+            )
+            self._try_indexed(
+                request, scan, rollout, predicate, self.dependencies.indexed_match_factory
+            )
+        rollout.finish_selection(self.indexed_mode)
+        self._scan_sources(request, scan, rollout.indexed_batch, predicate)
+        checkpoint(
+            phase="FILTER",
+            percent=70,
+            scanned_source_bytes=scan.scanned_source_bytes,
+            scanned_packet_count=scan.scanned_packet_count,
+            matched_packet_count=len(scan.matched_records),
+        )
+
+        def write_capture(records: Iterator[ExportPacketRecord], limit: int) -> CaptureArtifact:
+            artifact: CaptureArtifact = self.dependencies.capture_writer(
+                records,
+                max_output_bytes=limit,
+                spool_max_memory_bytes=self.settings.pcap_export_spool_max_memory_bytes,
+                spool_directory=self.settings.pcap_export_spool_directory,
+            )
+            return artifact
+
+        output = self._serialize(request, scan, write_capture)
+        # Until persistence takes ownership, even a cancelled checkpoint must
+        # release the serialized spool without replacing the primary error.
+        try:
+            observation_batch = self._compare_shadow(scan, rollout, output, write_capture)
+            metadata = self._metadata(request, scan, output, export_id)
+            checkpoint(
+                phase="PUBLISH", percent=95, exported_packet_count=metadata["exported_packet_count"]
+            )
+        except BaseException:
+            if output.artifact is not None:
+                with suppress(Exception):
+                    output.artifact.close()
+            raise
+        artifact = output.artifact
+        if artifact is not None:
+            with _saving_artifact(artifact, stage_seconds):
+                if self.settings.pcap_artifact_io == "streaming":
+                    stored_export = self.repository.save_export_stream(
+                        metadata,
+                        artifact.iter_chunks(),
+                        size_hint=artifact.size_bytes,
+                    )
+                else:
+                    metadata["sha256"] = artifact.sha256
+                    stored_export = self.repository.save_export(metadata, artifact.read_bytes())
+        else:
+            stored_export = self._save_bytes(metadata, output.content, stage_seconds)
         if stored_export is None:
             raise ApiError(
                 409,
@@ -1066,11 +1183,11 @@ class PcapExportExecutor:
                 "analysis job was deleted before the PCAP export could be saved",
             )
         self._observe_rollout(
-            path=rollout_path,
-            fallback_reason=fallback_reason,
-            shadow_parity=shadow_parity,
+            path=rollout.path,
+            fallback_reason=rollout.fallback_reason,
+            shadow_parity=rollout.shadow_parity,
             batch=observation_batch,
-            source_total_bytes=source_total_bytes,
+            source_total_bytes=scan.source_total_bytes,
         )
         return stored_export
 

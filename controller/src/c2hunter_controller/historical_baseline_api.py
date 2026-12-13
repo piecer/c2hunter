@@ -20,7 +20,7 @@ from .baseline_admission import BaselineAdmission, BaselineLease
 from .historical_baseline import FrozenDTO, Identifier, Nonnegative, ScopeConfig, UUIDString
 from .historical_generation import ApprovalRequest, ControlRequest, ScopeView
 from .historical_read import HistoricalReadError
-from .repositories import Repository
+from .repository_domain_ports import BaselineStore
 
 BASE = "/api/v1/historical-baselines"
 _SCOPE_FIELDS = frozenset(
@@ -312,7 +312,7 @@ class BaselineTransport:
 
 
 def baseline_router(
-    repository: Repository, transport: BaselineTransport, admission: BaselineAdmission
+    repository: BaselineStore, transport: BaselineTransport, admission: BaselineAdmission
 ) -> APIRouter:
     router = APIRouter(prefix=BASE)
 

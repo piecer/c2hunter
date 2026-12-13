@@ -24,7 +24,7 @@ from .ai_investigation_store import (
 )
 from .ai_job_investigation import JobInvestigationService
 from .auth_store import AuthStore
-from .repositories import MemoryRepository, SQLiteRepository
+from .repository_backend import backend_kind
 
 
 def configured_service(
@@ -36,7 +36,7 @@ def configured_service(
 ) -> tuple[InvestigationService | None, str | None]:
     """Explicit app startup owns local schema. PostgreSQL needs migrate first."""
     try:
-        if bootstrap_local and isinstance(repository, MemoryRepository | SQLiteRepository):
+        if bootstrap_local and backend_kind(repository) in {"memory", "sqlite"}:
             initialize_investigation_store(repository)
         store = InvestigationRunStore(repository)
         store.auth_store = auth_store

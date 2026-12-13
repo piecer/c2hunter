@@ -6,7 +6,7 @@ from c2hunter_analysis.domain import AllowlistEntry
 from fastapi import APIRouter, Query, Response
 
 from .api_errors import ApiError
-from .repositories import Repository
+from .repository_ports import AllowlistOperations
 from .schemas import AllowlistCreate
 
 
@@ -20,7 +20,7 @@ def _page(items: list[dict[str, Any]], page: int, page_size: int) -> dict[str, A
     }
 
 
-def allowlist_router(repository: Repository) -> APIRouter:
+def allowlist_router(repository: AllowlistOperations) -> APIRouter:
     """Build allowlist CRUD routes and candidate suppression side effects."""
     router = APIRouter(prefix="/api/v1/allowlist", tags=["allowlist"])
 

@@ -5,11 +5,11 @@ from typing import Any
 from fastapi import APIRouter
 
 from .api_errors import ApiError
-from .repositories import Repository
+from .repository_ports import DetectorPresetStore
 from .schemas import DetectorWeightPresetCreate, DetectorWeightPresetUpdate
 
 
-def detector_weight_preset_router(repository: Repository) -> APIRouter:
+def detector_weight_preset_router(repository: DetectorPresetStore) -> APIRouter:
     """Build detector-weight preset CRUD routes against a repository boundary."""
     router = APIRouter(
         prefix="/api/v1/detector-weight-presets",

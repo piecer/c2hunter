@@ -22,7 +22,7 @@ from .auth_job_context import current_job_audit
 from .auth_job_runtime import repair_job_audit
 from .auth_models import AuthError
 from .auth_store import AuthStore
-from .repositories import MemoryRepository, SQLiteRepository
+from .repository_backend import MemoryBackend, backend_kind
 
 RUN_KIND = "ai_investigation_run_v1"
 STATE_KIND = "ai_investigation_state_v1"
@@ -86,7 +86,7 @@ class _MemoryRows:
     initialized: set[str] = field(default_factory=set)
 
 
-_MEMORY: WeakKeyDictionary[MemoryRepository, _MemoryRows] = WeakKeyDictionary()
+_MEMORY: WeakKeyDictionary[MemoryBackend, _MemoryRows] = WeakKeyDictionary()
 _MEMORY_LOCK = RLock()
 _QUARANTINED: WeakKeyDictionary[Any, bool] = WeakKeyDictionary()
 
@@ -117,14 +117,9 @@ def _encode(value: Any) -> str:
 
 
 def _backend(repository: Any) -> str:
-    from .production import PostgresRepository
-
-    if isinstance(repository, MemoryRepository):
-        return "memory"
-    if isinstance(repository, SQLiteRepository):
-        return "sqlite"
-    if isinstance(repository, PostgresRepository):
-        return "postgres"
+    kind = backend_kind(repository)
+    if kind is not None:
+        return kind
     raise InvestigationStoreError("UNSUPPORTED_REPOSITORY")
 
 

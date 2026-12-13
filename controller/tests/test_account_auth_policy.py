@@ -3,7 +3,11 @@
 from importlib import import_module, util
 
 import pytest
+from fastapi.routing import iter_route_contexts
 
+from c2hunter_controller.app import create_app
+from c2hunter_controller.config import Settings
+from c2hunter_controller.repositories import MemoryRepository
 from c2hunter_controller.security import Role
 
 
@@ -91,17 +95,31 @@ def test_closed_catalog_has_unique_methods_and_templates():
     )
 
 
-def test_registered_explicit_api_operations_have_reviewed_policy():
-    from c2hunter_controller.app import create_app
-    from c2hunter_controller.config import Settings
-
-    app = create_app(Settings(environment="test"))
-    catalog = {(rule.method, rule.template) for rule in policy().RULES}
+def _assert_policy_coverage(rules):
+    app = create_app(Settings(environment="test"), MemoryRepository())
+    catalog = {(rule.method, rule.template) for rule in rules}
     operations = {
-        (method, getattr(route, "path", ""))
-        for route in app.routes
-        if getattr(route, "path", "").startswith("/api/v1/")
-        for method in getattr(route, "methods", ())
+        (method, route.path)
+        for route in iter_route_contexts(app.routes)
+        for method in route.methods
     }
-    assert operations
-    assert operations <= catalog
+    api = {key for key in operations if key[1].startswith("/api/v1/")}
+    reviewed = {key for key in catalog if key[1].startswith("/api/v1/")}
+    assert api == reviewed
+    assert operations - api == catalog - reviewed  # Documentation GET and HEAD rules.
+
+
+def test_registered_explicit_api_operations_have_reviewed_policy():
+    _assert_policy_coverage(policy().RULES)
+
+
+def test_policy_check_rejects_missing_included_route():
+    rules = tuple(rule for rule in policy().RULES if rule.template != "/api/v1/health")
+    with pytest.raises(AssertionError, match="/api/v1/health"):
+        _assert_policy_coverage(rules)
+
+
+def test_policy_check_rejects_stale_rule():
+    stale = policy().RouteRule("GET", "/api/v1/removed", "principal", Role.VIEWER)
+    with pytest.raises(AssertionError, match="/api/v1/removed"):
+        _assert_policy_coverage((*policy().RULES, stale))

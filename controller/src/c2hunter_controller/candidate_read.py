@@ -16,7 +16,7 @@ from .api_errors import ApiError
 from .jobs import summarize_candidate_traffic
 
 if TYPE_CHECKING:
-    from .repositories import Repository
+    from .repository_ports import CandidateDetailReader, WorkflowReader
 
 logger = logging.getLogger("c2hunter_controller.app")
 
@@ -237,7 +237,7 @@ def _sort_candidate_list(items: list[dict[str, Any]], sort: str) -> None:
 
 
 def _find_candidate(
-    repo: Repository, candidate_id: str
+    repo: CandidateDetailReader, candidate_id: str
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     workflow = _candidate_workflow_index(repo, candidate_id)
     found = repo.get_candidate(candidate_id)
@@ -283,7 +283,7 @@ def _valid_candidate_decision(decision: object) -> bool:
 
 
 def _candidate_workflow_index(
-    repo: Repository, candidate_id: str | None = None
+    repo: WorkflowReader, candidate_id: str | None = None
 ) -> dict[str, dict[str, Any]]:
     return _candidate_workflow_index_from_records(
         {

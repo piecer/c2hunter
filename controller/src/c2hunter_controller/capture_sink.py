@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import tempfile
 from collections.abc import Iterator
+from contextlib import suppress
 from types import TracebackType
 from typing import BinaryIO, Self, cast
 
@@ -210,8 +211,7 @@ class CaptureArtifact:
         if exc is None:
             self.close()
             return
-        try:
+        # A spool can raise errors other than OSError. Preserve the failure
+        # being unwound, but propagate cleanup-only failures above.
+        with suppress(Exception):
             self.close()
-        except CaptureStorageError:
-            # Cleanup failure must never replace the operation's primary exception.
-            pass

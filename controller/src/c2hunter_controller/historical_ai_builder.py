@@ -176,19 +176,11 @@ def build_historical_target_snapshot(
     )
 
 
-def _compose(
+def _checked_reference(
     request: dto.HistoricalAdmissionRequest,
-    target_value: SourceProjection | UnreviewedEvaluationTarget,
-    candidates: tuple[h.CandidateProjection, ...],
     scope: g.ScopeView,
     generation: g.GenerationDocument | None,
-    source_binding_sha256: str,
-) -> dto.HistoricalRunSnapshot:
-    target = (
-        target_value.structural.source
-        if isinstance(target_value, UnreviewedEvaluationTarget)
-        else target_value.source_binding()
-    )
+) -> tuple[dto.BaselineReferenceRequest, str | None]:
     reference_request = request.payload.baseline_reference
     if reference_request is None:
         raise dto.HistoricalAIError("BASELINE_MODE_NOT_ALLOWED")
@@ -210,49 +202,46 @@ def _compose(
         raise dto.HistoricalAIError("BASELINE_GENERATION_MISMATCH")
     if generation is not None:
         dto.validate_receipt_quality(generation.sources)
-    if target.original.id != request.analysis_job_id:
-        raise dto.HistoricalAIError("BASELINE_SOURCE_CHANGED")
-    binding = h.source_binding_sha256(target, purpose="COMPARISON", candidates=candidates)
-    if (
-        binding != source_binding_sha256
-        or binding != reference_request.target_source_binding_sha256
-    ):
-        raise dto.HistoricalAIError("BASELINE_SOURCE_CHANGED")
+    return reference_request, active_id
+
+
+def _compare_target(
+    target_value: SourceProjection | UnreviewedEvaluationTarget,
+    target: h.SourceBindingProjection,
+    scope: g.ScopeView,
+    generation: g.GenerationDocument | None,
+    reference_request: dto.BaselineReferenceRequest,
+) -> b.BaselineComparisonResult:
     reference = g.generation_reference(generation, scope=scope.config) if generation else None
     if isinstance(target_value, UnreviewedEvaluationTarget):
-        comparison = compare_evaluation_target(target_value, reference=reference)
-    else:
-        build = source_build_input(
-            target_value,
-            scope=scope.config,
-            quality_review=reference_request.quality_review,
-            source_receipt_id=None,
-        )
-        comparison = b.compare_behavior_windows(
-            target=b.build_behavior_windows(build),
-            reference=reference,
-            scope=build.scope,
-            target_observation=b.ObservationIdentity(
-                target.root_identity,
-                target.original.dataset_id,
-                target_value.feature_observation_sha256,
-            ),
-            target_event_start=target.event_start,
-            target_event_end=target.event_end,
-            target_vetoes=target_vetoes(
-                target_value, quality_review=reference_request.quality_review
-            ),
-        )
-    mapped = b.baseline_comparison_to_mapping(comparison)
-    comparisons = tuple(
-        e.ProfileComparison.model_validate_json(h.canonical_json(row))
-        for row in mapped["comparisons"]
+        return compare_evaluation_target(target_value, reference=reference)
+    build = source_build_input(
+        target_value,
+        scope=scope.config,
+        quality_review=reference_request.quality_review,
+        source_receipt_id=None,
     )
-    history_keys = {
-        row["candidate"]["candidate_ip"]: row["comparison_key"] for row in mapped["candidates"]
-    }
-    historical = {item.candidate.candidate_ip: item for item in comparison.candidates}
-    original = h.thaw_original_job(target.original)
+    return b.compare_behavior_windows(
+        target=b.build_behavior_windows(build),
+        reference=reference,
+        scope=build.scope,
+        target_observation=b.ObservationIdentity(
+            target.root_identity,
+            target.original.dataset_id,
+            target_value.feature_observation_sha256,
+        ),
+        target_event_start=target.event_start,
+        target_event_end=target.event_end,
+        target_vetoes=target_vetoes(target_value, quality_review=reference_request.quality_review),
+    )
+
+
+def _select_candidates(
+    request: dto.HistoricalAdmissionRequest,
+    original: dict[str, Any],
+    candidates: tuple[h.CandidateProjection, ...],
+    historical: dict[str, b.HistoricalPeerCandidate],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     existing = [h._mapping(h.thaw_original_json(c.fields)) for c in candidates]
     try:
         legacy, local, local_result = ai._shadow_preselection(original, existing)
@@ -283,12 +272,25 @@ def _compose(
     if not merged:
         summary["warnings"].append("NO_DISCOVERY_EVIDENCE")
     summary["warnings"].extend(["CAPTURE_COMPLETENESS_UNVERIFIED", "PRIMARY_STREAM_ONLY"])
+    return selected, inventory, summary
+
+
+def _reference_facts(
+    request: dto.HistoricalAdmissionRequest,
+    reference_request: dto.BaselineReferenceRequest,
+    target: h.SourceBindingProjection,
+    scope: g.ScopeView,
+    comparison: b.BaselineComparisonResult,
+    *,
+    active_id: str | None,
+    binding: str,
+) -> e.ReferenceFacts:
     limitations = set(e.ASSERTION_REASONS) | set(comparison.limitations)
     if reference_request.quality_review:
         limitations.add("HUMAN_ASSERTED_CLOCK_BOUND")
         if reference_request.quality_review.sensor_alias_asserted:
             limitations.add("EVALUATION_SENSOR_ALIAS")
-    facts = e.ReferenceFacts.model_validate_json(
+    return e.ReferenceFacts.model_validate_json(
         h.canonical_json(
             {
                 "schema_version": "historical-baseline-v1",
@@ -314,6 +316,107 @@ def _compose(
             }
         )
     )
+
+
+def _peer_reference(
+    candidate: dict[str, Any],
+    facts: e.ReferenceFacts,
+    comparisons: tuple[e.ProfileComparison, ...],
+    key: e.ProfileKey | None,
+    refs: tuple[e.CompactSourceReference, ...],
+) -> e.HistoricalReference:
+    try:
+        return e.reference_for_selected_peer(
+            external_ip=candidate["candidate_ip"],
+            candidate_kind=candidate.get("candidate_kind", "C2"),
+            facts=facts,
+            comparisons=comparisons,
+            historical_comparison_key=key,
+            source_references=refs,
+        )
+    except ValidationError as exc:
+        # The shared closed reference raises this one model-level budget
+        # failure after validating its provenance. Do not remap member or
+        # shape errors, nor trim mandatory support to fit the reference.
+        errors = exc.errors(include_input=False)
+        if exc.title in {"UsableReference", "UnusableReference"} and len(errors) == 1:
+            error = errors[0]
+            cause = error.get("ctx", {}).get("error")
+            if (
+                error["type"] == "value_error"
+                and error["loc"] == ()
+                and type(cause) is ValueError
+                and cause.args == ("historical reference exceeds 8KiB",)
+            ):
+                raise dto.HistoricalAIError("BASELINE_RUN_SNAPSHOT_LIMIT") from exc
+        raise
+
+
+def _historical_factors(
+    peer: b.HistoricalPeerCandidate | None, reference_value: e.HistoricalReference
+) -> tuple[ai.EvidenceItem, ...]:
+    factors = []
+    if peer and reference_value.historical_factor_types:
+        by_type = {"BEHAVIOR_" + factor.name: factor for factor in peer.candidate.factors}
+        for index, factor_type in enumerate(e.FACTOR_TYPES):
+            if factor_type not in reference_value.historical_factor_types:
+                continue
+            factor = by_type[factor_type]
+            factors.append(
+                ai.EvidenceItem(
+                    id=e.FACTOR_IDS[index],
+                    type=factor_type,
+                    summary=factor.explanation,
+                    contribution=factor.points,
+                    metrics={
+                        **factor.metrics,
+                        "current": factor.metrics["observed_value"],
+                        "reference": (
+                            f"/historical_reference/comparison/features/{e.FAMILIES[index]}"
+                        ),
+                    },
+                )
+            )
+    return tuple(factors)
+
+
+def _compose(
+    request: dto.HistoricalAdmissionRequest,
+    target_value: SourceProjection | UnreviewedEvaluationTarget,
+    candidates: tuple[h.CandidateProjection, ...],
+    scope: g.ScopeView,
+    generation: g.GenerationDocument | None,
+    source_binding_sha256: str,
+) -> dto.HistoricalRunSnapshot:
+    target = (
+        target_value.structural.source
+        if isinstance(target_value, UnreviewedEvaluationTarget)
+        else target_value.source_binding()
+    )
+    reference_request, active_id = _checked_reference(request, scope, generation)
+    if target.original.id != request.analysis_job_id:
+        raise dto.HistoricalAIError("BASELINE_SOURCE_CHANGED")
+    binding = h.source_binding_sha256(target, purpose="COMPARISON", candidates=candidates)
+    if (
+        binding != source_binding_sha256
+        or binding != reference_request.target_source_binding_sha256
+    ):
+        raise dto.HistoricalAIError("BASELINE_SOURCE_CHANGED")
+    comparison = _compare_target(target_value, target, scope, generation, reference_request)
+    mapped = b.baseline_comparison_to_mapping(comparison)
+    comparisons = tuple(
+        e.ProfileComparison.model_validate_json(h.canonical_json(row))
+        for row in mapped["comparisons"]
+    )
+    history_keys = {
+        row["candidate"]["candidate_ip"]: row["comparison_key"] for row in mapped["candidates"]
+    }
+    historical = {item.candidate.candidate_ip: item for item in comparison.candidates}
+    original = h.thaw_original_job(target.original)
+    selected, inventory, summary = _select_candidates(request, original, candidates, historical)
+    facts = _reference_facts(
+        request, reference_request, target, scope, comparison, active_id=active_id, binding=binding
+    )
     sources = generation.sources if generation else ()
     refs = dto.compact_sources(sources)
     bundles = []
@@ -328,55 +431,10 @@ def _compose(
             if peer
             else None
         )
-        try:
-            reference_value = e.reference_for_selected_peer(
-                external_ip=candidate["candidate_ip"],
-                candidate_kind=candidate.get("candidate_kind", "C2"),
-                facts=facts,
-                comparisons=comparisons,
-                historical_comparison_key=key,
-                source_references=refs,
-            )
-        except ValidationError as exc:
-            # The shared closed reference raises this one model-level budget
-            # failure after validating its provenance. Do not remap member or
-            # shape errors, nor trim mandatory support to fit the reference.
-            errors = exc.errors(include_input=False)
-            if exc.title in {"UsableReference", "UnusableReference"} and len(errors) == 1:
-                error = errors[0]
-                cause = error.get("ctx", {}).get("error")
-                if (
-                    error["type"] == "value_error"
-                    and error["loc"] == ()
-                    and type(cause) is ValueError
-                    and cause.args == ("historical reference exceeds 8KiB",)
-                ):
-                    raise dto.HistoricalAIError("BASELINE_RUN_SNAPSHOT_LIMIT") from exc
-            raise
+        reference_value = _peer_reference(candidate, facts, comparisons, key, refs)
         if reference_value.comparison:
             attached.add(reference_value.comparison.key)
-        factors = []
-        if peer and reference_value.historical_factor_types:
-            by_type = {"BEHAVIOR_" + factor.name: factor for factor in peer.candidate.factors}
-            for index, factor_type in enumerate(e.FACTOR_TYPES):
-                if factor_type not in reference_value.historical_factor_types:
-                    continue
-                factor = by_type[factor_type]
-                factors.append(
-                    ai.EvidenceItem(
-                        id=e.FACTOR_IDS[index],
-                        type=factor_type,
-                        summary=factor.explanation,
-                        contribution=factor.points,
-                        metrics={
-                            **factor.metrics,
-                            "current": factor.metrics["observed_value"],
-                            "reference": (
-                                f"/historical_reference/comparison/features/{e.FAMILIES[index]}"
-                            ),
-                        },
-                    )
-                )
+        factors = _historical_factors(peer, reference_value)
         bundle = ai.build_unfinalized_evidence_bundle(candidate, job=original)
         bundle.data_quality.payload_fields_excluded = h.projected_payload_fields_excluded(
             target.original.flow_records
@@ -384,7 +442,7 @@ def _compose(
         finalized = e.finalize_historical_bundle(
             bundle,
             reference=reference_value,
-            factors=tuple(factors),
+            factors=factors,
             source_references=refs,
             local_warnings=tuple(summary["warnings"]),
         )

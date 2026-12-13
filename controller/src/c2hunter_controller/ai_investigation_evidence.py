@@ -197,7 +197,8 @@ class EvidenceService:
         # OTHER is a category, never proof of equal actual protocols.
         return row.protocol != "OTHER" and "protocol" not in row.unavailable_fields
 
-    def call(self, tool: str, arguments: object) -> Evidence:
+    @staticmethod
+    def _tool_arguments(tool: str, arguments: object) -> tuple[dict[str, int], int | None]:
         if (
             type(arguments) is not dict
             or len(arguments) > 1
@@ -220,13 +221,12 @@ class EvidenceService:
             if set(arguments) - {"limit"} or type(limit) is not int or not 1 <= limit <= maximum:
                 raise InvestigationError("INVALID_TOOL_ARGUMENTS")
             arguments = {"limit": limit}
-        rows = self._rows
-        scope_unavailable = len(self._scope_unavailable)
-        identity = digest(
-            [self.snapshot.binding.source_sha256, self.scope.model_dump(), tool, arguments]
-        )
-        if identity in self._cache:
-            return self._cache[identity]
+        return arguments, limit
+
+    @staticmethod
+    def _scope_metrics(
+        identity: str, rows: tuple[Observation, ...], scope_unavailable: int
+    ) -> list[Metric]:
         metrics = []
         specs: tuple[tuple[MetricName, MetricUnit], ...] = (
             ("matched_rows", "rows"),
@@ -256,6 +256,13 @@ class EvidenceService:
                     unavailable_rows=len(rows) - observed + scope_unavailable,
                 )
             )
+        return metrics
+
+    @staticmethod
+    def _eligibility_metrics(
+        identity: str, rows: tuple[Observation, ...], scope_unavailable: int
+    ) -> list[Metric]:
+        metrics = []
         eligibility_specs: tuple[tuple[MetricName, str], ...] = (
             ("c2_eligible_rows", "ELIGIBLE"),
             ("suppressed_control_rows", "SUPPRESSED_OUTBOUND_CONTROL"),
@@ -274,6 +281,12 @@ class EvidenceService:
                     unavailable_rows=scope_unavailable,
                 )
             )
+        return metrics
+
+    def _direction_metrics(
+        self, identity: str, rows: tuple[Observation, ...], scope_unavailable: int
+    ) -> list[Metric]:
+        metrics = []
         for direction in ("INBOUND", "OUTBOUND", "INTERNAL", "UNKNOWN"):
             selected = [r for r in rows if r.direction == direction]
             uncertain = scope_unavailable if self.scope.traffic_direction == direction else 0
@@ -284,16 +297,16 @@ class EvidenceService:
             observed_bytes = sum(r.total_bytes is not None for r in selected)
             for suffix, unit in (("rows", "rows"), ("bytes", "bytes")):
                 name = cast(MetricName, direction.lower() + "_" + suffix)
-                measured = len(selected) if suffix == "rows" else observed_bytes
-                number = (
-                    len(selected)
-                    if suffix == "rows"
-                    else (
+                if suffix == "rows":
+                    measured = len(selected)
+                    number: int | None = measured
+                else:
+                    measured = observed_bytes
+                    number = (
                         sum(r.total_bytes for r in selected if r.total_bytes is not None)
                         if measured == len(selected)
                         else None
                     )
-                )
                 metrics.append(
                     Metric(
                         ref=f"{identity}:{name}",
@@ -304,6 +317,57 @@ class EvidenceService:
                         unavailable_rows=len(selected) - measured + uncertain,
                     )
                 )
+        return metrics
+
+    def _protocols(
+        self, rows: tuple[Observation, ...], limit: int | None
+    ) -> tuple[tuple[ProtocolObservation, ...], int]:
+        protocol_rows = [
+            r
+            for r in rows
+            if any(
+                getattr(r, key) is not None
+                for key in (
+                    "domain",
+                    "tls_fingerprint",
+                    "certificate_fingerprint",
+                    "payload_length",
+                    "tcp_flags",
+                )
+            )
+        ]
+        unavailable = len(rows) - len(protocol_rows)
+        protocols = tuple(
+            ProtocolObservation(
+                ref=RowReference(
+                    source_sha256=self.snapshot.binding.source_sha256,
+                    ordinal=r.ordinal,
+                    row_sha256=r.row_sha256,
+                ),
+                domain=r.domain,
+                tls_fingerprint=r.tls_fingerprint,
+                certificate_fingerprint=r.certificate_fingerprint,
+                payload_length=r.payload_length,
+                payload_length_source=r.payload_length_source,
+                tcp_flags=r.tcp_flags,
+                c2_eligibility=r.c2_eligibility,
+            )
+            for r in protocol_rows[:limit]
+        )
+        return protocols, unavailable
+
+    def call(self, tool: str, arguments: object) -> Evidence:
+        arguments, limit = self._tool_arguments(tool, arguments)
+        rows = self._rows
+        scope_unavailable = len(self._scope_unavailable)
+        identity = digest(
+            [self.snapshot.binding.source_sha256, self.scope.model_dump(), tool, arguments]
+        )
+        if identity in self._cache:
+            return self._cache[identity]
+        metrics = self._scope_metrics(identity, rows, scope_unavailable)
+        metrics.extend(self._eligibility_metrics(identity, rows, scope_unavailable))
+        metrics.extend(self._direction_metrics(identity, rows, scope_unavailable))
         timeline = self._timeline(limit) if tool == "peer_timeline" and limit is not None else ()
         retained = len(rows) if limit is None else min(len(rows), limit)
         if tool == "peer_timeline":
@@ -311,38 +375,7 @@ class EvidenceService:
         protocols: tuple[ProtocolObservation, ...] = ()
         unavailable = 0
         if tool == "peer_protocol_observations":
-            protocol_rows = [
-                r
-                for r in rows
-                if any(
-                    getattr(r, key) is not None
-                    for key in (
-                        "domain",
-                        "tls_fingerprint",
-                        "certificate_fingerprint",
-                        "payload_length",
-                        "tcp_flags",
-                    )
-                )
-            ]
-            unavailable = len(rows) - len(protocol_rows)
-            protocols = tuple(
-                ProtocolObservation(
-                    ref=RowReference(
-                        source_sha256=self.snapshot.binding.source_sha256,
-                        ordinal=r.ordinal,
-                        row_sha256=r.row_sha256,
-                    ),
-                    domain=r.domain,
-                    tls_fingerprint=r.tls_fingerprint,
-                    certificate_fingerprint=r.certificate_fingerprint,
-                    payload_length=r.payload_length,
-                    payload_length_source=r.payload_length_source,
-                    tcp_flags=r.tcp_flags,
-                    c2_eligibility=r.c2_eligibility,
-                )
-                for r in protocol_rows[:limit]
-            )
+            protocols, unavailable = self._protocols(rows, limit)
             retained = len(protocols)
         cohort, cohort_total, cohort_unavailable = (
             self._cohort(limit) if tool == "compare_peer_cohort" and limit else ((), 0, 0)
