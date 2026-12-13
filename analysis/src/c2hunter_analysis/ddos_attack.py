@@ -378,6 +378,129 @@ def _internal(value: str, networks: NetworkIndex) -> bool:
     return index >= 0 and int(address) <= ends[index]
 
 
+def _observed_role(
+    direction: str, source: str, destination: str, networks: NetworkIndex
+) -> tuple[str, str]:
+    source_internal = _internal(source, networks)
+    destination_internal = _internal(destination, networks)
+    if direction == "INBOUND" and destination_internal:
+        return "VICTIM_SIDE_INBOUND", "OBSERVED"
+    if direction == "OUTBOUND" and source_internal:
+        return "PARTICIPANT_SIDE_OUTBOUND", "OBSERVED"
+    if direction in {"UNKNOWN", "BIDIRECTIONAL"} and source_internal != destination_internal:
+        role = "PARTICIPANT_SIDE_OUTBOUND" if source_internal else "VICTIM_SIDE_INBOUND"
+        return role, "INTERNAL_CIDR"
+    raise InvalidRecord("ambiguous direction")
+
+
+def _payload_observation(record: Mapping[str, object], packets: int) -> tuple[int, bool]:
+    if record.get("transport_payload_packet_count") is not None:
+        payload_packets = _counter(record, "transport_payload_packet_count")
+        if payload_packets > packets:
+            raise InvalidRecord("transport payload packet count exceeds packet_count")
+        return payload_packets, True
+    if record.get("transport_payload_length") is None:
+        return 0, False
+    payload_length = _counter(record, "transport_payload_length")
+    return (packets if payload_length > 0 else 0), True
+
+
+def _tcp_counts(
+    record: Mapping[str, object], flags_map: Mapping[str, object], packets: int
+) -> tuple[int, int, int, int, int]:
+    def flag_count(field: str, flag: str) -> int:
+        if field in record:
+            return _counter(record, field)
+        value = flags_map.get(flag, 0)
+        return packets if value in (1, True) else 0
+
+    syn_only = flag_count("tcp_syn_only_count", "syn")
+    syn_ack = flag_count("tcp_syn_ack_count", "syn_ack")
+    ack_only = flag_count("tcp_ack_only_count", "ack")
+    rst = flag_count("tcp_rst_count", "rst")
+    fin = flag_count("tcp_fin_count", "fin")
+    if any(value > packets for value in (syn_only, syn_ack, ack_only, rst, fin)):
+        raise InvalidRecord("TCP counter exceeds packet_count")
+    if syn_only + syn_ack + ack_only + rst > packets:
+        raise InvalidRecord("mutually exclusive TCP counters exceed packet_count")
+    return syn_only, syn_ack, ack_only, rst, fin
+
+
+def _packet_profile(record: Mapping[str, object]) -> tuple[tuple[int, ...], str | None]:
+    packet_sizes_value = record.get("packet_sizes", ())
+    if not isinstance(packet_sizes_value, list | tuple) or len(packet_sizes_value) > 32:
+        raise InvalidRecord("invalid packet sizes")
+    packet_sizes: list[int] = []
+    for value in packet_sizes_value:
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 65535:
+            raise InvalidRecord("invalid packet size")
+        packet_sizes.append(value)
+    payload_prefix_value = record.get("payload_prefix_hash")
+    if payload_prefix_value is not None and (
+        not isinstance(payload_prefix_value, str)
+        or len(payload_prefix_value) != 64
+        or any(character not in "0123456789abcdef" for character in payload_prefix_value)
+    ):
+        raise InvalidRecord("invalid payload prefix hash")
+    return tuple(packet_sizes), payload_prefix_value
+
+
+def _bounded_counter(record: Mapping[str, object], name: str, maximum: int) -> int:
+    value = _counter(record, name)
+    if value > maximum:
+        raise InvalidRecord(f"invalid {name}")
+    return value
+
+
+def _hop_statistics(
+    record: Mapping[str, object],
+) -> tuple[int | None, int | None, int | None, int]:
+    hop_limit_min: int | None
+    hop_limit_max: int | None
+    hop_limit_mode: int | None
+    hop_values = tuple(
+        record.get(name) for name in ("hop_limit_min", "hop_limit_max", "hop_limit_mode")
+    )
+    if any(value is not None for value in hop_values):
+        if any(
+            isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 255
+            for value in hop_values
+        ):
+            raise InvalidRecord("invalid hop limit statistics")
+        hop_limit_min, hop_limit_max, hop_limit_mode = (
+            cast(int, hop_values[0]),
+            cast(int, hop_values[1]),
+            cast(int, hop_values[2]),
+        )
+        if not hop_limit_min <= hop_limit_mode <= hop_limit_max:
+            raise InvalidRecord("inconsistent hop limit statistics")
+    else:
+        hop_limit_min = hop_limit_max = hop_limit_mode = None
+    hop_limit_distinct_count = _bounded_counter(record, "hop_limit_distinct_count", 256)
+    if (hop_limit_min is None) != (hop_limit_distinct_count == 0):
+        raise InvalidRecord("incomplete hop limit statistics")
+    return hop_limit_min, hop_limit_max, hop_limit_mode, hop_limit_distinct_count
+
+
+def _ip_id_statistics(record: Mapping[str, object]) -> tuple[int, int, int, int]:
+    ip_id_observed_count = _counter(record, "ip_id_observed_count")
+    ip_id_distinct_count = _bounded_counter(record, "ip_id_distinct_count", 64)
+    ip_id_monotonic_transitions = _counter(record, "ip_id_monotonic_transitions")
+    ip_id_transition_count = _counter(record, "ip_id_transition_count")
+    if (
+        ip_id_distinct_count > ip_id_observed_count
+        or ip_id_monotonic_transitions > ip_id_transition_count
+        or ip_id_transition_count > max(0, ip_id_observed_count - 1)
+    ):
+        raise InvalidRecord("inconsistent IP ID statistics")
+    return (
+        ip_id_observed_count,
+        ip_id_distinct_count,
+        ip_id_monotonic_transitions,
+        ip_id_transition_count,
+    )
+
+
 def _normalize(record: Mapping[str, object], networks: NetworkIndex) -> Observation:
     source = _address(record.get("source_ip"))
     destination = _address(record.get("destination_ip"))
@@ -402,30 +525,7 @@ def _normalize(record: Mapping[str, object], networks: NetworkIndex) -> Observat
         raise InvalidRecord("invalid direction or sensor")
     protocol = protocol_value.upper()
     direction = direction_value.upper()
-    source_internal = _internal(source, networks)
-    destination_internal = _internal(destination, networks)
-    if direction == "INBOUND" and destination_internal:
-        role, target, target_port, direction_source = (
-            "VICTIM_SIDE_INBOUND",
-            destination,
-            destination_port,
-            "OBSERVED",
-        )
-    elif direction == "OUTBOUND" and source_internal:
-        role, target, target_port, direction_source = (
-            "PARTICIPANT_SIDE_OUTBOUND",
-            destination,
-            destination_port,
-            "OBSERVED",
-        )
-    elif direction in {"UNKNOWN", "BIDIRECTIONAL"} and source_internal != destination_internal:
-        if source_internal:
-            role, target, target_port = "PARTICIPANT_SIDE_OUTBOUND", destination, destination_port
-        else:
-            role, target, target_port = "VICTIM_SIDE_INBOUND", destination, destination_port
-        direction_source = "INTERNAL_CIDR"
-    else:
-        raise InvalidRecord("ambiguous direction")
+    role, direction_source = _observed_role(direction, source, destination, networks)
 
     packets = _counter(record, "packet_count", 1)
     size_bytes = _counter(record, "total_bytes")
@@ -445,100 +545,28 @@ def _normalize(record: Mapping[str, object], networks: NetworkIndex) -> Observat
     flags = record.get("tcp_flags")
     flags_map = flags if isinstance(flags, Mapping) else {}
 
-    def flag_count(field: str, flag: str) -> int:
-        if field in record:
-            return _counter(record, field)
-        value = flags_map.get(flag, 0)
-        return packets if value in (1, True) else 0
-
     icmp_type = record.get("icmp_type")
     if icmp_type is not None and (
         isinstance(icmp_type, bool) or not isinstance(icmp_type, int) or not 0 <= icmp_type <= 255
     ):
         raise InvalidRecord("invalid ICMP type")
-    payload_count_value = record.get("transport_payload_packet_count")
-    if payload_count_value is not None:
-        payload_packets = _counter(record, "transport_payload_packet_count")
-        if payload_packets > packets:
-            raise InvalidRecord("transport payload packet count exceeds packet_count")
-        payload_visible = True
-    else:
-        payload_value = record.get("transport_payload_length")
-        payload_visible = payload_value is not None
-        payload_length = (
-            0 if payload_value is None else _counter(record, "transport_payload_length")
-        )
-        payload_packets = packets if payload_length > 0 else 0
+    payload_packets, payload_visible = _payload_observation(record, packets)
     timestamp = _when(record.get("timestamp"))
     try:
         timestamp + timedelta(seconds=float(duration_value))
     except (OverflowError, ValueError) as error:
         raise InvalidRecord("invalid observation interval") from error
-    syn_only = flag_count("tcp_syn_only_count", "syn") if protocol == "TCP" else 0
-    syn_ack = flag_count("tcp_syn_ack_count", "syn_ack") if protocol == "TCP" else 0
-    ack_only = flag_count("tcp_ack_only_count", "ack") if protocol == "TCP" else 0
-    rst = flag_count("tcp_rst_count", "rst") if protocol == "TCP" else 0
-    fin = flag_count("tcp_fin_count", "fin") if protocol == "TCP" else 0
-    if any(value > packets for value in (syn_only, syn_ack, ack_only, rst, fin)):
-        raise InvalidRecord("TCP counter exceeds packet_count")
-    if syn_only + syn_ack + ack_only + rst > packets:
-        raise InvalidRecord("mutually exclusive TCP counters exceed packet_count")
-    packet_sizes_value = record.get("packet_sizes", ())
-    if not isinstance(packet_sizes_value, list | tuple) or len(packet_sizes_value) > 32:
-        raise InvalidRecord("invalid packet sizes")
-    packet_sizes: list[int] = []
-    for value in packet_sizes_value:
-        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 65535:
-            raise InvalidRecord("invalid packet size")
-        packet_sizes.append(value)
-    payload_prefix_value = record.get("payload_prefix_hash")
-    if payload_prefix_value is not None and (
-        not isinstance(payload_prefix_value, str)
-        or len(payload_prefix_value) != 64
-        or any(character not in "0123456789abcdef" for character in payload_prefix_value)
-    ):
-        raise InvalidRecord("invalid payload prefix hash")
-
-    def bounded_counter(name: str, maximum: int) -> int:
-        value = _counter(record, name)
-        if value > maximum:
-            raise InvalidRecord(f"invalid {name}")
-        return value
-
-    hop_limit_min: int | None
-    hop_limit_max: int | None
-    hop_limit_mode: int | None
-    hop_values = tuple(
-        record.get(name) for name in ("hop_limit_min", "hop_limit_max", "hop_limit_mode")
+    syn_only, syn_ack, ack_only, rst, fin = (
+        _tcp_counts(record, flags_map, packets) if protocol == "TCP" else (0, 0, 0, 0, 0)
     )
-    if any(value is not None for value in hop_values):
-        if any(
-            isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 255
-            for value in hop_values
-        ):
-            raise InvalidRecord("invalid hop limit statistics")
-        hop_limit_min, hop_limit_max, hop_limit_mode = (
-            cast(int, hop_values[0]),
-            cast(int, hop_values[1]),
-            cast(int, hop_values[2]),
-        )
-        if not hop_limit_min <= hop_limit_mode <= hop_limit_max:
-            raise InvalidRecord("inconsistent hop limit statistics")
-    else:
-        hop_limit_min = hop_limit_max = hop_limit_mode = None
-    hop_limit_distinct_count = bounded_counter("hop_limit_distinct_count", 256)
-    if (hop_limit_min is None) != (hop_limit_distinct_count == 0):
-        raise InvalidRecord("incomplete hop limit statistics")
-    ip_id_observed_count = _counter(record, "ip_id_observed_count")
-    ip_id_distinct_count = bounded_counter("ip_id_distinct_count", 64)
-    ip_id_monotonic_transitions = _counter(record, "ip_id_monotonic_transitions")
-    ip_id_transition_count = _counter(record, "ip_id_transition_count")
-    if (
-        ip_id_distinct_count > ip_id_observed_count
-        or ip_id_monotonic_transitions > ip_id_transition_count
-        or ip_id_transition_count > max(0, ip_id_observed_count - 1)
-    ):
-        raise InvalidRecord("inconsistent IP ID statistics")
+    packet_sizes, payload_prefix_value = _packet_profile(record)
+    hop_limit_min, hop_limit_max, hop_limit_mode, hop_limit_distinct_count = _hop_statistics(record)
+    (
+        ip_id_observed_count,
+        ip_id_distinct_count,
+        ip_id_monotonic_transitions,
+        ip_id_transition_count,
+    ) = _ip_id_statistics(record)
     try:
         packet_evidence = validate_packet_evidence(
             record.get("ddos_packet_evidence"),
@@ -555,8 +583,8 @@ def _normalize(record: Mapping[str, object], networks: NetworkIndex) -> Observat
         sensor=str(sensor),
         timestamp=timestamp,
         source=source,
-        target=target,
-        target_port=target_port,
+        target=destination,
+        target_port=destination_port,
         source_port=source_port,
         protocol=protocol,
         role=role,
@@ -574,7 +602,7 @@ def _normalize(record: Mapping[str, object], networks: NetworkIndex) -> Observat
         payload_visible=payload_visible,
         response_visible=direction == "BIDIRECTIONAL" and record.get("tcp_flags_observed") is True,
         icmp_type=icmp_type,
-        packet_sizes=tuple(packet_sizes),
+        packet_sizes=packet_sizes,
         payload_prefix_hash=payload_prefix_value,
         hop_limit_min=hop_limit_min,
         hop_limit_max=hop_limit_max,
@@ -1207,25 +1235,7 @@ def _recommendations(codes: Iterable[str]) -> list[dict[str, object]]:
     return result
 
 
-def analyze_ddos_attack(
-    records: Iterable[Mapping[str, object]],
-    *,
-    internal_cidrs: Sequence[object] = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"),
-    parameters: Mapping[str, object] | None = None,
-    coverage_context: Mapping[str, object] | None = None,
-    normal_reference: dict[str, Any] | None = None,
-    _observe_packet: Callable[[Observation], None] | None = None,
-) -> dict[str, Any]:
-    """Classify bounded DDoS-shaped traffic and publish a deterministic report."""
-    policy = _validated_policy(parameters)
-    compiled_networks = _compile_networks(internal_cidrs)
-    bucket_seconds = int(_number(policy, "ddos_bucket_seconds"))
-    targets: dict[tuple[str, str, int | None, str], Target] = {}
-    packet_collector = PacketEvidenceCollector()
-    signature_sample = EvidenceSample()
-    target_heap: list[tuple[int, int, int, int, int, tuple[str, str, int | None, str]]] = []
-    reverse_syn_ack: dict[tuple[str, int | None], int] = {}
-    response_heap: list[tuple[int, int, int, tuple[str, int | None]]] = []
+def _coverage_warnings(coverage_context: Mapping[str, object] | None) -> set[str]:
     warnings: set[str] = set()
     context = dict(coverage_context or {})
     allowed_context = {
@@ -1256,106 +1266,152 @@ def analyze_ddos_attack(
             raise ValueError(f"invalid DDoS coverage field: {field_name}")
         if value:
             warnings.add(warning)
-    scanned = skipped = evaluated = incomplete = packet_total = byte_total = 0
+    return warnings
+
+
+_TargetKey = tuple[str, str, int | None, str]
+_ResponseKey = tuple[str, int | None]
+
+
+@dataclass
+class _AttackScan:
+    packet_collector: PacketEvidenceCollector
+    signature_sample: EvidenceSample
+    targets: dict[_TargetKey, Target] = field(default_factory=dict)
+    target_heap: list[tuple[int, int, int, int, int, _TargetKey]] = field(default_factory=list)
+    reverse_syn_ack: dict[_ResponseKey, int] = field(default_factory=dict)
+    response_heap: list[tuple[int, int, int, _ResponseKey]] = field(default_factory=list)
+    warnings: set[str] = field(default_factory=set)
+    scanned: int = 0
+    skipped: int = 0
+    evaluated: int = 0
+    incomplete: int = 0
+    packet_total: int = 0
+    byte_total: int = 0
     first_seen: datetime | None = None
     last_seen: datetime | None = None
-    coverage_warnings = set(warnings)
+
+    def mark_target_limit(self) -> None:
+        if "TARGET_LIMIT_REACHED" not in self.warnings:
+            self.incomplete += 1
+        self.warnings.add("TARGET_LIMIT_REACHED")
+
+    def add_response(self, row: Observation) -> None:
+        key = row.source, row.source_port
+        if key not in self.reverse_syn_ack:
+            if len(self.reverse_syn_ack) >= MAX_TARGETS:
+                largest = self.response_heap[0][3]
+                self.mark_target_limit()
+                if _response_rank(key) >= _response_rank(largest):
+                    return
+                self.reverse_syn_ack.pop(largest)
+                heapq.heapreplace(self.response_heap, _response_heap_entry(key))
+            else:
+                heapq.heappush(self.response_heap, _response_heap_entry(key))
+        self.reverse_syn_ack[key] = self.reverse_syn_ack.get(key, 0) + row.syn_ack
+
+    def add_target(self, row: Observation, bucket_seconds: int) -> None:
+        key = row.role, row.target, row.target_port, row.protocol
+        target = self.targets.get(key)
+        if target is None:
+            if len(self.targets) >= MAX_TARGETS:
+                self.mark_target_limit()
+                largest = self.target_heap[0][5]
+                if _target_rank(key) >= _target_rank(largest):
+                    return
+                self.targets.pop(largest)
+                heapq.heapreplace(self.target_heap, _target_heap_entry(key))
+            else:
+                heapq.heappush(self.target_heap, _target_heap_entry(key))
+            target = self.targets[key] = Target(*key)
+        self.packet_collector.add(key, row, target.axis_evidence)
+        omitted_records = _add_observation(target, row, bucket_seconds)
+        if omitted_records:
+            self.incomplete += omitted_records
+            self.warnings.add("BUCKET_LIMIT_REACHED")
+
+    def observe(self, entry: Mapping[str, object], row: Observation, bucket_seconds: int) -> None:
+        self.signature_sample.add(entry, packet_count=row.packets)
+        self.packet_total += row.packets
+        self.byte_total += row.size_bytes
+        self.first_seen = min(self.first_seen, row.timestamp) if self.first_seen else row.timestamp
+        row_end = row.timestamp + timedelta(seconds=row.duration)
+        self.last_seen = max(self.last_seen, row_end) if self.last_seen else row_end
+        if row.protocol == "TCP" and row.role == "PARTICIPANT_SIDE_OUTBOUND" and row.syn_ack > 0:
+            self.add_response(row)
+        self.add_target(row, bucket_seconds)
+
+    def discard(self, coverage_warnings: set[str], input_overflow: bool) -> None:
+        self.targets.clear()
+        self.reverse_syn_ack.clear()
+        self.target_heap.clear()
+        self.response_heap.clear()
+        self.skipped = self.evaluated = self.packet_total = self.byte_total = 0
+        self.incomplete = 1
+        self.first_seen = self.last_seen = None
+        self.warnings = coverage_warnings | {
+            "INPUT_RECORD_LIMIT_REACHED" if input_overflow else "INCOMPLETE_RECORDS"
+        }
+
+    def finish(self) -> None:
+        for target in self.targets.values():
+            response_key = (target.ip, target.port)
+            if target.role == "VICTIM_SIDE_INBOUND" and response_key in self.reverse_syn_ack:
+                target.response_visible = True
+                target.syn_ack += self.reverse_syn_ack[response_key]
+        self.packet_collector.finish(
+            self.targets, bool(self.warnings) or self.skipped > 0 or self.incomplete > 0
+        )
+
+
+def _scan_observations(
+    records: Iterable[Mapping[str, object]],
+    compiled_networks: NetworkIndex,
+    bucket_seconds: int,
+    coverage_context: Mapping[str, object] | None,
+    observe_packet: Callable[[Observation], None] | None,
+) -> _AttackScan:
+    scan = _AttackScan(PacketEvidenceCollector(), EvidenceSample())
+    coverage_warnings = _coverage_warnings(coverage_context)
+    scan.warnings.update(coverage_warnings)
     input_overflow = False
     numeric_overflow = False
     for entry in records:
-        scanned += 1
-        if scanned > MAX_SCANNED_RECORDS:
+        scan.scanned += 1
+        if scan.scanned > MAX_SCANNED_RECORDS:
             input_overflow = True
             break
         try:
             row = _normalize(entry, compiled_networks)
         except InvalidRecord as error:
-            skipped += 1
-            warnings.add(
+            scan.skipped += 1
+            scan.warnings.add(
                 "AMBIGUOUS_DIRECTION" if "ambiguous" in str(error) else "INCOMPLETE_RECORDS"
             )
             continue
         if numeric_overflow:
             continue
         if (
-            packet_total + row.packets > MAX_REPORT_INTEGER
-            or byte_total + row.size_bytes > MAX_REPORT_INTEGER
+            scan.packet_total + row.packets > MAX_REPORT_INTEGER
+            or scan.byte_total + row.size_bytes > MAX_REPORT_INTEGER
         ):
             numeric_overflow = True
             continue
-        evaluated += 1
-        if _observe_packet is not None:
-            _observe_packet(row)
-        signature_sample.add(entry, packet_count=row.packets)
-        packet_total += row.packets
-        byte_total += row.size_bytes
-        first_seen = min(first_seen, row.timestamp) if first_seen else row.timestamp
-        row_end = row.timestamp + timedelta(seconds=row.duration)
-        last_seen = max(last_seen, row_end) if last_seen else row_end
-        if row.protocol == "TCP" and row.role == "PARTICIPANT_SIDE_OUTBOUND" and row.syn_ack > 0:
-            candidate_response_key = (row.source, row.source_port)
-            response_key: tuple[str, int | None] | None = candidate_response_key
-            response_heap_inserted = False
-            if response_key not in reverse_syn_ack and len(reverse_syn_ack) >= MAX_TARGETS:
-                largest_response = response_heap[0][3]
-                response_rank = _response_rank(candidate_response_key)
-                largest_rank = _response_rank(largest_response)
-                if response_rank < largest_rank:
-                    reverse_syn_ack.pop(largest_response)
-                    heapq.heapreplace(response_heap, _response_heap_entry(candidate_response_key))
-                    response_heap_inserted = True
-                else:
-                    response_key = None
-                if "TARGET_LIMIT_REACHED" not in warnings:
-                    incomplete += 1
-                warnings.add("TARGET_LIMIT_REACHED")
-            if response_key is not None:
-                if (
-                    not response_heap_inserted
-                    and response_key not in reverse_syn_ack
-                    and len(reverse_syn_ack) < MAX_TARGETS
-                ):
-                    heapq.heappush(response_heap, _response_heap_entry(response_key))
-                reverse_syn_ack[response_key] = reverse_syn_ack.get(response_key, 0) + row.syn_ack
-        key = row.role, row.target, row.target_port, row.protocol
-        target = targets.get(key)
-        if target is None:
-            if len(targets) >= MAX_TARGETS:
-                if "TARGET_LIMIT_REACHED" not in warnings:
-                    incomplete += 1
-                warnings.add("TARGET_LIMIT_REACHED")
-                largest = target_heap[0][5]
-                if _target_rank(key) >= _target_rank(largest):
-                    continue
-                targets.pop(largest)
-                heapq.heapreplace(target_heap, _target_heap_entry(key))
-            else:
-                heapq.heappush(target_heap, _target_heap_entry(key))
-            target = targets[key] = Target(*key)
-        packet_collector.add(key, row, target.axis_evidence)
-        omitted_records = _add_observation(target, row, bucket_seconds)
-        if omitted_records:
-            incomplete += omitted_records
-            warnings.add("BUCKET_LIMIT_REACHED")
+        scan.evaluated += 1
+        if observe_packet is not None:
+            observe_packet(row)
+        scan.observe(entry, row, bucket_seconds)
 
     if input_overflow or numeric_overflow:
-        targets.clear()
-        reverse_syn_ack.clear()
-        target_heap.clear()
-        response_heap.clear()
-        skipped = evaluated = packet_total = byte_total = 0
-        incomplete = 1
-        first_seen = last_seen = None
-        warnings = coverage_warnings | {
-            "INPUT_RECORD_LIMIT_REACHED" if input_overflow else "INCOMPLETE_RECORDS"
-        }
+        scan.discard(coverage_warnings, input_overflow)
+    scan.finish()
+    return scan
 
-    for target in targets.values():
-        response_key = (target.ip, target.port)
-        if target.role == "VICTIM_SIDE_INBOUND" and response_key in reverse_syn_ack:
-            target.response_visible = True
-            target.syn_ack += reverse_syn_ack[response_key]
-    packet_collector.finish(targets, bool(warnings) or skipped > 0 or incomplete > 0)
+
+def _rank_findings(
+    scan: _AttackScan, policy: Mapping[str, object]
+) -> tuple[list[dict[str, Any]], int]:
+    targets, warnings = scan.targets, scan.warnings
     findings = [item for target in targets.values() if (item := _finding(target, policy))]
     for target in targets.values():
         if len(target.sources) < _number(
@@ -1379,19 +1435,26 @@ def analyze_ddos_attack(
     for item in findings:
         if "BASELINE_UNAVAILABLE" in item["uncertainty_codes"]:
             warnings.add("BASELINE_UNAVAILABLE")
-    short_sample = not targets or any(
+    return findings, total_findings
+
+
+def _sample_warnings(scan: _AttackScan) -> None:
+    short_sample = not scan.targets or any(
         target.record_count < MIN_TARGET_RECORDS
         or (
             target.first_seen is not None
             and target.last_seen is not None
             and (target.last_seen - target.first_seen).total_seconds() < 10
         )
-        for target in targets.values()
+        for target in scan.targets.values()
     )
     if short_sample:
-        warnings.add("SAMPLE_WINDOW_SHORT")
-    if any(len(target.sensors) > 1 for target in targets.values()):
-        warnings.add("DUPLICATE_CAPTURE_NOT_EXCLUDED")
+        scan.warnings.add("SAMPLE_WINDOW_SHORT")
+    if any(len(target.sensors) > 1 for target in scan.targets.values()):
+        scan.warnings.add("DUPLICATE_CAPTURE_NOT_EXCLUDED")
+
+
+def _report_coverage(scan: _AttackScan) -> tuple[bool, bool]:
     lower_bound_warnings = {
         "INPUT_RECORD_LIMIT_REACHED",
         "TARGET_LIMIT_REACHED",
@@ -1406,34 +1469,44 @@ def analyze_ddos_attack(
         "SENSOR_CAPTURE_QUALITY_UNAVAILABLE",
         "DUPLICATE_CAPTURE_NOT_EXCLUDED",
     }
-    counts_are_lower_bounds = bool(lower_bound_warnings & warnings) or skipped > 0 or incomplete > 0
-    coverage_complete = (
-        evaluated > 0 and skipped == 0 and incomplete == 0 and not coverage_qualifiers & warnings
+    counts_are_lower_bounds = (
+        bool(lower_bound_warnings & scan.warnings) or scan.skipped > 0 or scan.incomplete > 0
     )
-    evidence_limited = not coverage_complete
-    if evidence_limited:
-        for finding in findings:
-            finding["classification"]["evidence"]["coverage_limited"] = True
-            finding["classification"] = assess(finding["classification"]["evidence"])
-            if finding["classification"]["source_population"] != "BOTNET_LIKE_COORDINATION":
-                finding["uncertainty_codes"] = [
-                    code
-                    for code in finding["uncertainty_codes"]
-                    if code != "BOTNET_ATTRIBUTION_UNCONFIRMED"
-                ]
-            if finding["likelihood"] == "LIKELY":
-                finding["likelihood"] = "POSSIBLE"
-                finding["severity"] = (
-                    "HIGH" if finding["attack_type"] == "MULTI_VECTOR" else "MEDIUM"
-                )
-            finding["confidence"] = "low"
+    coverage_complete = (
+        scan.evaluated > 0
+        and scan.skipped == 0
+        and scan.incomplete == 0
+        and not coverage_qualifiers & scan.warnings
+    )
+    return coverage_complete, counts_are_lower_bounds
+
+
+def _limit_findings(findings: list[dict[str, Any]]) -> None:
+    for finding in findings:
+        finding["classification"]["evidence"]["coverage_limited"] = True
+        finding["classification"] = assess(finding["classification"]["evidence"])
+        if finding["classification"]["source_population"] != "BOTNET_LIKE_COORDINATION":
+            finding["uncertainty_codes"] = [
+                code
+                for code in finding["uncertainty_codes"]
+                if code != "BOTNET_ATTRIBUTION_UNCONFIRMED"
+            ]
+        if finding["likelihood"] == "LIKELY":
+            finding["likelihood"] = "POSSIBLE"
+            finding["severity"] = "HIGH" if finding["attack_type"] == "MULTI_VECTOR" else "MEDIUM"
+        finding["confidence"] = "low"
+
+
+def _verdict(
+    findings: list[dict[str, Any]], coverage_complete: bool, warnings: set[str]
+) -> tuple[str, str]:
     if any(item["likelihood"] == "LIKELY" for item in findings):
         verdict, confidence = "attack_likely", "high"
     elif findings:
         verdict = "suspicious_traffic"
         confidence = (
             "low"
-            if evidence_limited or all(item["confidence"] == "low" for item in findings)
+            if not coverage_complete or all(item["confidence"] == "low" for item in findings)
             else "medium"
         )
     elif (
@@ -1444,7 +1517,32 @@ def analyze_ddos_attack(
         verdict, confidence = "no_clear_attack", "low"
     else:
         verdict, confidence = "insufficient_evidence", "unknown"
-    attach_evaluations(findings, signature_sample, normal_reference)
+    return verdict, confidence
+
+
+def analyze_ddos_attack(
+    records: Iterable[Mapping[str, object]],
+    *,
+    internal_cidrs: Sequence[object] = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"),
+    parameters: Mapping[str, object] | None = None,
+    coverage_context: Mapping[str, object] | None = None,
+    normal_reference: dict[str, Any] | None = None,
+    _observe_packet: Callable[[Observation], None] | None = None,
+) -> dict[str, Any]:
+    """Classify bounded DDoS-shaped traffic and publish a deterministic report."""
+    policy = _validated_policy(parameters)
+    compiled_networks = _compile_networks(internal_cidrs)
+    bucket_seconds = int(_number(policy, "ddos_bucket_seconds"))
+    scan = _scan_observations(
+        records, compiled_networks, bucket_seconds, coverage_context, _observe_packet
+    )
+    findings, total_findings = _rank_findings(scan, policy)
+    _sample_warnings(scan)
+    coverage_complete, counts_are_lower_bounds = _report_coverage(scan)
+    if not coverage_complete:
+        _limit_findings(findings)
+    verdict, confidence = _verdict(findings, coverage_complete, scan.warnings)
+    attach_evaluations(findings, scan.signature_sample, normal_reference)
     primary = findings[0] if findings else None
     codes = [code for item in findings for code in item["recommendation_codes"]]
     return {
@@ -1457,17 +1555,17 @@ def analyze_ddos_attack(
         "confidence": confidence,
         "primary_finding_id": primary["id"] if primary else None,
         "summary": {
-            "scanned_records": scanned,
-            "evaluated_records": evaluated,
-            "skipped_records": skipped,
-            "incomplete_records": incomplete,
-            "target_count": len(targets),
+            "scanned_records": scan.scanned,
+            "evaluated_records": scan.evaluated,
+            "skipped_records": scan.skipped,
+            "incomplete_records": scan.incomplete,
+            "target_count": len(scan.targets),
             "finding_count": total_findings,
             "displayed_finding_count": len(findings),
-            "packet_count": packet_total,
-            "byte_count": byte_total,
-            "first_seen": first_seen.isoformat() if first_seen else None,
-            "last_seen": last_seen.isoformat() if last_seen else None,
+            "packet_count": scan.packet_total,
+            "byte_count": scan.byte_total,
+            "first_seen": scan.first_seen.isoformat() if scan.first_seen else None,
+            "last_seen": scan.last_seen.isoformat() if scan.last_seen else None,
             "coverage_complete": coverage_complete,
             "counts_are_lower_bounds": counts_are_lower_bounds,
             "truncated": total_findings > len(findings) or counts_are_lower_bounds,
@@ -1476,7 +1574,7 @@ def analyze_ddos_attack(
         },
         "findings": findings,
         "recommendations": _recommendations(codes),
-        "warnings": sorted(warnings),
+        "warnings": sorted(scan.warnings),
         "limitations": [
             "NO_FINDING_DOES_NOT_PROVE_HEALTH",
             "OBSERVED_SOURCES_ARE_NOT_CONFIRMED_ATTACKERS",

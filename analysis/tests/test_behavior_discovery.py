@@ -551,3 +551,23 @@ def test_tied_different_syn_sequences_do_not_make_suppression_input_order_depend
     ]
     rows = [*ctx.flows, *retry]
     assert discover(context(rows)) == discover(context(list(reversed(rows))))
+
+
+def test_tied_scores_keep_lexical_peer_order_and_clock_penalty_last() -> None:
+    other = "203.0.113.3"
+    rows = population() + stream(other, unusual=True) + stream(OUTLIER, unusual=True)
+    ctx = context(rows, clock_offsets_ms={"s1": 3000.0})
+    result = discover(ctx)
+
+    assert result == discover(replace(ctx, flows=list(reversed(rows))))
+    assert result.warnings == ("CAPTURE_CLOCK_UNCERTAINTY",)
+    assert [(c.candidate_ip, c.anomaly_score) for c in result.candidates] == [
+        (OUTLIER, 31.208),
+        (other, 31.208),
+    ]
+    for candidate in result.candidates:
+        assert [(factor.name, factor.points) for factor in candidate.factors] == [
+            ("RELATIVE_RECURRENCE", 21.375),
+            ("RELATIVE_RECORD_SIZE_STABILITY", 19.833),
+            ("CAPTURE_CLOCK_UNCERTAINTY", -10.0),
+        ]

@@ -1095,3 +1095,45 @@ def test_external_capture_coverage_qualifiers_forbid_no_clear_verdict() -> None:
     assert clock_qualified["summary"]["coverage_complete"] is False
     assert clock_qualified["summary"]["counts_are_lower_bounds"] is False
     assert "SENSOR_CLOCK_SKEW" in clock_qualified["warnings"]
+
+
+@pytest.mark.parametrize(
+    ("changes", "first_error"),
+    [
+        ({"direction": "OUTBOUND", "duration_seconds": -1}, "ambiguous direction"),
+        ({"icmp_type": True, "timestamp": None}, "invalid ICMP type"),
+        (
+            {"transport_payload_packet_count": 2, "timestamp": None},
+            "transport payload packet count exceeds packet_count",
+        ),
+        ({"timestamp": None, "tcp_syn_only_count": 2}, "invalid timestamp"),
+        ({"tcp_syn_only_count": 2, "packet_sizes": None}, "TCP counter exceeds packet_count"),
+        ({"hop_limit_min": 1, "ip_id_distinct_count": 1}, "invalid hop limit statistics"),
+        ({"ip_id_distinct_count": 1, "ddos_packet_evidence": {}}, "inconsistent IP ID statistics"),
+    ],
+)
+def test_record_rejection_keeps_first_error(changes: dict[str, object], first_error: str) -> None:
+    from c2hunter_analysis.ddos_attack import InvalidRecord, _compile_networks, _normalize
+
+    row = record(0, "198.51.100.1") | changes
+    with pytest.raises(InvalidRecord) as caught:
+        _normalize(row, _compile_networks(["10.0.0.0/8"]))
+    assert str(caught.value) == first_error
+
+
+@pytest.mark.parametrize(
+    ("changes", "first_error"),
+    [
+        ({"extra": None, "sample_count": True}, "invalid DDoS axis evidence keys"),
+        ({"sample_count": True, "coverage_limited": None}, "invalid DDoS axis counter"),
+        ({"coverage_limited": None, "window_seconds": 0}, "invalid DDoS observation presence"),
+        ({"window_seconds": 0, "response_samples": 1}, "invalid coordination window"),
+        ({"response_samples": 1}, "inconsistent DDoS axis evidence"),
+    ],
+)
+def test_axis_rejection_keeps_first_error(changes: dict[str, object], first_error: str) -> None:
+    from c2hunter_analysis.ddos_evidence import assess, empty_evidence
+
+    with pytest.raises(ValueError) as caught:
+        assess(empty_evidence() | changes)
+    assert str(caught.value) == first_error

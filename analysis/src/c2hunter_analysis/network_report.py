@@ -429,6 +429,49 @@ def _details(
     return issues, len(groups), len(detailed), coverage
 
 
+def _record_syn(
+    record: Record, flow: Flow, direction: int, dest: EndpointKey, time: float, seq: int
+) -> None:
+    identity = direction, seq
+    if identity in flow.syn:
+        flow.observe("syn_retransmissions", dest, time, record)
+        flow.syn[identity] = flow.syn[identity][0], True
+    else:
+        flow.clear_tcp()
+        flow.epoch_syn = [None, None]
+        flow.syn[identity] = time, False
+    if _syn_only(record):
+        flow.epoch_syn[direction] = seq
+
+
+def _track_segment(flow: Flow, own: TCPDirection, data_key: DataKey, time: float) -> bool:
+    """Record a new segment and report whether its sequence position is usable."""
+    seq, length, _ = data_key
+    flow.reserve()
+    position = own.sequence.observe(seq, length)
+    # Conservative O(1) Karn guard: sequence regression, overlap,
+    # reuse and wrap poison this direction until the epoch resets.
+    own.rtt_ambiguous |= position is None or position < own.highest_end or seq + length >= 2**32
+    own.seen.add(data_key)
+    if position is None:
+        return False
+    own.highest_end = max(own.highest_end, position + length)
+    own.sent_times[data_key] = time
+    own.outstanding.add(data_key)
+    heappush(own.starts, (-position, data_key))
+    heappush(own.ends, (position + length, data_key))
+    return True
+
+
+def _observe_control_sequence(
+    own: TCPDirection, flags: Mapping[str, object], seq: int, length: int
+) -> None:
+    if flags.get("syn") and not flags.get("rst"):
+        own.sequence.observe((seq + 1) % 2**32, length)
+    if flags.get("fin") and not flags.get("syn") and not flags.get("rst"):
+        own.sequence.observe(seq, length + 1)
+
+
 def _scan_tcp(record: Record, flow: Flow, direction: int, key: FlowKey, time: float) -> None:
     flags = record.get("tcp_flags")
     seq, ack = record.get("tcp_sequence"), record.get("tcp_acknowledgment")
@@ -436,16 +479,7 @@ def _scan_tcp(record: Record, flow: Flow, direction: int, key: FlowKey, time: fl
         return
     source, dest = (key[3], key[4]) if direction == 0 else (key[4], key[3])
     if flags.get("syn") and not flags.get("ack") and not flags.get("rst"):
-        identity = direction, seq
-        if identity in flow.syn:
-            flow.observe("syn_retransmissions", dest, time, record)
-            flow.syn[identity] = flow.syn[identity][0], True
-        else:
-            flow.clear_tcp()
-            flow.epoch_syn = [None, None]
-            flow.syn[identity] = time, False
-        if _syn_only(record):
-            flow.epoch_syn[direction] = seq
+        _record_syn(record, flow, direction, dest, time, seq)
     if flags.get("ack") and (flags.get("syn") or flags.get("rst")):
         match = flow.syn.pop((1 - direction, (ack - 1) % 2**32), None)
         if match is not None:
@@ -461,10 +495,7 @@ def _scan_tcp(record: Record, flow: Flow, direction: int, key: FlowKey, time: fl
     )
     control = any(flags.get(f) for f in ("syn", "fin", "rst", "urg"))
     if type(length) is int and type(window) is int:
-        if flags.get("syn") and not flags.get("rst"):
-            own.sequence.observe((seq + 1) % 2**32, length)
-        if flags.get("fin") and not flags.get("syn") and not flags.get("rst"):
-            own.sequence.observe(seq, length + 1)
+        _observe_control_sequence(own, flags, seq, length)
         if flags.get("ack") and not any(flags.get(f) for f in ("rst", "urg")):
             outstanding = reverse.acknowledge(ack, time, flow.measurements, sample=not control)
             signature = seq, ack, window
@@ -484,22 +515,8 @@ def _scan_tcp(record: Record, flow: Flow, direction: int, key: FlowKey, time: fl
             if data_key in own.seen:
                 own.rtt_ambiguous = True
                 flow.observe("data_retransmissions", dest, time, record)
-            else:
-                flow.reserve()
-                position = own.sequence.observe(seq, length)
-                # Conservative O(1) Karn guard: sequence regression, overlap,
-                # reuse and wrap poison this direction until the epoch resets.
-                own.rtt_ambiguous |= (
-                    position is None or position < own.highest_end or seq + length >= 2**32
-                )
-                own.seen.add(data_key)
-                if position is None:
-                    return
-                own.highest_end = max(own.highest_end, position + length)
-                own.sent_times[data_key] = time
-                own.outstanding.add(data_key)
-                heappush(own.starts, (-position, data_key))
-                heappush(own.ends, (position + length, data_key))
+            elif not _track_segment(flow, own, data_key, time):
+                return
     closed = type(length) is int and flow.closure.observe(
         direction, seq, ack, length, fin=bool(flags.get("fin")), ack=bool(flags.get("ack"))
     )
@@ -595,6 +612,185 @@ def _complete(record: Record, protocol: str) -> bool:
     return protocol in {"TCP", "UDP", "ICMP", "ICMPV6"}
 
 
+def _scan_udp(record: Record, flow: Flow, direction: int, key: FlowKey, time: float) -> None:
+    length, digest = record.get("transport_payload_length"), record.get("payload_hash")
+    if type(length) is int and isinstance(digest, str) and digest:
+        identity = direction, length, digest
+        if identity in flow.udp:
+            flow.observe(
+                "udp_duplicate_candidates",
+                key[4] if direction == 0 else key[3],
+                time,
+                record,
+            )
+        else:
+            try:
+                flow.reserve()
+                flow.udp.add(identity)
+            except TrackingLimit:
+                flow.limited = True
+
+
+def _resume_tracking(record: Record, flow: Flow, direction: int, protocol: str, idle: bool) -> bool:
+    if flow.limited:
+        anchor = flow.epoch_syn[direction]
+        changed_syn = (
+            protocol == "TCP"
+            and _syn_only(record)
+            and anchor is not None
+            and record.get("tcp_sequence") != anchor
+        )
+        if idle or changed_syn:
+            flow.clear_correlations()
+            flow.epoch_syn = [None, None]
+            flow.limited = False
+        else:
+            return False
+    if idle:
+        flow.clear_correlations()
+        flow.epoch_syn = [None, None]
+        for measurement in flow.measurements.directions:
+            measurement.last_time = None
+            measurement.ttl_last = None
+    return True
+
+
+@dataclass(slots=True)
+class _ReportScan:
+    budget: Budget
+    flows: dict[FlowKey, Flow] = field(default_factory=dict)
+    quoted: dict[tuple[FlowKey, FlowKey], Flow] = field(default_factory=dict)
+    warnings: set[str] = field(default_factory=set)
+    scanned: int = 0
+    skipped: int = 0
+    incomplete: int = 0
+    evaluated: int = 0
+    limited: int = 0
+
+    def gap(self, flow: Flow, reason: str) -> None:
+        self.incomplete += 1
+        self.limited += int(flow.limited)
+        self.warnings.add(reason)
+        flow.measurements.gap(reason)
+        flow.clear_correlations()
+
+    def prepare_flow(
+        self, record: Record, key: FlowKey, direction: int, time: float
+    ) -> Flow | None:
+        flow = self.flows.get(key)
+        if flow is None:
+            if len(self.flows) >= MAX_TRACKED_FLOWS:
+                self.incomplete += 1
+                self.limited += 1
+                self.warnings.add("FLOW_TRACKING_LIMIT_REACHED")
+                return None
+            flow = self.flows[key] = Flow(self.budget)
+        flow.directions.add(direction)
+        idle = flow.last_time is not None and time - flow.last_time > 60
+        if flow.last_time is not None and time < flow.last_time:
+            flow.clock_invalid = True
+        else:
+            flow.last_time = time
+        if not _complete(record, key[2]):
+            self.gap(flow, "INCOMPLETE_PACKET_EVIDENCE")
+            return None
+        if flow.clock_invalid:
+            self.gap(flow, "NON_MONOTONIC_TIMESTAMPS")
+            return None
+        if not _resume_tracking(record, flow, direction, key[2], idle):
+            self.incomplete += 1
+            self.limited += 1
+            return None
+        return flow
+
+    def omit(self, reason: str, count: int = 1) -> None:
+        self.evaluated -= count
+        self.incomplete += count
+        self.limited += count
+        self.warnings.add(reason)
+
+    def observe_icmp(
+        self, record: Record, flow: Flow, direction: int, key: FlowKey, time: float
+    ) -> bool:
+        quote = record.get("icmp_quoted_flow")
+        target, peer = flow, key[3] if direction == 0 else key[4]
+        if isinstance(quote, Mapping):
+            try:
+                qa = _endpoint(quote.get("source_ip"), quote.get("source_port"))
+                qb = _endpoint(quote.get("destination_ip"), quote.get("destination_port"))
+                a, b = sorted((qa, qb), key=lambda e: (e[0], -1 if e[1] is None else e[1]))
+                protocol = quote.get("protocol")
+                if (
+                    isinstance(protocol, str)
+                    and len(protocol) <= 6
+                    and protocol.upper() in {"TCP", "UDP", "ICMP", "ICMPV6"}
+                ):
+                    quoted_key = (key[0], key[1], protocol.upper(), a, b), key
+                    pending_flow = self.quoted.get(quoted_key)
+                    if pending_flow is None:
+                        if len(self.quoted) >= MAX_PENDING_QUOTES:
+                            self.omit("ICMP_QUOTE_LIMIT_REACHED")
+                            return False
+                        pending_flow = self.quoted[quoted_key] = Flow(self.budget)
+                    target = pending_flow
+                    peer = qb
+                else:
+                    raise ValueError("invalid quoted protocol")
+            except (TypeError, ValueError):
+                self.warnings.add("INCOMPLETE_ICMP_QUOTE")
+        target.observe("icmp_errors", peer, time, record)
+        return True
+
+    def add(self, record: Record) -> None:
+        self.scanned += 1
+        try:
+            key, direction, time = _identity(record)
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
+            self.skipped += 1
+            self.warnings.add("INCOMPLETE_RECORDS")
+            return
+        flow = self.prepare_flow(record, key, direction, time)
+        if flow is None:
+            return
+        self.evaluated += 1
+        flow.measurements.directions[direction].add(time, record.get("ip_ttl"))
+        if key[2] == "TCP":
+            try:
+                _scan_tcp(record, flow, direction, key, time)
+            except TrackingLimit:
+                flow.limited = True
+        elif key[2] == "UDP":
+            _scan_udp(record, flow, direction, key, time)
+        elif key[2] in {"ICMP", "ICMPV6"} and record.get("icmp_error"):
+            if not self.observe_icmp(record, flow, direction, key, time):
+                return
+        if flow.limited:
+            flow.measurements.gap("CORRELATION_LIMIT_REACHED")
+            flow.clear_correlations()
+            self.omit("CORRELATION_LIMIT_REACHED")
+
+    def resolve_quotes(self) -> None:
+        # Resolve quotes after identification so report scope never depends on whether
+        # the quoted transport flow preceded the ICMP record. Each error counted once.
+        for (target_key, origin_key), pending in self.quoted.items():
+            target = self.flows.get(target_key, self.flows[origin_key])
+            for observation_key, observation in pending.observations.items():
+                previous = target.observations.get(observation_key)
+                if previous is None:
+                    if len(target.observations) >= MAX_FLOW_OBSERVATIONS:
+                        self.omit("OBSERVATION_LIMIT_REACHED", observation.count)
+                        self.budget.icmp.release(observation.icmp_samples)
+                        continue
+                    target.observations[observation_key] = observation
+                else:
+                    previous.count += observation.count
+                    previous.first = min(previous.first, observation.first)
+                    previous.last = max(previous.last, observation.last)
+                    self.budget.icmp.merge(previous.icmp_samples, observation.icmp_samples)
+            pending.observations.clear()
+        self.quoted.clear()
+
+
 def analyze_network_report(
     records: Iterable[Record], *, max_issues: int = 20, max_examples: int = 3
 ) -> Report:
@@ -603,158 +799,14 @@ def analyze_network_report(
         raise ValueError("max_issues must be between 1 and 100")
     if type(max_examples) is not int or not 1 <= max_examples <= 10:
         raise ValueError("max_examples must be between 1 and 10")
-    flows: dict[FlowKey, Flow] = {}
-    quoted: dict[tuple[FlowKey, FlowKey], Flow] = {}
-    budget = Budget()
-    scanned = skipped = incomplete = evaluated = 0
-    limited = 0
-    warnings: set[str] = set()
+    scan = _ReportScan(Budget())
     for record in records:
-        scanned += 1
-        try:
-            key, direction, time = _identity(record)
-        except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
-            skipped += 1
-            warnings.add("INCOMPLETE_RECORDS")
-            continue
-        flow = flows.get(key)
-        if flow is None:
-            if len(flows) >= MAX_TRACKED_FLOWS:
-                incomplete += 1
-                limited += 1
-                warnings.add("FLOW_TRACKING_LIMIT_REACHED")
-                continue
-            flow = flows[key] = Flow(budget)
-        flow.directions.add(direction)
-        idle = flow.last_time is not None and time - flow.last_time > 60
-        if flow.last_time is not None and time < flow.last_time:
-            flow.clock_invalid = True
-        else:
-            flow.last_time = time
-        if not _complete(record, key[2]):
-            incomplete += 1
-            limited += int(flow.limited)
-            warnings.add("INCOMPLETE_PACKET_EVIDENCE")
-            flow.measurements.gap("INCOMPLETE_PACKET_EVIDENCE")
-            flow.clear_correlations()
-            continue
-        if flow.clock_invalid:
-            incomplete += 1
-            limited += int(flow.limited)
-            warnings.add("NON_MONOTONIC_TIMESTAMPS")
-            flow.measurements.gap("NON_MONOTONIC_TIMESTAMPS")
-            flow.clear_correlations()
-            continue
-        if flow.limited:
-            anchor = flow.epoch_syn[direction]
-            changed_syn = (
-                key[2] == "TCP"
-                and _syn_only(record)
-                and anchor is not None
-                and record.get("tcp_sequence") != anchor
-            )
-            if idle or changed_syn:
-                flow.clear_correlations()
-                flow.epoch_syn = [None, None]
-                flow.limited = False
-            else:
-                incomplete += 1
-                limited += 1
-                continue
-        if idle:
-            flow.clear_correlations()
-            flow.epoch_syn = [None, None]
-            for measurement in flow.measurements.directions:
-                measurement.last_time = None
-                measurement.ttl_last = None
-        evaluated += 1
-        flow.measurements.directions[direction].add(time, record.get("ip_ttl"))
-        if key[2] == "TCP":
-            try:
-                _scan_tcp(record, flow, direction, key, time)
-            except TrackingLimit:
-                flow.limited = True
-        elif key[2] == "UDP":
-            length, digest = record.get("transport_payload_length"), record.get("payload_hash")
-            if type(length) is int and isinstance(digest, str) and digest:
-                identity = direction, length, digest
-                if identity in flow.udp:
-                    flow.observe(
-                        "udp_duplicate_candidates",
-                        key[4] if direction == 0 else key[3],
-                        time,
-                        record,
-                    )
-                else:
-                    try:
-                        flow.reserve()
-                        flow.udp.add(identity)
-                    except TrackingLimit:
-                        flow.limited = True
-        elif key[2] in {"ICMP", "ICMPV6"} and record.get("icmp_error"):
-            quote = record.get("icmp_quoted_flow")
-            target, peer = flow, key[3] if direction == 0 else key[4]
-            if isinstance(quote, Mapping):
-                try:
-                    qa = _endpoint(quote.get("source_ip"), quote.get("source_port"))
-                    qb = _endpoint(quote.get("destination_ip"), quote.get("destination_port"))
-                    a, b = sorted((qa, qb), key=lambda e: (e[0], -1 if e[1] is None else e[1]))
-                    protocol = quote.get("protocol")
-                    if (
-                        isinstance(protocol, str)
-                        and len(protocol) <= 6
-                        and protocol.upper() in {"TCP", "UDP", "ICMP", "ICMPV6"}
-                    ):
-                        quoted_key = (key[0], key[1], protocol.upper(), a, b), key
-                        pending_flow = quoted.get(quoted_key)
-                        if pending_flow is None:
-                            if len(quoted) >= MAX_PENDING_QUOTES:
-                                evaluated -= 1
-                                incomplete += 1
-                                limited += 1
-                                warnings.add("ICMP_QUOTE_LIMIT_REACHED")
-                                continue
-                            pending_flow = quoted[quoted_key] = Flow(budget)
-                        target = pending_flow
-                        peer = qb
-                    else:
-                        raise ValueError("invalid quoted protocol")
-                except (TypeError, ValueError):
-                    warnings.add("INCOMPLETE_ICMP_QUOTE")
-            target.observe("icmp_errors", peer, time, record)
-        if flow.limited:
-            flow.measurements.gap("CORRELATION_LIMIT_REACHED")
-            flow.clear_correlations()
-            evaluated -= 1
-            incomplete += 1
-            limited += 1
-            warnings.add("CORRELATION_LIMIT_REACHED")
-    # Resolve quotes after identification so report scope never depends on whether
-    # the quoted transport flow preceded the ICMP record. Each error counted once.
-    for (target_key, origin_key), pending in quoted.items():
-        target = flows.get(target_key, flows[origin_key])
-        for observation_key, observation in pending.observations.items():
-            previous = target.observations.get(observation_key)
-            if previous is None:
-                if len(target.observations) >= MAX_FLOW_OBSERVATIONS:
-                    evaluated -= observation.count
-                    incomplete += observation.count
-                    limited += observation.count
-                    warnings.add("OBSERVATION_LIMIT_REACHED")
-                    budget.icmp.release(observation.icmp_samples)
-                    continue
-                target.observations[observation_key] = observation
-            else:
-                previous.count += observation.count
-                previous.first = min(previous.first, observation.first)
-                previous.last = max(previous.last, observation.last)
-                budget.icmp.merge(previous.icmp_samples, observation.icmp_samples)
-        pending.observations.clear()
-    quoted.clear()
-    if any(len(f.directions) < 2 for f in flows.values()):
-        warnings.add("ONE_DIRECTION_OBSERVED")
-    complete = bool(evaluated) and not warnings
-    issues, total, detailed, family_coverage = _details(flows, max_issues, max_examples)
+        scan.add(record)
+    scan.resolve_quotes()
+    if any(len(f.directions) < 2 for f in scan.flows.values()):
+        scan.warnings.add("ONE_DIRECTION_OBSERVED")
+    complete = bool(scan.evaluated) and not scan.warnings
+    issues, total, detailed, family_coverage = _details(scan.flows, max_issues, max_examples)
     verdict: Verdict = (
         "anomaly_observed" if total else "no_clear_anomaly" if complete else "insufficient_evidence"
     )
@@ -775,24 +827,24 @@ def analyze_network_report(
             "verdict": verdict,
             "suspected_cause": issues[0]["suspected_cause"] if issues else None,
             "narrative": narrative,
-            "scanned_records": scanned,
-            "skipped_records": skipped,
-            "evaluated_records": evaluated,
-            "incomplete_records": incomplete,
-            "tracking_limited_records": limited,
-            "counts_are_lower_bounds": bool(limited),
-            "flow_count": len(flows),
-            "suspect_flow_count": sum(bool(f.observations) for f in flows.values()),
+            "scanned_records": scan.scanned,
+            "skipped_records": scan.skipped,
+            "evaluated_records": scan.evaluated,
+            "incomplete_records": scan.incomplete,
+            "tracking_limited_records": scan.limited,
+            "counts_are_lower_bounds": bool(scan.limited),
+            "flow_count": len(scan.flows),
+            "suspect_flow_count": sum(bool(f.observations) for f in scan.flows.values()),
             "detailed_flow_count": detailed,
             "issue_count": total,
             "displayed_issue_count": len(issues),
             "omitted_issue_count": total - len(issues),
             "coverage_complete": complete,
-            "truncated": total > len(issues) or bool(limited),
+            "truncated": total > len(issues) or bool(scan.limited),
         },
         "issues": issues,
         "flows": [],
-        "warnings": sorted(warnings),
+        "warnings": sorted(scan.warnings),
         "limitations": [
             "Single-vantage observations do not prove loss, asymmetric routing or root cause.",
             "Duplicate capture can mimic TCP retransmissions and UDP duplicate candidates.",

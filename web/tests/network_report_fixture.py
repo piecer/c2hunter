@@ -279,27 +279,35 @@ if __name__ == "__main__":
         from c2hunter_analysis.network_coverage import SOURCE_WARNINGS
 
         tree = ast.parse(Path(network_report.__file__).read_text())
-        warning_codes = sorted(
-            {
-                node.args[0].value
-                for node in ast.walk(tree)
-                if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "add"
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "warnings"
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-            }
-        )
+        # _ReportScan.gap(flow, reason) and omit(reason, count) forward the
+        # reason to self.warnings.add. Measurement-only gaps are not warnings.
+        warning_args = {
+            "warnings.add": 0,
+            "self.warnings.add": 0,
+            "scan.warnings.add": 0,
+            "self.gap": 1,
+            "self.omit": 0,
+        }
+        warning_codes = set(SOURCE_WARNINGS)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            target = ast.unparse(node.func)
+            if target not in warning_args:
+                continue
+            code = node.args[warning_args[target]]
+            if target == "self.warnings.add" and isinstance(code, ast.Name) and code.id == "reason":
+                continue
+            if not isinstance(code, ast.Constant) or not isinstance(code.value, str):
+                raise ValueError(f"unresolved report warning at line {node.lineno}")
+            warning_codes.add(code.value)
         print(
             json.dumps(
                 {
                     "diagnostics": network_report._DIAGNOSTICS,
                     "patterns": sorted(network_report._TITLES),
                     "facts": network_report._FACT_FIELDS,
-                    "warnings": sorted(set(warning_codes) | set(SOURCE_WARNINGS)),
+                    "warnings": sorted(warning_codes),
                 },
                 sort_keys=True,
             )
