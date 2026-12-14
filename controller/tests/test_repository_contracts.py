@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -286,6 +287,67 @@ def test_explicit_audit_appends_detached_events(adapter):
     adapter.append_audit_event("review", "item", {"changes": ["first"]})
     adapter.append_audit_event("publish", "other", {})
     assert audit_rows(adapter) == [event, event, ("publish", "other", {})]
+
+
+@pytest.mark.parametrize("adapter", ["postgres"], indirect=True)
+def test_postgres_pcap_cleanup_claims_only_unreferenced_objects(adapter):
+    import psycopg
+
+    now = datetime(2026, 8, 24, tzinfo=UTC)
+    cutoff = now - timedelta(seconds=60)
+    with psycopg.connect(adapter.database_url, autocommit=True) as control:
+        control.execute(
+            "INSERT INTO pcap_export_jobs (export_id,principal_scope,request_fingerprint,"
+            "coalesce_fingerprint,parent_job_id,source_job_id,source_generation,status,"
+            "attempt,lease_token,queued_at,data) VALUES "
+            "('live','user','a','a','job','src','v','RUNNING',1,'current',%s,'{}'),"
+            "('done','user','b','b','job','src','v','COMPLETED',1,NULL,%s,%s)",
+            (cutoff, cutoff, json.dumps({"object_key": "published"})),
+        )
+        control.execute(
+            "INSERT INTO pcap_capture_source_versions (source_kind,source_id,object_key,"
+            "source_version_id,source_size_bytes,source_sha256,updated_at) "
+            "VALUES ('PCAP_UPLOAD','src','capture','v',1,%s,%s)",
+            ("a" * 64, now),
+        )
+        # Protected rows sort first, so filtering after LIMIT would lose eligible work.
+        for key, state, created, lease in [
+            ("active", "UPLOADING", cutoff, "current"),
+            ("capture", "DELETING", cutoff, None),
+            ("fresh", "UPLOADING", now, "old"),
+            ("published", "READY", cutoff, None),
+            ("ready", "READY", now, None),
+            ("stale", "UPLOADING", cutoff, "old"),
+        ]:
+            data = {
+                "object_key": key,
+                "state": state,
+                "created_at": created.isoformat(),
+                "export_id": "live",
+                "attempt": 1,
+                "lease_token": lease,
+            }
+            control.execute(
+                "INSERT INTO controller_objects(kind,id,data) VALUES ('pcap_export_cleanup',%s,%s)",
+                (key, json.dumps(data)),
+            )
+
+        states = "SELECT id,data->>'state' FROM controller_objects WHERE kind='pcap_export_cleanup'"
+        deleted = []
+
+        def delete(key):
+            deleted.append((key, dict(control.execute(states))[key]))
+
+        adapter.blob_store.delete = delete
+        removed = adapter.cleanup_pcap_export_orphans(now=now, max_age_seconds=60, limit=2)
+        assert removed == ["ready", "stale"]
+        assert deleted == [("ready", "DELETING"), ("stale", "DELETING")]
+        assert dict(control.execute(states)) == {
+            "active": "UPLOADING",
+            "capture": "DELETING",
+            "fresh": "UPLOADING",
+            "published": "READY",
+        }
 
 
 def test_sqlite_delete_rollback_and_reuse(tmp_path):
