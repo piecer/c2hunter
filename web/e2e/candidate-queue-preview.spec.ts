@@ -32,6 +32,35 @@ async function geometry(page: Page) {
   return page.evaluate(() => ({ nodes: document.querySelectorAll('*').length, document: document.documentElement.scrollWidth, body: document.body.scrollWidth, width: innerWidth }));
 }
 
+for (const scope of ['global', 'job']) test(`${scope} keeps the full candidate, actions and TI on one line`, async ({ page }) => {
+  await fixture(page);
+  await page.goto(scope === 'job' ? '/analyses/queue-job' : '/candidates');
+  const table = page.getByRole('table', { name: scope === 'job' ? 'Analysis candidates' : 'C2 candidates' });
+  const row = table.locator('tbody tr').first();
+  await expect(row.getByRole('link')).toHaveText(rows[0].candidate_ip);
+  await expect(row).toContainText('Abuse 91%');
+  if (scope === 'global') await expect.soft(row).toContainText('정보 부족 부분 완료');
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    const layout = await row.evaluate(tr => {
+      const range = document.createRange();
+      range.selectNodeContents(tr);
+      const lines = [...range.getClientRects()].filter(rect => rect.width && rect.height);
+      const middle = tr.getBoundingClientRect().top + tr.clientHeight / 2;
+      return {
+        offset: Math.max(...lines.map(rect => Math.abs(rect.top + rect.height / 2 - middle))),
+        overflow: document.documentElement.scrollWidth - innerWidth,
+      };
+    });
+    expect(layout.offset).toBeLessThan(8);
+    expect(layout.overflow).toBeLessThanOrEqual(0);
+    await row.getByRole('cell').last().scrollIntoViewIfNeeded();
+    await expect(row.getByRole('cell').last()).toBeInViewport();
+    await row.getByRole('link').scrollIntoViewIfNeeded();
+    await expect(row.getByRole('link')).toBeInViewport();
+  }
+});
+
 for (const scope of ['global', 'job']) for (const width of [1280, 390]) for (const language of scope === 'job' ? ['ko', 'en'] : ['en']) {
   test(`${scope} queue preview at ${width}px ${language}: bounded, readonly, every page and keyboard return`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 900 });

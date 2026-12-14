@@ -157,6 +157,89 @@ test('mobile filter labels stay alongside their checkbox instead of collapsing t
   await expect(page.getByRole('button', { name: 'Apply filters', exact: true })).toBeInViewport();
 });
 
+test('desktop candidate lists keep primary evidence and flow review actions in reach', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.addInitScript(() => localStorage.setItem('c2hunter-token', 'test'));
+  await installApiFixture(page);
+  await page.goto('/candidates');
+  const queue = page.getByRole('table', { name: 'C2 candidates' });
+  await expect(queue.getByText('주기적 비콘', { exact: true })).toBeInViewport({ ratio: 1 });
+  async function scrollTable(name: string) {
+    const table = page.getByRole('table', { name, exact: true });
+    const wrap = table.locator('..');
+    await table.locator('input:enabled, button:enabled, a[href]').first().focus();
+    await page.keyboard.press('Shift+Tab');
+    await expect(wrap).toBeFocused();
+    await expect(wrap).toHaveAccessibleName(/.+/);
+    await page.keyboard.press('ArrowRight');
+    await expect.poll(() => wrap.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+  }
+  await scrollTable('C2 candidates');
+  await page.goto('/candidates/candidate-1?detail=flows&flow=e2e-flow');
+  const mark = page.getByRole('button', { name: 'Mark C2 e2e-flow' });
+  await expect(mark).toBeVisible();
+  await mark.evaluate(button => button.closest('.table-wrap')!.scrollIntoView({ block: 'center' }));
+  await expect(mark).toBeInViewport({ ratio: 1 });
+  await scrollTable('Selected candidate flow');
+  await page.goto('/analyses/job-1');
+  await page.getByRole('button', { name: '작업 정보', exact: true }).click();
+  await expect(mark).toBeVisible();
+  await scrollTable('Analysis flows');
+});
+
+test('short table headings, timestamps and flow actions stay intact in narrow workspaces', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 900 });
+  await installApiFixture(page);
+  await page.addInitScript(() => localStorage.setItem('c2hunter-token', 'test'));
+  async function checkTable(name: string, fields: string) {
+    const table = page.getByRole('table', { name, exact: true });
+    await expect(table.locator('tbody tr').first()).toBeVisible();
+    const wrapped = await table.locator(`th, ${fields}`).evaluateAll(nodes => nodes.flatMap(node => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const tops = [...range.getClientRects()].filter(rect => rect.width).map(rect => Math.round(rect.top));
+      return new Set(tops).size > 1 ? [node.textContent] : [];
+    }));
+    expect.soft(wrapped, name).toEqual([]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  }
+  await page.goto('/');
+  await checkTable('최근 분석', 'td:last-child');
+  const priority = page.getByRole('list', { name: '분석 및 조치 필요 후보' }).getByRole('link').first();
+  expect(await priority.evaluate(link => {
+    const ip = link.querySelector('strong')!.getBoundingClientRect();
+    return ['.badge', '.workflow-badge'].every(selector => {
+      const badge = link.querySelector(selector)!.getBoundingClientRect();
+      return badge.top < ip.bottom && badge.bottom > ip.top;
+    });
+  })).toBe(true);
+  await page.route(/\/api\/v1\/analysis-jobs(\?.*)?$/, route => route.fulfill({ json: { items: [
+    { id: 'job-1', name: 'E2E investigation', status: 'COMPLETED', candidate_count: 1, created_at: '2026-07-20T10:00:00Z' },
+  ] } }));
+  await page.goto('/analyses');
+  await checkTable('Analysis history', 'td:nth-child(5)');
+  await expect(page.getByRole('table', { name: 'Analysis history' }).locator('tbody td:nth-child(5)')).toContainText('2026');
+  await page.goto('/sensors');
+  await checkTable('Sensors', 'td:nth-child(3), td:nth-child(4) a');
+  await page.goto('/analyses/job-1');
+  await page.getByRole('button', { name: '작업 정보', exact: true }).click();
+  await checkTable('Analysis PCAP archives', 'td:nth-last-child(2), td:nth-last-child(3)');
+  await checkTable('Analysis flows', 'td code, td button');
+  await page.getByRole('button', { name: 'Mark C2 e2e-flow' }).click();
+  const note = page.getByRole('textbox', { name: 'Analyst note', exact: true });
+  await expect(note).toBeVisible();
+  const insideTable = (element: Element) => {
+    const rect = element.getBoundingClientRect(), wrap = element.closest('.table-wrap')!.getBoundingClientRect();
+    return rect.left >= wrap.left && rect.right <= wrap.right;
+  };
+  expect(await note.evaluate(insideTable)).toBe(true);
+  await note.fill('Confirmed at narrow width');
+  await page.getByRole('button', { name: 'Save C2 label' }).click();
+  const saved = page.getByText('C2 label saved.', { exact: true });
+  await expect(saved).toBeVisible();
+  expect(await saved.evaluate(insideTable)).toBe(true);
+});
+
 test('history presents readable sort options without changing the submitted key', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('c2hunter-token', 'test'));
   await installApiFixture(page);

@@ -34,6 +34,21 @@ async function navigate(page: Page, label: string, width: number) {
   if (width < 800) await page.getByRole('button', { name: '메뉴 / Menu' }).click();
   await page.getByRole('link', { name: label, exact: true }).click();
 }
+test('signature description retains its own editor layout outside flow review', async ({ page }) => {
+  const writes = await setup(page);
+  await page.goto('/payload-signatures');
+  await page.getByRole('button', { name: 'Edit Beacon 0', exact: true }).click();
+  const description = page.getByRole('textbox', { name: 'Description', exact: true });
+  await expect(description).toHaveCSS('resize', 'vertical');
+  await description.fill('Draft description');
+  await page.setViewportSize({ width: 390, height: 900 });
+  await expect(description).toHaveValue('Draft description');
+  await geometry(page, 390);
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(description).toHaveCount(0);
+  expect(writes).toEqual([]);
+});
+
 for (const width of [1280, 390]) {
   test(`policy all 45 records and full values with bounded DOM at ${width}`, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 900 });

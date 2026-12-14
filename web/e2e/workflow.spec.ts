@@ -91,6 +91,40 @@ test('analyst workflow: login, inspect, analyze, export, allowlist, reanalyze', 
   await expect(page.getByText('No allowlist entries')).toBeVisible();
 });
 
+test('Mark C2 lets analysts widen and lengthen a populated note without losing the draft', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await installApiFixture(page);
+  await page.goto('/login');
+  await page.getByLabel(/^(Username|사용자 이름)$/).fill('analyst');
+  await page.getByRole('button', { name: /^(Development login|개발 로그인)$/ }).click();
+  await expect(page.getByRole('heading', { name: 'Dashboard' })).toBeVisible();
+  await page.goto('/candidates/candidate-1?detail=flows&flow=e2e-flow');
+  await page.getByRole('button', { name: 'Mark C2 e2e-flow' }).click();
+  const note = page.getByRole('textbox', { name: 'Analyst note', exact: true });
+  const draft = 'Manually confirmed C2. 반복 통신 확인.\n'.repeat(12).trim();
+  await note.fill(draft);
+  await note.evaluate(element => element.scrollIntoView({ block: 'center' }));
+  const before = (await note.boundingBox())!;
+  const x = before.x + before.width - 5, y = before.y + before.height - 5;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 160, y + 80, { steps: 10 });
+  await page.mouse.up();
+  const after = (await note.boundingBox())!;
+  expect(after.width).toBeGreaterThan(before.width + 100);
+  expect(after.height).toBeGreaterThan(before.height + 50);
+
+  await page.setViewportSize({ width: 420, height: 900 });
+  await expect(note).toHaveValue(draft);
+  expect(await note.evaluate(element => {
+    const rect = element.getBoundingClientRect(), wrap = element.closest('.table-wrap')!.getBoundingClientRect();
+    return rect.left >= wrap.left && rect.right <= wrap.right;
+  })).toBe(true);
+  const saved = page.waitForRequest(request => request.url().endsWith('/job-1/flow-labels') && request.method() === 'POST');
+  await page.getByRole('button', { name: 'Save C2 label' }).click();
+  expect((await saved).postDataJSON()).toMatchObject({ verdict: 'C2', note: draft });
+});
+
 test('administrator validates a candidate with TI and exports it to MISP', async ({ page }) => {
   await installApiFixture(page);
   await page.goto('/login');

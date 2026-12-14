@@ -55,7 +55,7 @@ input[type="file"]::file-selector-button {
   font: inherit; border: 0; padding: .2rem .65rem; border-radius: 4px;
   background: #1d3e42; color: #a6f4d8; margin-inline-end: .7rem; cursor: pointer;
 }
-:is(button, a, input, select, textarea, summary):focus-visible {
+:is(button, a, input, select, textarea, summary, .table-wrap):focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 3px;
 }
@@ -86,6 +86,48 @@ h3 { font-weight: 600; }
 .table-wrap { border-radius: 10px; background: var(--panel); }
 th { font-weight: 600; letter-spacing: .035em; color: #bbcae0; background: #18253a; }
 th, td { padding: .85rem 1rem; }
+/* Keep short labels and atomic values intact inside the existing table scrollers.
+   Policy cards, free text, long identifiers and expanded detail rows still reflow. */
+.table-wrap:not(.policy-records) > table > thead th,
+.table-wrap:not(.policy-records) td > .badge,
+.dashboard-recent td:not(:first-child),
+table[aria-label="Analysis history"] td:is(:nth-child(4), :nth-child(5)),
+table[aria-label="Analysis history"] td > strong:first-child,
+table[aria-label="Sensors"] td:nth-child(3),
+table[aria-label="Sensors"] td:nth-child(4) a,
+table[aria-label="External sensor enrollments"] td:nth-child(3),
+table[aria-label$="PCAP archives"] td:is(:nth-last-child(2), :nth-last-child(3)),
+table[aria-label="Candidate traffic buckets"] td,
+table[aria-label="Candidate flows"] td:not(:last-child),
+[aria-labelledby="network-observations-heading"] td:is(:first-child, :nth-child(3)) { white-space: nowrap; }
+.dashboard-recent td:first-child,
+table[aria-label="Analysis history"] td:first-child,
+table[aria-label="Analysis history"] td:nth-child(6) { min-width: 11rem; overflow-wrap: anywhere; }
+table[aria-label="Sensors"] td:first-child,
+table[aria-label$="PCAP archives"] td:nth-last-child(5) { min-width: 7rem; overflow-wrap: anywhere; }
+table[aria-label="Sensors"] td:nth-child(4),
+table[aria-label="Candidate flows"] td:last-child { min-width: 13rem; overflow-wrap: anywhere; }
+table[aria-label$="PCAP archives"] :is(code, button) { display: inline-block; width: max-content; max-width: 24rem; overflow-wrap: anywhere; }
+table[aria-label$="PCAP archives"] small { overflow-wrap: anywhere; }
+
+.flow-review-row > td { padding: .75rem; white-space: nowrap; }
+.flow-review-row .row-actions { display: grid; grid-template-columns: repeat(2, max-content); gap: .4rem; }
+.flow-review-row .row-actions > :first-child, .flow-review-row .row-actions > :nth-child(4) { grid-column: 1 / -1; }
+.flow-review-row button { white-space: nowrap; }
+.flow-review-row .hash-value, .flow-review-row td:first-child small, .flow-review-row td:nth-child(7) small:last-child {
+  white-space: normal; overflow-wrap: anywhere; max-width: 24rem;
+}
+/* Pin the actions only if there is room for the endpoints beside them. */
+.table-wrap:has(.flow-review-row) { container-type: inline-size; }
+@container (min-width: 48rem) {
+  table[aria-label="Analysis flows"] th:last-child, .flow-review-row > td:last-child {
+    position: sticky; right: 0; background: var(--panel); box-shadow: -1px 0 var(--border);
+  }
+}
+/* Keep editors, previews and save feedback inside the visible part of the table. */
+.flow-review-row ~ .expanded-row > td > * {
+  position: sticky; left: 0; max-width: 100cqi; overflow-wrap: anywhere;
+}
 tbody tr:last-child td { border-bottom: 0; }
 tbody tr:hover { background: var(--surface-raised); }
 .state-card { background: var(--panel); border-style: solid; border-radius: 8px; }
@@ -180,7 +222,10 @@ tbody tr:hover { background: var(--surface-raised); }
 .dashboard-list strong { font-weight: 600; font-size: .925rem; }
 .dashboard-list small { font-size: .8rem; }
 .dashboard-list.candidates li:first-child { box-shadow: none; border-color: var(--border); }
-.dashboard-list.candidates a > strong { font-family: var(--font-mono); font-size: 1.05rem; letter-spacing: -.025em; }
+.dashboard-list.candidates a { display: flex; flex-wrap: wrap; }
+.dashboard-list.candidates a > strong {
+  flex: 1 0 auto; max-width: 100%; font-family: var(--font-mono); font-size: 1.05rem; letter-spacing: -.025em;
+}
 .dashboard-workflow .workflow-badge { font-size: .75rem; font-weight: 550; }
 .dashboard .pipeline-status-grid { margin: 1rem 0 .65rem; gap: .5rem; }
 .dashboard .pipeline-status-grid > div { background: var(--surface-input); border: 0; padding: .65rem .8rem; border-radius: 8px; }
@@ -209,11 +254,6 @@ tbody tr:hover { background: var(--surface-raised); }
 .dashboard-trend:has(details[open]) { margin-bottom: .5rem; }
 .dashboard-overview-grid:has(.dashboard-trend) { align-items: start; }
 
-@media (min-width: 1200px) {
-  .dashboard-list.candidates a { grid-template-columns: auto minmax(0, 1fr) auto; }
-  .dashboard-list.candidates .dashboard-workflow { grid-column: 3; grid-row: 1; }
-  .dashboard-list.candidates small:last-child { grid-column: 2 / -1; }
-}
 @media (max-width: 1199px) {
   .dashboard .queue-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dashboard-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 1rem; }
