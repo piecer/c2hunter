@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from functools import cached_property
 
 from .domain import AnalysisContext, Evidence, Flow
-from .tcp_sessions import qualified_candidate_groups
+from .tcp_sessions import _TCPRunContext, qualified_candidate_groups
 
 TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION = "1.2.0"
 DIRECTIONAL_BEACON_DETECTOR_VERSION = "1.3.0"
@@ -48,7 +48,7 @@ def _candidate_host(context: AnalysisContext, flow: Flow) -> tuple[str, str] | N
     return None
 
 
-class _BuiltinContext(AnalysisContext):
+class _BuiltinContext(_TCPRunContext):
     """Short-lived view for one uninterrupted run of the built-in detectors."""
 
     @cached_property

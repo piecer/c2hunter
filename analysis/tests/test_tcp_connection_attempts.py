@@ -1,11 +1,14 @@
 import struct
+import weakref
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from c2hunter_analysis import tcp_sessions
 from c2hunter_analysis.ai_candidates import PREFILTER_VERSION, generate_high_recall_candidates
 from c2hunter_analysis.detectors import (
+    DEFAULT_DETECTORS,
     PeriodicBeaconDetector,
     TCPCommunicationAttemptDetector,
     run_detectors,
@@ -476,6 +479,83 @@ def test_slow_retry_status_survives_same_peer_control_flood_suppression() -> Non
     evidence = run_detectors(context([outbound_retry(), flood]))
 
     assert [item.type for item in evidence] == ["TCP_COMMUNICATION_ATTEMPT_PATTERN"]
+
+
+def test_builtin_run_profiles_raw_retries_and_retained_connections_once(monkeypatch):
+    retry = outbound_retry()
+    flood = replace(
+        retry,
+        source_port=51000,
+        packet_count=100,
+        duration_seconds=1,
+        tcp_flags={"syn": 100},
+        tcp_syn_count=100,
+        tcp_syn_only_count=100,
+        tcp_syn_only_observations=None,
+    )
+    rows = [retry, flood, inbound_response(syn_ack=1), outbound_ack()]
+    analysis = context(rows)
+    expected = run_detectors(analysis, iter(DEFAULT_DETECTORS))
+    assert any(item.type == "TCP_COMMUNICATION_ATTEMPT_PATTERN" for item in expected)
+    profiles = tcp_sessions.tcp_profiles
+    calls = []
+
+    def record(current, rows_by_candidate=None):
+        raw, result = profiles(current, rows_by_candidate)
+        calls.append((rows_by_candidate is None, [id(f) for _, f in raw.get(TARGET, ())]))
+        return raw, result
+
+    monkeypatch.setattr(tcp_sessions, "tcp_profiles", record)
+    assert run_detectors(analysis) == expected
+    # Both control-only aggregates are suppressed, but retries use the original rows.
+    assert calls[:2] == [
+        (True, [id(f) for f in rows]),
+        (False, [id(f) for f in rows[2:]]),
+    ]
+    assert len(calls) == 2
+    rows.clear()
+    assert run_detectors(analysis) == []
+    assert calls[2:] == [(True, []), (False, [])]
+
+
+def test_builtin_run_releases_retry_profiles_as_evidence_is_consumed(monkeypatch):
+    analysis = context([outbound_retry(source_port=40_000 + i) for i in range(16)])
+    expected = run_detectors(analysis, iter(DEFAULT_DETECTORS))
+    outcome = tcp_sessions.TCPConnectionProfile.syn_retry_outcome
+    visited = []
+
+    def track(profile, current, episode):
+        visited.append(weakref.ref(profile))
+        if len(visited) > 1:
+            assert visited[-2]() is None
+        return outcome(profile, current, episode)
+
+    monkeypatch.setattr(tcp_sessions.TCPConnectionProfile, "syn_retry_outcome", track)
+    assert run_detectors(analysis) == expected
+    assert len(visited) == 16
+
+
+@pytest.mark.parametrize("many_peers", [False, True])
+@pytest.mark.parametrize("extra", [0, 1])
+def test_builtin_retry_cache_preserves_exact_budget_and_incomplete_evidence(many_peers, extra):
+    limit = (
+        EXPECTED_RETRY_EVIDENCE_PER_ANALYSIS
+        if many_peers
+        else EXPECTED_RETRY_EVIDENCE_PER_CANDIDATE
+    )
+    flows = [
+        replace(
+            outbound_retry(source_port=40_000 + i),
+            destination_ip=f"2001:db8::{i + 1:x}" if many_peers else TARGET,
+        )
+        for i in range(limit + extra)
+    ]
+    analysis = context(flows)
+    expected = run_detectors(analysis, iter(DEFAULT_DETECTORS))
+    attempts = [e for e in expected if e.type.startswith("TCP_COMMUNICATION_ATTEMPT_")]
+    assert len(attempts) == limit
+    assert attempts[-1].type.endswith("INCOMPLETE") == bool(extra)
+    assert run_detectors(analysis) == expected
 
 
 def test_retry_observation_budget_overflow_fails_open() -> None:

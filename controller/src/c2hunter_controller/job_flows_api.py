@@ -16,7 +16,7 @@ from . import repository_ports as ports
 from .api_errors import ApiError
 from .api_pagination import _page
 from .config import Settings
-from .flow_review import filter_flows, flow_id, label_snapshot, payload_ascii
+from .flow_review import filter_flows, flow_id, flow_page, label_snapshot, payload_ascii
 from .schemas import FlowLabelCreate
 
 
@@ -98,8 +98,10 @@ def job_flows_router(
                         job.get("flow_records", []), job.get("analysis", {})
                     ),
                 }
-            matched = filter_flows(
+            return flow_page(
                 job,
+                page=page,
+                page_size=page_size,
                 labels=repo.list_flow_labels(job_id),
                 candidate_ip=candidate_ip,
                 direction=direction,
@@ -124,7 +126,6 @@ def job_flows_router(
                 "INVALID_ENDPOINT_FILTER",
                 "Endpoint IP 또는 CIDR 형식이 올바르지 않습니다",
             ) from exc
-        return _page(matched, page, page_size)
 
     @app.get("/api/v1/analysis-jobs/{job_id}/flows/{requested_flow_id}/payload-preview")
     def get_flow_payload_preview(job_id: str, requested_flow_id: str) -> dict[str, Any]:

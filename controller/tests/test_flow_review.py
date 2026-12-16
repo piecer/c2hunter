@@ -1,10 +1,12 @@
 import json
+from copy import deepcopy
 from datetime import UTC, datetime
 from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 
+from c2hunter_controller import flow_review
 from c2hunter_controller.app import create_app
 from c2hunter_controller.config import Settings
 from c2hunter_controller.flow_review import (
@@ -141,6 +143,95 @@ def test_flow_api_accepts_repeated_include_and_exclude_filters() -> None:
 
     assert response.status_code == 200
     assert response.json()["total"] == 0
+
+
+def test_flow_api_only_decorates_sorted_page_with_ties_labels_and_compound_filters():
+    job = _job()
+    job_id = str(job["id"])
+    networks = job["internal_networks"]
+    source = job["flow_records"]
+    assert isinstance(networks, list) and isinstance(source, list)
+    a, b, c = source
+    records = [
+        {**a, "domain": str(index), "flow_id": "forged", "payload_sample_hex": "ff"}
+        for index in range(101)
+    ]
+    last = {**a, "timestamp": "2026-07-30T00:00:00Z"}
+    job["flow_records"] = [c, *records, b, last]
+    original = deepcopy(job)
+    repository = MemoryRepository()
+    repository.save_job(job)
+    for verdict in ("BENIGN", "C2"):
+        label = repository.save_flow_label(
+            {
+                "id": verdict,
+                "job_id": job["id"],
+                "flow_id": flow_id(job_id, a),
+                "created_at": "2026-08-01",
+                "verdict": verdict,
+            }
+        )
+    expected = [decorate_flow(job_id, row, networks, label) for row in [*records, last]]
+    params = {
+        "include_filter": json.dumps({"candidate_ip": "203.0.113.0/24", "protocol": "tcp"}),
+        "exclude_filter": json.dumps({"port": 80}),
+        "page_size": 50,
+    }
+    path = f"/api/v1/analysis-jobs/{job['id']}/flows"
+    with TestClient(create_app(Settings(environment="test"), repository)) as client:
+        for page in (2, 3, 4, 1):
+            with patch.object(
+                flow_review, "_decorate_flow", wraps=flow_review._decorate_flow
+            ) as spy:
+                response = client.get(path, params={**params, "page": page})
+            items = expected[(page - 1) * 50 : page * 50]
+            assert response.status_code == 200
+            assert response.json() == {"page": page, "page_size": 50, "total": 102, "items": items}
+            assert spy.call_count == len(items)
+        with patch.object(flow_review, "_decorate_flow", wraps=flow_review._decorate_flow) as spy:
+            assert client.get(path, params={"protocol": "UDP"}).json()["total"] == 0
+            spy.assert_not_called()
+    stored = repository.get_job(job_id)
+    assert stored is not None and stored["flow_records"] == original["flow_records"]
+
+
+def test_unpaged_review_projects_matches_without_buffering_a_second_full_list(monkeypatch):
+    job = _job()
+    expected = filter_flows(job)
+    identify = flow_review.flow_id
+    decorate = flow_review._decorate_flow
+    pending = 0
+
+    def track_id(*args, **kwargs):
+        nonlocal pending
+        assert pending == 0
+        pending += 1
+        return identify(*args, **kwargs)
+
+    def track_projection(*args, **kwargs):
+        nonlocal pending
+        pending -= 1
+        return decorate(*args, **kwargs)
+
+    monkeypatch.setattr(flow_review, "flow_id", track_id)
+    monkeypatch.setattr(flow_review, "_decorate_flow", track_projection)
+    assert filter_flows(job) == expected
+    assert pending == 0
+
+
+def test_flow_api_validates_malformed_rows_even_outside_requested_page():
+    job = _job()
+    rows = job["flow_records"]
+    assert isinstance(rows, list)
+    rows[-1].update(direction="UNKNOWN", source_ip="invalid")
+    repository = MemoryRepository()
+    repository.save_job(job)
+    with TestClient(create_app(Settings(environment="test"), repository)) as client:
+        response = client.get(
+            f"/api/v1/analysis-jobs/{job['id']}/flows", params={"page_size": 1, "port": 80}
+        )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "INVALID_ENDPOINT_FILTER"
 
 
 def test_flow_api_rejects_empty_structured_filter_group() -> None:
