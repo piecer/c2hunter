@@ -54,8 +54,9 @@ def list_jobs(
     if field not in {"created_at", "updated_at", "name", "status", "source_type"}:
         raise ApiError(422, "INVALID_SORT", "허용되지 않은 정렬 필드")
     items.sort(key=lambda item: str(item.get(field, "")), reverse=descending)
-    summaries = [_summary(repo, item, job_projector) for item in items]
-    return _page(summaries, page, page_size)
+    result = _page(items, page, page_size)
+    result["items"] = [_summary(repo, item, job_projector) for item in result["items"]]
+    return result
 
 
 def _summary(

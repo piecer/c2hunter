@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from c2hunter_analysis import detectors
+from c2hunter_analysis import _detector_common, detectors
 from c2hunter_analysis.domain import AnalysisContext, Candidate, Evidence, Flow, ScoreAdjustment
 from c2hunter_analysis.scoring import score_candidates
 
@@ -217,6 +217,134 @@ def test_beacon_family_preserves_tcp_control_suppression(gating, flag) -> None:
     ):
         assert detector.analyze(context) == []
     assert detectors.run_detectors(context) == []
+
+
+@pytest.mark.parametrize("host_count", [0, 3])
+def test_default_run_qualifies_once_and_matches_independent_detectors(monkeypatch, host_count):
+    context = _context(host_count=host_count, enabled=True)
+    # An arbitrary iterable can change inputs between yields; use it as the uncached control.
+    expected = detectors.run_detectors(context, iter(detectors.DEFAULT_DETECTORS))
+    assert bool(expected) == bool(host_count)
+    qualify = _detector_common.qualified_candidate_groups
+    calls = 0
+
+    def counted(actual):
+        nonlocal calls
+        calls += 1
+        return qualify(actual)
+
+    monkeypatch.setattr(_detector_common, "qualified_candidate_groups", counted)
+    assert detectors.run_detectors(context) == expected
+    assert calls == 1
+    assert isinstance(context.flows, list)
+    context.flows.clear()
+    assert detectors.run_detectors(context) == []
+    assert calls == 2
+
+
+def test_appended_plugin_gets_original_context_after_one_builtin_qualification(monkeypatch):
+    context = _context(host_count=3)
+    expected = detectors.run_detectors(context, iter(detectors.DEFAULT_DETECTORS))
+    qualify = _detector_common.qualified_candidate_groups
+    calls = []
+
+    def counted(actual):
+        calls.append(actual.flows)
+        return qualify(actual)
+
+    class Plugin:
+        name = "custom"
+        version = "1"
+
+        def analyze(self, context: AnalysisContext) -> list[Evidence]:
+            assert context is original
+            context.parameters["plugin_ran"] = True
+            return []
+
+    original = context
+    monkeypatch.setattr(_detector_common, "qualified_candidate_groups", counted)
+    registry = (*detectors.DEFAULT_DETECTORS, Plugin())
+    assert detectors.run_detectors(context, registry) == expected
+    assert context.parameters["plugin_ran"]
+    assert len(calls) == 1
+    assert calls[0] is context.flows
+
+
+def test_replaced_registry_cannot_opt_in_custom_detectors_to_shared_groups(monkeypatch):
+    original = _context(host_count=3)
+    first = detectors.DEFAULT_DETECTORS[0]
+
+    class Plugin:
+        name = "custom"
+        version = "1"
+
+        def analyze(self, context: AnalysisContext) -> list[Evidence]:
+            assert context is original
+            assert isinstance(context.flows, list)
+            context.flows.clear()
+            return []
+
+    expected = first.analyze(original)
+    assert expected
+    registry = (first, Plugin(), first)
+    monkeypatch.setattr(detectors, "DEFAULT_DETECTORS", registry)
+    assert detectors.run_detectors(original, registry) == expected
+
+
+def test_interleaved_mutations_are_visible_to_later_detectors():
+    first = detectors.DEFAULT_DETECTORS[0]
+    context = _context(host_count=3)
+    expected = first.analyze(context)
+    assert expected
+
+    class ClearFlows:
+        name = "clear_flows"
+        version = "1"
+
+        def analyze(self, context: AnalysisContext) -> list[Evidence]:
+            assert isinstance(context.flows, list)
+            context.flows.clear()
+            return []
+
+    assert detectors.run_detectors(context, (first, ClearFlows(), first)) == expected
+    context = _context(host_count=3)
+
+    def changing_registry():
+        yield first
+        assert isinstance(context.flows, list)
+        context.flows.clear()
+        yield first
+
+    assert detectors.run_detectors(context, changing_registry()) == expected
+
+
+def test_standalone_groups_accept_context_keyword_and_return_fresh_rows():
+    context = _context(host_count=3)
+    groups = detectors._groups(context=context)
+    assert groups
+    peer = next(iter(groups))
+    expected = groups[peer].copy()
+    groups[peer].clear()
+    fresh = detectors._groups(context)
+    assert fresh[peer] == expected
+    assert fresh[peer][0][1] is expected[0][1]
+
+
+def test_nested_run_does_not_displace_outer_groups(monkeypatch):
+    outer, inner = _context(host_count=3), _context(host_count=0)
+    expected = detectors.run_detectors(outer, iter(detectors.DEFAULT_DETECTORS))
+    qualify = _detector_common.qualified_candidate_groups
+    calls = []
+
+    def nested(actual):
+        calls.append(actual.flows)
+        if actual.flows is outer.flows:
+            assert detectors.run_detectors(inner) == []
+        return qualify(actual)
+
+    monkeypatch.setattr(_detector_common, "qualified_candidate_groups", nested)
+    assert detectors.run_detectors(outer) == expected
+    assert calls == [outer.flows, inner.flows]
 
 
 def test_default_registry_order_versions_classes_and_bound_instances_are_preserved() -> None:

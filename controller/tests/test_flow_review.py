@@ -1,5 +1,6 @@
 import json
 from datetime import UTC, datetime
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -234,6 +235,67 @@ def test_filter_flows_uses_latest_label_and_all_match_dimensions() -> None:
     assert len(result) == 1
     assert result[0]["current_label"]["label"] == "suspicious"
     assert label_snapshot(result[0])["external_ip"] == "203.0.113.10"
+
+
+def test_filter_validates_identity_before_direction_or_filtering() -> None:
+    job = _job()
+    records = job["flow_records"]
+    assert isinstance(records, list)
+    records[0].update(timestamp=object(), direction="UNKNOWN", source_ip="invalid")
+    with pytest.raises(TypeError, match="not JSON serializable"):
+        filter_flows(job, protocol="UDP")
+
+
+@pytest.mark.parametrize("protocol", ["TCP", "UDP"])
+def test_filter_reuses_canonical_ids_for_tied_labels_and_duplicate_rows(protocol):
+    job = _job()
+    records = job["flow_records"]
+    assert isinstance(records, list)
+    first = records[0]
+    identifier = flow_id(str(job["id"]), first)
+    first.update(flow_id="untrusted", payload_sample_hex="00", domain="first")
+    records.append({**first, "domain": "second"})
+    records.append({**first, "timestamp": "2026-07-30T00:00:00Z", "domain": "third"})
+    labels = [
+        {"flow_id": identifier, "created_at": "2026-08-01", "verdict": verdict}
+        for verdict in ("BENIGN", "C2")
+    ]
+    with patch("c2hunter_controller.flow_review.flow_id", wraps=flow_id) as identify:
+        result = filter_flows(job, labels=labels, protocol=protocol)
+
+    if protocol == "TCP":
+        assert [row["domain"] for row in result[:3]] == ["first", "second", "third"]
+        assert all(row["flow_id"] == identifier for row in result[:3])
+        assert all(row["current_label"] == labels[-1] for row in result[:3])
+        assert all(row["current_label"] is None for row in result[3:])
+        assert all("payload_sample_hex" not in row for row in result)
+        assert len(result) == len(records)
+    else:
+        assert result == []
+    assert first["flow_id"] == "untrusted"
+    assert identify.call_count <= len(records)
+
+
+def test_label_creation_hashes_each_row_once_and_keeps_first_matching_snapshot():
+    job = _job()
+    records = job["flow_records"]
+    assert isinstance(records, list)
+    records[0]["domain"] = "first"
+    records.append({**records[0], "domain": "second"})
+    repository = MemoryRepository()
+    repository.save_job(job)
+    label = {
+        "flow_id": flow_id(str(job["id"]), records[0]),
+        "verdict": "BENIGN",
+        "confidence": "HIGH",
+        "note": "reviewed",
+    }
+    with TestClient(create_app(Settings(environment="test"), repository)) as client:
+        with patch("c2hunter_controller.flow_review.flow_id", wraps=flow_id) as identify:
+            response = client.post(f"/api/v1/analysis-jobs/{job['id']}/flow-labels", json=label)
+    assert response.status_code == 201
+    assert response.json()["label"]["flow_snapshot"]["domain"] == "first"
+    assert identify.call_count <= len(records)
 
 
 def test_payload_ascii_and_flow_id_normalize_display_and_timestamps() -> None:

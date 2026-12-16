@@ -91,7 +91,7 @@ def h() -> Harness:
     return Harness()
 
 
-def test_list_projects_all_matches_before_pagination_and_detail_uses_summary() -> None:
+def test_list_projects_only_the_requested_page_and_detail_uses_summary() -> None:
     h = Harness()
     for name in ("beta", "alpha", "gamma"):
         h.repo.save_job(
@@ -118,7 +118,7 @@ def test_list_projects_all_matches_before_pagination_and_detail_uses_summary() -
         },
     )
     assert result.json() == {"items": [{"public": "alpha"}], "page": 1, "page_size": 1, "total": 2}
-    assert h.events() == ["public", "public"]
+    assert h.events() == ["public"]
     assert h.calls.public.call_args_list[0].args[0] == {
         "id": "alpha",
         "name": "alpha",
@@ -131,6 +131,38 @@ def test_list_projects_all_matches_before_pagination_and_detail_uses_summary() -
     assert "flow_records" not in h.calls.public.call_args.args[0]
     assert h.client.get(f"{JOBS}/missing").json()["code"] == "JOB_NOT_FOUND"
     assert h.client.get(JOBS, params={"sort": "id"}).json()["code"] == "INVALID_SORT"
+
+
+def test_history_limits_candidate_lookups_and_projection_to_visible_rows(h, monkeypatch):
+    for name, count in (("z", None), ("a", 0), ("b", None)):
+        h.repo.save_job({"id": name, "name": name, "candidate_count": count})
+    lookup = Mock(return_value=[{"id": "candidate"}])
+    monkeypatch.setattr(h.repo, "get_candidates", lookup)
+    params = {"sort": "name", "page_size": 2}
+    first = h.client.get(JOBS, params=params)
+    assert first.json() == {
+        "items": [{"public": "a"}, {"public": "b"}],
+        "page": 1,
+        "page_size": 2,
+        "total": 3,
+    }
+    lookup.assert_called_once_with("b")
+    assert [c.args[0]["candidate_count"] for c in h.calls.public.call_args_list] == [0, 1]
+
+    lookup.reset_mock()
+    h.calls.reset_mock()
+    lookup.side_effect = RuntimeError("candidate data unavailable")
+    empty = h.client.get(JOBS, params={**params, "page": 3})
+    assert empty.json() == {"items": [], "page": 3, "page_size": 2, "total": 3}
+    lookup.assert_not_called()
+    h.calls.public.assert_not_called()
+    with pytest.raises(RuntimeError, match="candidate data unavailable"):
+        h.client.get(JOBS, params={**params, "page": 2})
+    lookup.assert_called_once_with("z")
+    lookup.side_effect = None
+    last = h.client.get(JOBS, params={**params, "page": 2})
+    assert last.json() == {"items": [{"public": "z"}], "page": 2, "page_size": 2, "total": 3}
+    h.calls.public.assert_called_once()
 
 
 def ordinary(key: str, module: str = "c2", **analysis: Any) -> dict[str, Any]:

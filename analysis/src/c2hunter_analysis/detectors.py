@@ -3,8 +3,8 @@ from __future__ import annotations
 import math
 import statistics
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass, fields, replace
 from datetime import timedelta
 
 from ._detector_common import (
@@ -28,6 +28,7 @@ from ._detector_common import (
 from ._detector_common import (
     _base_evidence as _base_evidence,
 )
+from ._detector_common import _BuiltinContext
 from ._detector_common import (
     _candidate_host as _candidate_host,
 )
@@ -1067,6 +1068,27 @@ DEFAULT_DETECTORS: tuple[Detector, ...] = (
     TCPCommunicationAttemptDetector(),
     TCPSessionQualityDetector(),
 )
+_BUILTIN_PREFIX = DEFAULT_DETECTORS
+
+
+def _detector_inputs(
+    context: AnalysisContext, detectors: Iterable[Detector]
+) -> Iterator[tuple[Detector, AnalysisContext]]:
+    # Only the original built-in prefix is known not to mutate its inputs.
+    # Do not advance arbitrary iterables or replace custom context implementations.
+    count = len(_BUILTIN_PREFIX)
+    current = context
+    if (
+        type(context) is AnalysisContext
+        and type(detectors) is tuple
+        and len(detectors) >= count
+        and all(detectors[i] is builtin for i, builtin in enumerate(_BUILTIN_PREFIX))
+    ):
+        current = _BuiltinContext(**{f.name: getattr(context, f.name) for f in fields(context)})
+    for index, detector in enumerate(detectors):
+        if index == count:
+            current = context  # Release the shared groups before the first plugin runs.
+        yield detector, current
 
 
 def run_detectors(
@@ -1076,8 +1098,8 @@ def run_detectors(
     tcp_enrichment: list[Evidence] = []
     anomaly: list[Evidence] = []
     operational: list[Evidence] = []
-    for detector in detectors:
-        produced = detector.analyze(context)
+    for detector, current in _detector_inputs(context, detectors):
+        produced = detector.analyze(current)
         if detector.name == "ml_population_anomaly":
             anomaly.extend(produced)
         elif detector.name == "tcp_communication_attempt":
