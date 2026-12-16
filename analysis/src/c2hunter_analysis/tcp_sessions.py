@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from functools import cached_property
 
 from .domain import AnalysisContext, Flow
 from .traffic_suppression import outbound_control_flood_flow_ids
@@ -508,10 +509,27 @@ class TCPSYNRetrySelection:
     incomplete_reason: str | None = None
 
 
+_Profiles = tuple[dict[str, list[FlowRow]], dict[str, dict[TCPConnectionKey, TCPConnectionProfile]]]
+
+
+class _TCPRunContext(AnalysisContext):
+    """Short-lived state for the built-in prefix, never the caller's context."""
+
+    @cached_property
+    def retry_selections(self) -> tuple[TCPSYNRetrySelection, ...]:
+        # Retain only the bounded selections, not the complete raw profile map.
+        return _select_syn_retries(self)
+
+    @cached_property
+    def filtered_profiles(self) -> _Profiles:
+        # Retry correlation mutates the raw profiles. Never use those for quality.
+        return _build_filtered_profiles(self)
+
+
 def tcp_profiles(
     context: AnalysisContext,
     rows_by_candidate: Mapping[str, list[FlowRow]] | None = None,
-) -> tuple[dict[str, list[FlowRow]], dict[str, dict[TCPConnectionKey, TCPConnectionProfile]]]:
+) -> _Profiles:
     raw = (
         {candidate: list(rows) for candidate, rows in rows_by_candidate.items()}
         if rows_by_candidate is not None
@@ -532,6 +550,12 @@ def tcp_profiles(
 def bounded_syn_retry_selections(context: AnalysisContext) -> tuple[TCPSYNRetrySelection, ...]:
     """Select retry evidence under candidate- and analysis-wide output budgets."""
 
+    if isinstance(context, _TCPRunContext):
+        return context.retry_selections
+    return _select_syn_retries(context)
+
+
+def _select_syn_retries(context: AnalysisContext) -> tuple[TCPSYNRetrySelection, ...]:
     _raw, profiles = tcp_profiles(context)
     selected: list[TCPSYNRetrySelection] = []
     for candidate, connections in profiles.items():
@@ -648,9 +672,13 @@ def _pure_packet_level_syn(flow: Flow) -> bool:
     )
 
 
-def control_filtered_tcp_profiles(
-    context: AnalysisContext,
-) -> tuple[dict[str, list[FlowRow]], dict[str, dict[TCPConnectionKey, TCPConnectionProfile]]]:
+def control_filtered_tcp_profiles(context: AnalysisContext) -> _Profiles:
+    if isinstance(context, _TCPRunContext):
+        return context.filtered_profiles
+    return _build_filtered_profiles(context)
+
+
+def _build_filtered_profiles(context: AnalysisContext) -> _Profiles:
     raw = _without_outbound_control_floods(context, _raw_groups(context))
     duplicates = syn_retry_duplicate_flow_ids(context)
     retained = {

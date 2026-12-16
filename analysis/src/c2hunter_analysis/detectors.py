@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import math
 import statistics
-from collections import Counter, defaultdict
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, fields, replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from ._detector_common import (
     _DIRECTIONAL_BEACON_DETECTORS as _DIRECTIONAL_BEACON_DETECTORS,
@@ -61,6 +62,7 @@ from .tcp_sessions import (
     MAX_SYN_RETRY_EVIDENCE_PER_CANDIDATE,
     MAX_SYN_RETRY_OBSERVATIONS_PER_CONNECTION,
     MAX_SYN_RETRY_RESPONSE_ROWS,
+    TCPSYNRetrySelection,
     bounded_syn_retry_selections,
     control_filtered_tcp_profiles,
     qualified_tcp_flow_ids,
@@ -447,6 +449,68 @@ class SynchronizedCommunicationDetector:
         return result
 
 
+class _CommandWindows:
+    """Index scoped outbound positions, keeping even repeated instances distinct."""
+
+    def __init__(self, flows: list[Flow], hosts: set[str]) -> None:
+        self.flows = flows
+        self.positions: dict[str, list[int]] = defaultdict(list)
+        # Python uses wall time for identical tzinfo objects but absolute time
+        # across zones. Split variable zones by identity and offset so both
+        # comparisons stay monotone within each run, even during a clock fold.
+        variable: dict[tuple[str, int, timedelta | None], list[int]] = defaultdict(list)
+        for index, flow in enumerate(flows):
+            if flow.direction != "OUTBOUND" or flow.source_ip not in hosts:
+                continue
+            zone = flow.timestamp.tzinfo
+            if zone is None or type(zone) is timezone:
+                self.positions[flow.source_ip].append(index)
+            else:
+                variable[flow.source_ip, id(zone), flow.timestamp.utcoffset()].append(index)
+        self.variable_runs: dict[str, list[list[int]]] = defaultdict(list)
+        for (host, _, _), positions in variable.items():
+            positions.sort(key=self._timestamp)
+            self.variable_runs[host].append(positions)
+        for positions in self.positions.values():
+            positions.sort(key=self._timestamp)
+
+    def _runs(self, hosts: set[str]) -> Iterator[list[int]]:
+        for host in hosts:
+            if host in self.positions:
+                yield self.positions[host]
+            yield from self.variable_runs.get(host, ())
+
+    def _timestamp(self, index: int) -> datetime:
+        return self.flows[index].timestamp
+
+    def attacks(self, hosts: set[str], candidate: str, seed: datetime) -> list[Flow]:
+        # Search by elapsed time: adding 30 seconds to a near-max seed can overflow.
+        def elapsed(index: int) -> float:
+            return (self._timestamp(index) - seed).total_seconds()
+
+        matches: list[int] = []
+        for positions in self._runs(hosts):
+            start = bisect_left(positions, 1.0, key=elapsed)
+            stop = bisect_right(positions, 30.0, lo=start, key=elapsed)
+            matches.extend(
+                i for i in positions[start:stop] if self.flows[i].destination_ip != candidate
+            )
+        # Counter.most_common breaks ties by encounter order, not timestamp or host.
+        return [self.flows[i] for i in sorted(matches)]
+
+    def baseline_packets(self, hosts: set[str], target: str, seed: datetime) -> int:
+        lower = seed - timedelta(seconds=30)
+        packets = 0
+        for positions in self._runs(hosts):
+            start = bisect_left(positions, lower, key=self._timestamp)
+            stop = bisect_left(positions, seed, lo=start, key=self._timestamp)
+            for i in range(start, stop):
+                flow = self.flows[positions[i]]
+                if flow.destination_ip == target:
+                    packets += flow.packet_count
+        return packets
+
+
 @dataclass(frozen=True)
 class CommandAttackDetector:
     name: str = "command_attack_correlation"
@@ -462,40 +526,33 @@ class CommandAttackDetector:
                 if flow.protocol.upper() == "TCP" and id(flow) not in qualified_tcp:
                     continue
                 inbound[flow.source_ip].append((flow.destination_ip, flow))
-        result: list[Evidence] = []
+        eligible = {}
+        active_hosts: set[str] = set()
         for candidate, commands in inbound.items():
             hosts = {host for host, _ in commands}
-            if len(hosts) < minimum:
-                continue
+            if len(hosts) >= minimum:
+                eligible[candidate] = hosts
+                active_hosts.update(hosts)
+        if not eligible:
+            return []
+        windows = _CommandWindows(all_flows, active_hosts)
+        result: list[Evidence] = []
+        for candidate, hosts in eligible.items():
+            commands = inbound[candidate]
             seed = min(flow.timestamp for _, flow in commands)
-            attacks = [
-                flow
-                for flow in all_flows
-                if flow.direction == "OUTBOUND"
-                and flow.source_ip in hosts
-                and flow.destination_ip != candidate
-                and 1 <= (flow.timestamp - seed).total_seconds() <= 30
-            ]
+            attacks = windows.attacks(hosts, candidate, seed)
             if not attacks:
                 continue
             targets = Counter(
                 (flow.destination_ip, flow.destination_port, flow.protocol) for flow in attacks
             )
-            target, count = targets.most_common(1)[0]
+            target, _ = targets.most_common(1)[0]
             attack_packets = sum(
                 flow.packet_count
                 for flow in attacks
                 if (flow.destination_ip, flow.destination_port, flow.protocol) == target
             )
-            baseline = [
-                flow
-                for flow in all_flows
-                if flow.direction == "OUTBOUND"
-                and flow.source_ip in hosts
-                and flow.destination_ip == target[0]
-                and seed - timedelta(seconds=30) <= flow.timestamp < seed
-            ]
-            baseline_packets = sum(flow.packet_count for flow in baseline)
+            baseline_packets = windows.baseline_packets(hosts, target[0], seed)
             ratio = attack_packets / max(1, baseline_packets)
             affected = len({flow.source_ip for flow in attacks if flow.destination_ip == target[0]})
             if affected < minimum or ratio < 3:
@@ -860,6 +917,18 @@ class MultiSensorDetector:
         return result
 
 
+def _attempt_selections(context: AnalysisContext) -> Iterator[TCPSYNRetrySelection]:
+    if not isinstance(context, _BuiltinContext):
+        yield from bounded_syn_retry_selections(context)
+        return
+    # This is the last raw retry consumer in the trusted prefix. Release each
+    # profile (including its response-time indexes) after its last episode.
+    pending = deque(bounded_syn_retry_selections(context))
+    del context.retry_selections
+    while pending:
+        yield pending.popleft()
+
+
 @dataclass(frozen=True)
 class TCPCommunicationAttemptDetector:
     """Classify periodic outbound SYN retries without scoring them as C2."""
@@ -869,7 +938,7 @@ class TCPCommunicationAttemptDetector:
 
     def analyze(self, context: AnalysisContext) -> list[Evidence]:
         result: list[Evidence] = []
-        for selection in bounded_syn_retry_selections(context):
+        for selection in _attempt_selections(context):
             candidate = selection.candidate
             key = selection.key
             profile = selection.profile

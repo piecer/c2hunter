@@ -1,5 +1,8 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import pytest
 
 import c2hunter_analysis.detectors as detectors_module
 from c2hunter_analysis.detectors import (
@@ -223,6 +226,102 @@ def test_command_then_attack_correlates_direction_target_and_increase() -> None:
     assert (
         CommandAttackDetector().analyze(context(unknown + attacks, minimum_distinct_clients=3))
         == []
+    )
+
+
+@pytest.mark.parametrize("peers", [1, 32, 128, 512])
+def test_command_correlation_does_not_rescan_scoped_rows_per_peer(monkeypatch, peers):
+    hosts = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+    commands = [
+        flow(60, host, direction="INBOUND", destination=f"2001:db8::{i + 1:x}")
+        for i in range(peers)
+        for host in hosts
+    ]
+
+    class TrackedRows(list):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+    class TrackedTime(datetime):
+        subtractions = 0
+
+        def __sub__(self, other):
+            type(self).subtractions += 1
+            return super().__sub__(other)
+
+    outside = flow(91, hosts[0])
+    outside = replace(outside, timestamp=TrackedTime.fromisoformat(outside.timestamp.isoformat()))
+    rows = TrackedRows(commands + [outside] * (12_000 - len(commands)))
+    monkeypatch.setattr(AnalysisContext, "scoped_flows", lambda self: rows)
+    assert CommandAttackDetector().analyze(context(rows)) == []
+    # Qualification, inbound collection and indexing may each traverse the input.
+    assert rows.scans <= 4
+    # Grouping by host alone still rescans all of that host's out-of-window rows.
+    assert TrackedTime.subtractions <= 2 * len(rows)
+
+
+@pytest.mark.parametrize(
+    ("hour", "offsets", "ratio"),
+    [(6, [5, -1], 3.0), (5, [3605, 10], 15.0), (6, [5, -1, 10], 4.0)],
+)
+def test_command_windows_preserve_elapsed_and_baseline_across_clock_fold(hour, offsets, ratio):
+    seed = datetime(2026, 11, 1, hour, tzinfo=UTC)
+    local = ZoneInfo("America/New_York")
+    hosts = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+    commands = [replace(flow(0, host, direction="INBOUND"), timestamp=seed) for host in hosts]
+    attacks = [
+        replace(
+            flow(0, host, destination="198.51.100.1", packets=5),
+            timestamp=(seed + timedelta(seconds=offset)).astimezone(local),
+        )
+        for host, seconds in zip(hosts, [offsets, [5], [5]], strict=True)
+        for offset in seconds
+    ]
+    scope = AnalysisContext(
+        "fold", seed - timedelta(minutes=1), seed + timedelta(hours=2), commands + attacks
+    )
+    (match,) = CommandAttackDetector().analyze(scope)
+    assert match.metrics["increase_ratio"] == ratio
+    assert match.metrics["sample_count"] == 5 + sum(1 <= offset <= 30 for offset in offsets)
+
+
+def test_command_windows_keep_original_target_tie_order_and_ip_only_baseline():
+    a, b = "10.0.0.1", "10.0.0.2"
+    target, other = "198.51.100.1", "198.51.100.2"
+    first = flow(90, b, destination=target, packets=4)
+    commands = [flow(70, b, direction="INBOUND"), flow(60, a, direction="INBOUND")]
+    rows = [
+        first,
+        *commands,
+        *[flow(61, a, destination=other)] * 3,
+        flow(61, a, destination=target, packets=4),
+        first,
+        replace(flow(30, a, destination=target, port=53, packets=4), protocol="UDP"),
+        flow(29.999999, b, destination=target, packets=100),
+        flow(60, b, destination=target, packets=100),
+        flow(60.999999, b, destination=other),
+        flow(90.000001, b, destination=other),
+        flow(70, a, destination=C2),
+        flow(65, "10.0.0.3", destination=other),
+        flow(65, b, destination=other, sensor="other"),
+    ]
+    scoped = replace(context(rows, minimum_distinct_clients=2), selected_sensors=("s1",))
+    (evidence,) = CommandAttackDetector().analyze(scoped)
+    assert evidence.metrics == {
+        "command_size": 120,
+        "affected_hosts": 2,
+        "increase_ratio": 3.0,
+        "attack_target": target,
+        "target_port": 4444,
+        "target_protocol": "TCP",
+        "sample_count": 8,
+    }
+    assert (evidence.first_seen, evidence.last_seen) == (
+        commands[1].timestamp,
+        commands[0].timestamp,
     )
 
 

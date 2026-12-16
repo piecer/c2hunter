@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterator
 from datetime import datetime
 from ipaddress import ip_address, ip_network
-from typing import Any
+from operator import itemgetter
+from typing import Any, NamedTuple, TypedDict, Unpack
 
 _FLOW_ID_FIELDS = (
     "sensor_id",
@@ -56,17 +58,18 @@ def decorate_flow(
     internal_networks: list[str],
     current_label: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return _decorate_flow(job_id, record, internal_networks, current_label, identifier=None)
+    roles = _flow_roles(record, internal_networks)
+    return _decorate_flow(job_id, record, roles, current_label, identifier=None)
 
 
-def _decorate_flow(
-    job_id: str,
-    record: dict[str, Any],
-    internal_networks: list[str],
-    current_label: dict[str, Any] | None,
-    *,
-    identifier: str | None,
-) -> dict[str, Any]:
+class _Roles(NamedTuple):
+    internal_ip: str | None
+    external_ip: str | None
+    service_port: int | None
+    role_source: str | None
+
+
+def _flow_roles(record: dict[str, Any], internal_networks: list[str]) -> _Roles:
     source_ip = str(record["source_ip"])
     destination_ip = str(record["destination_ip"])
     direction = str(record.get("direction", "UNKNOWN")).upper()
@@ -97,6 +100,17 @@ def _decorate_flow(
             external_ip = source_ip
             service_port = record.get("source_port")
             role_source = "CIDR_FALLBACK"
+    return _Roles(internal_ip, external_ip, service_port, role_source)
+
+
+def _decorate_flow(
+    job_id: str,
+    record: dict[str, Any],
+    roles: _Roles,
+    current_label: dict[str, Any] | None,
+    *,
+    identifier: str | None,
+) -> dict[str, Any]:
     result = {
         field: _json_value(record.get(field))
         for field in _SNAPSHOT_FIELDS
@@ -106,10 +120,10 @@ def _decorate_flow(
         {
             "flow_id": flow_id(job_id, record) if identifier is None else identifier,
             "job_id": job_id,
-            "internal_ip": internal_ip,
-            "external_ip": external_ip,
-            "service_port": service_port,
-            "role_source": role_source,
+            "internal_ip": roles.internal_ip,
+            "external_ip": roles.external_ip,
+            "service_port": roles.service_port,
+            "role_source": roles.role_source,
             "has_payload": bool(record.get("payload_hash")),
             "current_label": current_label,
         }
@@ -117,10 +131,21 @@ def _decorate_flow(
     return result
 
 
-def filter_flows(
-    job: dict[str, Any],
+class _FlowFilters(TypedDict, total=False):
+    candidate_ip: str | None
+    direction: str | None
+    protocol: str | None
+    port: int | None
+    source_port: int | None
+    destination_port: int | None
+    has_payload: bool | None
+    exclude_matches: bool
+    include_filters: list[dict[str, Any]] | None
+    exclude_filters: list[dict[str, Any]] | None
+
+
+def _flow_filters(
     *,
-    labels: list[dict[str, Any]] | None = None,
     candidate_ip: str | None = None,
     direction: str | None = None,
     protocol: str | None = None,
@@ -131,14 +156,14 @@ def filter_flows(
     exclude_matches: bool = False,
     include_filters: list[dict[str, Any]] | None = None,
     exclude_filters: list[dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
-    candidate_ip = candidate_ip.strip() if candidate_ip and candidate_ip.strip() else None
-    direction = direction.strip() if direction and direction.strip() else None
-    protocol = protocol.strip() if protocol and protocol.strip() else None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def active(value: str | None) -> str | None:
+        return (value or "").strip() or None
+
     legacy_filter = {
-        "candidate_ip": candidate_ip,
-        "direction": direction,
-        "protocol": protocol,
+        "candidate_ip": active(candidate_ip),
+        "direction": active(direction),
+        "protocol": active(protocol),
         "port": port,
         "source_port": source_port,
         "destination_port": destination_port,
@@ -153,34 +178,94 @@ def filter_flows(
         (normalized_excludes if exclude_matches else normalized_includes).append(
             _normalize_filter(legacy_filter)
         )
-    latest_labels: dict[str, dict[str, Any]] = {}
-    if labels is None:
-        labels = []
-    for label in sorted(labels, key=lambda item: str(item.get("created_at", ""))):
-        latest_labels[str(label["flow_id"])] = label
-    result: list[dict[str, Any]] = []
+    return normalized_includes, normalized_excludes
+
+
+_FILTER_FIELDS = (
+    "source_ip",
+    "destination_ip",
+    "direction",
+    "protocol",
+    "source_port",
+    "destination_port",
+)
+
+
+def _matching_flows(
+    job: dict[str, Any], includes: list[dict[str, Any]], excludes: list[dict[str, Any]]
+) -> Iterator[tuple[str, str, dict[str, Any], _Roles]]:
     for raw in job.get("flow_records", []):
-        record = dict(raw)
-        job_id = str(job["id"])
-        identifier = flow_id(job_id, record)
-        decorated = _decorate_flow(
-            job_id,
-            record,
-            list(job["internal_networks"]),
-            latest_labels.get(identifier),
-            identifier=identifier,
-        )
-        include_match = not normalized_includes or any(
-            _matches_filter(decorated, **flow_filter) for flow_filter in normalized_includes
-        )
-        exclude_match = any(
-            _matches_filter(decorated, **flow_filter) for flow_filter in normalized_excludes
-        )
-        if not include_match or exclude_match:
-            continue
-        result.append(decorated)
-    result.sort(key=lambda item: (str(item.get("timestamp", "")), item["flow_id"]))
-    return result
+        record = raw if type(raw) is dict else dict(raw)
+        # Preserve ID and endpoint validation order even for off-page rows.
+        identifier = flow_id(str(job["id"]), record)
+        roles = _flow_roles(record, list(job["internal_networks"]))
+        if includes or excludes:
+            view = {
+                field: _json_value(record[field])
+                for field in _FILTER_FIELDS
+                if record.get(field) is not None
+            }
+            view["service_port"] = roles.service_port
+            view["has_payload"] = bool(record.get("payload_hash"))
+            included = not includes or any(_matches_filter(view, **f) for f in includes)
+            excluded = any(_matches_filter(view, **f) for f in excludes)
+            if not included or excluded:
+                continue
+        # Displayed timestamps can differ even when the canonical IDs are identical.
+        timestamp = record.get("timestamp")
+        stamp = "" if timestamp is None else str(_json_value(timestamp))
+        yield stamp, identifier, record, roles
+
+
+def _review_rows(
+    job: dict[str, Any],
+    labels: list[dict[str, Any]] | None,
+    window: slice | None,
+    filters: _FlowFilters,
+) -> tuple[list[dict[str, Any]], int]:
+    includes, excludes = _flow_filters(**filters)
+    latest_labels: dict[str, dict[str, Any]] = {}
+    for label in sorted(labels or [], key=lambda item: str(item.get("created_at", ""))):
+        latest_labels[str(label["flow_id"])] = label
+    matches = _matching_flows(job, includes, excludes)
+    total = None
+    if window is not None:
+        ordered = sorted(matches, key=itemgetter(0, 1))
+        total = len(ordered)
+        matches = iter(ordered[window])
+    items = [
+        _decorate_flow(str(job["id"]), record, roles, latest_labels.get(key), identifier=key)
+        for _, key, record, roles in matches
+    ]
+    if total is None:
+        # Label and guidance callers need every row. Sort the final list itself
+        # rather than retaining a second list of all the intermediate matches.
+        items.sort(key=lambda item: (str(item.get("timestamp", "")), item["flow_id"]))
+        total = len(items)
+    return items, total
+
+
+def filter_flows(
+    job: dict[str, Any],
+    *,
+    labels: list[dict[str, Any]] | None = None,
+    **filters: Unpack[_FlowFilters],
+) -> list[dict[str, Any]]:
+    items, _ = _review_rows(job, labels, None, filters)
+    return items
+
+
+def flow_page(
+    job: dict[str, Any],
+    *,
+    labels: list[dict[str, Any]],
+    page: int,
+    page_size: int,
+    **filters: Unpack[_FlowFilters],
+) -> dict[str, Any]:
+    start = (page - 1) * page_size
+    items, total = _review_rows(job, labels, slice(start, start + page_size), filters)
+    return {"items": items, "page": page, "page_size": page_size, "total": total}
 
 
 def compile_packet_filter_groups(
