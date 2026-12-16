@@ -56,6 +56,17 @@ def decorate_flow(
     internal_networks: list[str],
     current_label: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    return _decorate_flow(job_id, record, internal_networks, current_label, identifier=None)
+
+
+def _decorate_flow(
+    job_id: str,
+    record: dict[str, Any],
+    internal_networks: list[str],
+    current_label: dict[str, Any] | None,
+    *,
+    identifier: str | None,
+) -> dict[str, Any]:
     source_ip = str(record["source_ip"])
     destination_ip = str(record["destination_ip"])
     direction = str(record.get("direction", "UNKNOWN")).upper()
@@ -93,7 +104,7 @@ def decorate_flow(
     }
     result.update(
         {
-            "flow_id": flow_id(job_id, record),
+            "flow_id": flow_id(job_id, record) if identifier is None else identifier,
             "job_id": job_id,
             "internal_ip": internal_ip,
             "external_ip": external_ip,
@@ -124,19 +135,6 @@ def filter_flows(
     candidate_ip = candidate_ip.strip() if candidate_ip and candidate_ip.strip() else None
     direction = direction.strip() if direction and direction.strip() else None
     protocol = protocol.strip() if protocol and protocol.strip() else None
-    if exclude_matches and all(
-        value is None
-        for value in (
-            candidate_ip,
-            direction,
-            protocol,
-            port,
-            source_port,
-            destination_port,
-            has_payload,
-        )
-    ):
-        raise ValueError("at least one exclusion condition is required")
     legacy_filter = {
         "candidate_ip": candidate_ip,
         "direction": direction,
@@ -147,6 +145,8 @@ def filter_flows(
         "has_payload": has_payload,
     }
     legacy_filter = {key: value for key, value in legacy_filter.items() if value is not None}
+    if exclude_matches and not legacy_filter:
+        raise ValueError("at least one exclusion condition is required")
     normalized_includes = [_normalize_filter(item) for item in include_filters or []]
     normalized_excludes = [_normalize_filter(item) for item in exclude_filters or []]
     if legacy_filter:
@@ -161,12 +161,14 @@ def filter_flows(
     result: list[dict[str, Any]] = []
     for raw in job.get("flow_records", []):
         record = dict(raw)
-        identifier = flow_id(str(job["id"]), record)
-        decorated = decorate_flow(
-            str(job["id"]),
+        job_id = str(job["id"])
+        identifier = flow_id(job_id, record)
+        decorated = _decorate_flow(
+            job_id,
             record,
             list(job["internal_networks"]),
             latest_labels.get(identifier),
+            identifier=identifier,
         )
         include_match = not normalized_includes or any(
             _matches_filter(decorated, **flow_filter) for flow_filter in normalized_includes

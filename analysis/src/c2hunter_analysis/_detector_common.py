@@ -6,6 +6,7 @@ This lower-level module must not import the detector registry or detector famili
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import cached_property
 
 from .domain import AnalysisContext, Evidence, Flow
 from .tcp_sessions import qualified_candidate_groups
@@ -47,8 +48,23 @@ def _candidate_host(context: AnalysisContext, flow: Flow) -> tuple[str, str] | N
     return None
 
 
+class _BuiltinContext(AnalysisContext):
+    """Short-lived view for one uninterrupted run of the built-in detectors."""
+
+    @cached_property
+    def groups(self) -> dict[str, list[tuple[str, Flow]]]:
+        return qualified_candidate_groups(self)
+
+    @classmethod
+    def groups_for(cls, context: AnalysisContext) -> dict[str, list[tuple[str, Flow]]]:
+        if not isinstance(context, cls):
+            return qualified_candidate_groups(context)
+        # Isolate each consumer's containers, not the identity-sensitive Flow objects.
+        return {peer: rows.copy() for peer, rows in context.groups.items()}
+
+
 def _groups(context: AnalysisContext) -> dict[str, list[tuple[str, Flow]]]:
-    return qualified_candidate_groups(context)
+    return _BuiltinContext.groups_for(context)
 
 
 def _service_port(context: AnalysisContext, flow: Flow) -> int | None:

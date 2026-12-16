@@ -51,7 +51,7 @@
 | 앱 자원 조립과 라우터 등록 순서 | `controller/src/c2hunter_controller/app.py` | `create_app` | `controller/tests/test_controller_route_contract.py` | `test_effective_route_inventory` |
 | 보안·요청 관측 미들웨어와 HTTP 오류 응답 | `controller/src/c2hunter_controller/controller_http.py` | `install_http_boundary` | `controller/tests/test_operational_sensor_api.py` | `test_health_readiness_metrics_and_structured_validation_error` |
 | 앱별 메트릭 등록과 관측 실패 격리 | `controller/src/c2hunter_controller/controller_metrics.py` | `bind_metrics` | `controller/tests/test_ai_analysis_api.py` | `test_ai_metrics_failure_does_not_fail_enqueue` |
-| 메모리 목록의 페이지 분할과 전체 건수 | `controller/src/c2hunter_controller/api_pagination.py` | `_page` | `controller/tests/test_analysis_jobs_router.py` | `test_list_projects_all_matches_before_pagination_and_detail_uses_summary` |
+| 메모리 목록의 페이지 분할과 전체 건수 | `controller/src/c2hunter_controller/api_pagination.py` | `_page` | `controller/tests/test_analysis_jobs_router.py` | `test_list_projects_only_the_requested_page_and_detail_uses_summary` |
 | 개발용 로그인 허용 여부와 세션 발급 | `controller/src/c2hunter_controller/dev_login_api.py` | `dev_login_router` | `controller/tests/test_web_api_contract.py` | `test_development_login_is_disabled_by_default_and_explicit_when_enabled` |
 | 센서 등록·인증 토큰 해시 | `controller/src/c2hunter_controller/sensor_identity.py` | `_token_hash` | `controller/tests/test_sensor_gateway_api.py` | `test_enrollment_returns_secret_once_and_persists_only_hash` |
 | 센서 등록 요청 발급·조회·철회·수락 | `controller/src/c2hunter_controller/enrollments_api.py` | `enrollments_router` | `controller/tests/test_sensor_gateway_api.py` | `test_enrollment_returns_secret_once_and_persists_only_hash` |
