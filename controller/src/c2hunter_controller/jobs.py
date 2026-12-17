@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -213,8 +213,15 @@ def build_job(
     }
 
 
+def _ignore_evaluation_stage(stage: str, value: Any) -> None:
+    """Default observer preserves existing callers without retaining trace data."""
+
+
 def evaluate_candidates(
-    job: dict[str, Any], allowlist: list[dict[str, Any]] | None = None
+    job: dict[str, Any],
+    allowlist: list[dict[str, Any]] | None = None,
+    *,
+    observe: Callable[[str, Any], None] = _ignore_evaluation_stage,
 ) -> list[Any]:
     flows = normalize_flows(
         job["flow_records"], require_timestamp=True, parse_timestamp=datetime.fromisoformat
@@ -237,7 +244,9 @@ def evaluate_candidates(
     parameters = context.parameters
     configured_directory = os.getenv("C2HUNTER_CUSTOM_DETECTORS_DIR")
     detector_directory = normalize_custom_detector_directory(configured_directory)
+    observe("CONTEXT", context)
     evidence = run_detectors(context, detectors=_DETECTOR_REGISTRY.get(detector_directory))
+    observe("POST_DETECTOR_GATE", evidence)
     scored = score_candidates(
         evidence,
         allowlist=entries,
@@ -245,6 +254,7 @@ def evaluate_candidates(
         traffic_profiles=context.candidate_traffic_profiles(),
         **scoring_options(parameters),
     )
+    observe("SCORED", scored)
     return scored
 
 
