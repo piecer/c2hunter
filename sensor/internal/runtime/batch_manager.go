@@ -2,7 +2,9 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"iter"
 	"sync"
 	"time"
 
@@ -13,10 +15,10 @@ import (
 // BatchStore is the durable storage contract used by BatchManager.
 type BatchStore interface {
 	Put(spool.Batch) error
-	Pending() ([]spool.Batch, error)
+	Due(time.Time, bool) iter.Seq2[spool.Batch, error]
 	ACK(string) error
 	Retry(string) error
-	Loss() spool.LossReport
+	Stats() (uint64, spool.LossReport)
 }
 
 type BatchManagerConfig struct {
@@ -35,6 +37,7 @@ type BatchManager struct {
 	uploadNow        chan struct{}
 	startOnce        sync.Once
 	done             chan struct{}
+	metricsMu        sync.Mutex
 	mu               sync.RWMutex
 	snapshot         CaptureSnapshot
 	queueLostBatches uint64
@@ -125,7 +128,10 @@ func (m *BatchManager) writeLoop(ctx context.Context) {
 }
 
 func (m *BatchManager) write(batch spool.Batch) {
-	if err := m.cfg.Store.Put(batch); err != nil && !isDuplicate(err) {
+	err := m.cfg.Store.Put(batch)
+	if errors.Is(err, spool.ErrMaintenance) {
+		m.fail(err.Error())
+	} else if err != nil && !isDuplicate(err) {
 		m.recordLocalLoss(batch, "spool write failed: "+err.Error())
 		return
 	}
@@ -157,16 +163,19 @@ func (m *BatchManager) uploadLoop(ctx context.Context, writerDone <-chan struct{
 }
 
 func (m *BatchManager) drain(ctx context.Context, force bool) {
-	pending, err := m.cfg.Store.Pending()
-	if err != nil {
-		m.fail("spool read failed: " + err.Error())
+	if ctx.Err() != nil {
 		return
 	}
 	now := m.cfg.Now()
 	hadError := false
-	for _, stored := range pending {
+	for stored, err := range m.cfg.Store.Due(now, force) {
 		if ctx.Err() != nil {
 			break
+		}
+		if err != nil {
+			hadError = true
+			m.fail("spool read failed: " + err.Error())
+			continue
 		}
 		if !force && !stored.NextAttempt.IsZero() && stored.NextAttempt.After(now) {
 			continue
@@ -183,7 +192,9 @@ func (m *BatchManager) drain(ctx context.Context, force bool) {
 			if err == nil {
 				err = fmt.Errorf("batch %s was not acknowledged", completed.BatchID)
 			}
-			_ = m.cfg.Store.Retry(stored.ID)
+			if retryErr := m.cfg.Store.Retry(stored.ID); retryErr != nil {
+				err = fmt.Errorf("%w; spool retry failed: %w", err, retryErr)
+			}
 			m.fail("flow batch upload failed: " + err.Error())
 			if force {
 				continue
@@ -208,16 +219,10 @@ func (m *BatchManager) drain(ctx context.Context, force bool) {
 }
 
 func (m *BatchManager) refreshMetrics() {
-	pending, err := m.cfg.Store.Pending()
-	if err != nil {
-		m.fail("spool read failed: " + err.Error())
-		return
-	}
-	var bytes uint64
-	for _, stored := range pending {
-		bytes += uint64(len(stored.Data))
-	}
-	loss := m.cfg.Store.Loss()
+	// Serialize writer and uploader snapshots without blocking Enqueue on disk.
+	m.metricsMu.Lock()
+	defer m.metricsMu.Unlock()
+	bytes, loss := m.cfg.Store.Stats()
 	m.mu.Lock()
 	m.snapshot.PendingBytes = bytes
 	m.snapshot.LostBatches = loss.Batches + m.queueLostBatches
@@ -235,8 +240,8 @@ func (m *BatchManager) recordLocalLoss(batch spool.Batch, message string) {
 	m.mu.Lock()
 	m.queueLostBatches++
 	m.queueLostBytes += uint64(len(batch.Data))
-	m.snapshot.LostBatches = m.queueLostBatches
-	m.snapshot.LostBytes = m.queueLostBytes
+	m.snapshot.LostBatches++
+	m.snapshot.LostBytes += uint64(len(batch.Data))
 	m.snapshot.LastError = message
 	m.mu.Unlock()
 }
