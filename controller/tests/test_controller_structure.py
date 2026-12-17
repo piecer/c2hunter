@@ -58,6 +58,26 @@ def package(tmp_path: Path, files: dict[str, str]) -> Path:
     return root
 
 
+@pytest.mark.parametrize("module", ["c2_evaluation_publication", "c2_evaluation"])
+def test_offline_publication_is_a_dedicated_composition_root(gate, tmp_path, module):
+    root = package(
+        tmp_path,
+        {
+            "repositories.py": "class SQLiteRepository: pass",
+            f"{module}.py": "from .repositories import SQLiteRepository",
+        },
+    )
+    expected = (
+        []
+        if module == "c2_evaluation_publication"
+        else [
+            "c2_evaluation.py:1: forbidden implementation import: "
+            "c2hunter_controller.repositories.SQLiteRepository"
+        ]
+    )
+    assert gate.check_structure(root) == expected
+
+
 def test_does_not_execute_sources_or_require_third_party_imports(gate, tmp_path):
     root = package(tmp_path, {"view.py": "import absent_dependency\nraise RuntimeError()"})
     assert gate.check_structure(root) == []

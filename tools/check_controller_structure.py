@@ -31,6 +31,7 @@ ASSEMBLY = {
     "pcap_export_worker",
     "pcap_offset_index_worker",
     "migrate",
+    "c2_evaluation_publication",  # Opt-in offline, invocation-owned SQLite assembly only.
 }
 IMPLEMENTATIONS = {
     "MemoryRepository",
