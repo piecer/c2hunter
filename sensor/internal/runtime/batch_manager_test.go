@@ -3,6 +3,10 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
+	"iter"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -56,8 +60,27 @@ func (s *batchStoreStub) ACK(id string) error {
 	return nil
 }
 
-func (*batchStoreStub) Retry(string) error     { return nil }
-func (*batchStoreStub) Loss() spool.LossReport { return spool.LossReport{} }
+func (*batchStoreStub) Retry(string) error { return nil }
+
+func (s *batchStoreStub) Due(now time.Time, force bool) iter.Seq2[spool.Batch, error] {
+	return func(yield func(spool.Batch, error) bool) {
+		batches, _ := s.Pending()
+		for _, b := range batches {
+			if (force || !b.NextAttempt.After(now)) && !yield(b, nil) {
+				return
+			}
+		}
+	}
+}
+
+func (s *batchStoreStub) Stats() (uint64, spool.LossReport) {
+	batches, _ := s.Pending()
+	var total uint64
+	for _, b := range batches {
+		total += uint64(len(b.Data))
+	}
+	return total, spool.LossReport{}
+}
 
 type countingFlowUploader struct {
 	mu      sync.Mutex
@@ -267,5 +290,129 @@ func TestBatchManagerShutdownWaitsForDurableWriteBeforeFinalUpload(t *testing.T)
 	}
 	if got := uploader.count(batch.ID); got != 1 {
 		t.Fatalf("final upload count = %d", got)
+	}
+}
+
+func TestBatchManagerCombinesEvictionAndLocalLossWithoutDoubleCounting(t *testing.T) {
+	now := time.Unix(500, 0)
+	clock := func() time.Time { return now }
+	dir := t.TempDir()
+	store := openTestSpool(t, dir, clock)
+	old := encodedTestBatch(t, "old")
+	old.CreatedAt = now
+	if err := store.Put(old); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewBatchManager(BatchManagerConfig{Store: store, Uploader: &countingFlowUploader{}, QueueSize: 1, Now: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Hour)
+	path := filepath.Join(dir, ".loss.json")
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	kept := encodedTestBatch(t, "kept-longer")
+	kept.CreatedAt = now
+	m.write(kept)
+	if got := m.Snapshot(); got.LastError == "" || got.PendingBytes != uint64(len(kept.Data)) || got.LostBytes != uint64(len(old.Data)) || got.LostBatches != 1 {
+		t.Fatalf("committed batch counted as lost: %+v", got)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	m.drain(context.Background(), false)
+	if !m.Enqueue(kept) || m.Enqueue(old) {
+		t.Fatal("unexpected queue admission")
+	}
+	if got := m.Snapshot(); got.LostBatches != 2 || got.LostBytes != 2*uint64(len(old.Data)) || got.PendingBytes != 0 {
+		t.Fatalf("queue loss masked eviction: %+v", got)
+	}
+	if loss := openTestSpool(t, dir, clock).Loss(); loss.Batches != 1 || loss.Bytes != uint64(len(old.Data)) {
+		t.Fatal(loss)
+	}
+}
+
+func TestBatchManagerOutageRestartAndRecovery(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(500, 0)
+	clock := func() time.Time { return now }
+	up := &uploadStub{err: errors.New("offline")}
+	start := func() *BatchManager {
+		m, err := NewBatchManager(BatchManagerConfig{Store: openTestSpool(t, dir, clock), Uploader: up, QueueSize: 1, Now: clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	m := start()
+	var size uint64
+	const count = 128
+	for i := range count {
+		b := encodedTestBatch(t, fmt.Sprintf("batch-%03d", i))
+		b.CreatedAt = now.Add(time.Duration(i-count) * time.Second)
+		size += uint64(len(b.Data))
+		m.write(b)
+	}
+	ctx := context.Background()
+	for range count {
+		m.drain(ctx, false)
+	}
+	if got := m.Snapshot(); got.PendingBytes != size || got.LostBatches != 0 || got.LastError == "" || len(up.snapshot()) != count {
+		t.Fatalf("outage: %+v calls: %d", got, len(up.snapshot()))
+	}
+	m = start()
+	up.err = nil
+	now = now.Add(time.Second - time.Nanosecond)
+	m.drain(ctx, false)
+	if got := m.Snapshot(); got.PendingBytes != size || len(up.snapshot()) != count {
+		t.Fatalf("premature retry: %+v", got)
+	}
+	now = now.Add(time.Nanosecond)
+	m.drain(ctx, false)
+	calls := up.snapshot()
+	if got := m.Snapshot(); got.PendingBytes != 0 || got.LostBatches != 0 || got.LastError != "" || len(calls) != 2*count {
+		t.Fatalf("recovery: %+v calls: %d", got, len(calls))
+	}
+	for i := range count {
+		if calls[i].BatchID != fmt.Sprintf("batch-%03d", i) || calls[i+count].BatchID != calls[i].BatchID {
+			t.Fatalf("unexpected order or changed ID at %d", i)
+		}
+	}
+	if pending, err := openTestSpool(t, dir, clock).Pending(); err != nil || len(pending) != 0 {
+		t.Fatalf("after ACK: %d remain, %v", len(pending), err)
+	}
+}
+
+type ackUploader struct{ ack flowbatch.ACK }
+
+func (u *ackUploader) UploadFlowBatch(context.Context, flowbatch.Batch) (flowbatch.ACK, error) {
+	return u.ack, nil
+}
+
+func TestBatchManagerForceRetriesWrongACKAndAcceptsDuplicate(t *testing.T) {
+	now := time.Unix(500, 0)
+	clock := func() time.Time { return now }
+	store := openTestSpool(t, t.TempDir(), clock)
+	up := &ackUploader{ack: flowbatch.ACK{BatchID: "wrong", Accepted: true}}
+	m, err := NewBatchManager(BatchManagerConfig{Store: store, Uploader: up, QueueSize: 1, Now: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := encodedTestBatch(t, "expected")
+	b.CreatedAt, b.NextAttempt = now, now.Add(time.Minute)
+	m.write(b)
+	m.drain(context.Background(), true)
+	got, err := store.Pending()
+	if err != nil || len(got) != 1 || got[0].Attempts != 1 || m.Snapshot().LastError == "" {
+		t.Fatal(got, err, m.Snapshot())
+	}
+	up.ack = flowbatch.ACK{BatchID: b.ID, Duplicate: true}
+	m.drain(context.Background(), true)
+	if got, err := store.Pending(); err != nil || len(got) != 0 || m.Snapshot().PendingBytes != 0 || m.Snapshot().LastError != "" {
+		t.Fatal(got, err, m.Snapshot())
 	}
 }
