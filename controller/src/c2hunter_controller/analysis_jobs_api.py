@@ -209,6 +209,7 @@ def analysis_jobs_routers(
         source_type: str | None = None,
         search: str | None = Query(default=None, max_length=200),
         sort: str = "-created_at",
+        view: Literal["default", "history"] = "default",
     ) -> dict[str, Any]:
         return service.list_jobs(
             repo,
@@ -219,6 +220,7 @@ def analysis_jobs_routers(
             source_type=source_type,
             search=search,
             sort=sort,
+            history=view == "history",
         )
 
     @creation_router.get("/api/v1/analysis-jobs/{job_id}")

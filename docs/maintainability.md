@@ -61,6 +61,8 @@
 | 작업 생성·조회와 재분석의 라우터 등록 그룹 | `controller/src/c2hunter_controller/analysis_jobs_api.py` | `analysis_jobs_routers` | `controller/tests/test_analysis_jobs_router.py` | `test_registration_groups_keep_names_and_order` |
 | 요청 동일성·멱등 재시도와 정상 참조 스냅샷 | `controller/src/c2hunter_controller/analysis_job_requests.py` | `RequestIdentity` | `controller/tests/test_analysis_jobs_router.py` | `test_ordinary_ddos_replay_preserves_omission_and_checks_reference_before_binding` |
 | 작업 목록 요약과 일반 요청의 센서 검증·예약·실행 선택 | `controller/src/c2hunter_controller/analysis_job_service.py` | `create_job` | `controller/tests/test_analysis_jobs_router.py` | `test_sensor_admission_precedes_allocation_and_historical_dispatch` |
+| 이력 페이지 선택·경고를 보존하는 목록 전용 응답 | `controller/src/c2hunter_controller/job_history.py` | `history_row` | `controller/tests/test_repository_contracts.py` | `test_history_page_and_compact_report_contract` |
+| 대시보드 집계와 우선 후보 5건의 분리 조회 | `controller/src/c2hunter_controller/_dashboard_storage.py` | `sqlite_dashboard` | `controller/tests/test_repository_contracts.py` | `test_dashboard_projection_contract` |
 | 단일 요청 PCAP 파싱·예약·저장·전송 | `controller/src/c2hunter_controller/analysis_job_binary.py` | `create_job` | `controller/tests/test_analysis_jobs_router.py` | `test_binary_only_winner_enqueues_after_metadata_save` |
 | 단계별 PCAP 업로드의 크기 제한과 원본 확정 | `controller/src/c2hunter_controller/analysis_job_upload.py` | `upload_capture` | `controller/tests/test_analysis_jobs_router.py` | `test_staged_capture_is_immutable_and_retries_do_not_republish` |
 | 재분석 원본·옵션 검증과 자식 작업 예약 | `controller/src/c2hunter_controller/reanalysis_service.py` | `reanalyze` | `controller/tests/test_analysis_jobs_router.py` | `test_reanalysis_durable_winner_only_and_reservation_loser_conflict` |

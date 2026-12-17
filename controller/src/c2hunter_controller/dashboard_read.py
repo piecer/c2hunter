@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime, timedelta
+from heapq import nlargest
 from typing import TYPE_CHECKING, Any
 
 from .candidate_read import (
     _candidate_workflow_counts,
-    _candidate_workflow_index,
     _candidate_workflow_status,
     _public_candidate,
     _with_candidate_workflow,
@@ -27,29 +28,93 @@ def _utc_datetime(value: Any) -> datetime | None:
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
-def _dashboard_candidates(
-    repo: DashboardReader, jobs: list[dict[str, Any]]
-) -> tuple[list[dict[str, Any]], int]:
-    jobs_by_id = {str(job["id"]): job for job in jobs}
-    workflow = _candidate_workflow_index(repo)
-    candidates = [
-        _public_candidate(_with_candidate_workflow(candidate, workflow), job)
-        for job_id, candidate_set in repo.list_candidate_sets().items()
-        if (job := jobs_by_id.get(job_id)) is not None
-        for candidate in candidate_set
-        if not candidate.get("excluded", False)
+Row = dict[str, Any]
+_MIN_UTC = datetime.min.replace(tzinfo=UTC)
+# Parent, storage key, candidate. Memory uses the row directly so duplicate
+# IDs in a legacy snapshot remain separate occurrences.
+CandidateRow = tuple[str, str, Row]
+
+
+def _trend_hours(now: datetime) -> dict[datetime, int]:
+    start = now.replace(minute=0, second=0, microsecond=0)
+    return {start - timedelta(hours=i): 0 for i in range(23, -1, -1)}
+
+
+def _observe(trend: dict[datetime, int], first: datetime | None, now: datetime) -> None:
+    if first is not None and first <= now:
+        hour = first.replace(minute=0, second=0, microsecond=0)
+        if hour in trend:
+            trend[hour] += 1
+
+
+def _hours(trend: dict[datetime, int]) -> list[Row]:
+    return [{"hour": hour.isoformat(), "count": count} for hour, count in trend.items()]
+
+
+def _priority_rows(
+    rows: Iterable[CandidateRow],
+    parents: dict[str, Row],
+    workflow: dict[str, Row],
+    now: datetime,
+    counts: dict[str, int],
+    trend: dict[datetime, int],
+) -> Iterator[CandidateRow]:
+    cutoff = now - timedelta(hours=24)
+    for job_id, key, row in rows:
+        if job_id not in parents or row.get("excluded", False):
+            continue
+        # Preserve public projection validation even for non-displayed rows.
+        candidate = _with_candidate_workflow(row, workflow)
+        for field in ("flow_count", "packet_count", "byte_count"):
+            int(candidate.get(field) or 0)
+        status = _candidate_workflow_status(candidate).lower()
+        if candidate.get("candidate_kind") == "COMMUNICATION_STATUS":
+            counts["communication_status"] += 1
+            continue
+        counts["total"] += 1
+        severity = str(candidate.get("severity", "LOW")).upper()
+        if severity in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}:
+            counts[severity.lower()] += 1
+        first = _utc_datetime(candidate.get("first_seen"))
+        counts["new_24h"] += (first or _MIN_UTC) >= cutoff
+        _observe(trend, first, now)
+        counts[status] += 1
+        if status in {"action_completed", "false_positive"}:
+            counts["done"] += 1
+        else:
+            yield job_id, key, candidate
+
+
+def dashboard_data(
+    jobs: list[Row],
+    rows: Iterable[CandidateRow],
+    workflow: dict[str, Row],
+    now: datetime,
+    fetch: Callable[[list[CandidateRow]], list[Row]],
+) -> Row:
+    """Aggregate once in storage order. Only the five winners need evidence."""
+    parents = {str(job["id"]): job for job in jobs}
+    trend = _trend_hours(now)
+    counts = dict.fromkeys(
+        ("total", "communication_status", "critical", "high", "medium", "low", "new_24h"), 0
+    )
+    counts.update(_candidate_workflow_counts([]))
+    winners = nlargest(
+        5,
+        _priority_rows(rows, parents, workflow, now, counts, trend),
+        key=lambda item: str(item[2].get("last_seen", "")),
+    )
+    priority = [
+        _public_candidate(_with_candidate_workflow(full, workflow), parents[job_id])
+        for (job_id, _, _), full in zip(winners, fetch(winners), strict=True)
     ]
-    threat_candidates = [
-        candidate
-        for candidate in candidates
-        if candidate.get("candidate_kind", "C2") != "COMMUNICATION_STATUS"
-    ]
-    communication_status_candidates = [
-        candidate
-        for candidate in candidates
-        if candidate.get("candidate_kind") == "COMMUNICATION_STATUS"
-    ]
-    return threat_candidates, len(communication_status_candidates)
+    return {
+        "analyses": _analysis_counts(jobs, now - timedelta(hours=24)),
+        "recent_analyses": nlargest(5, jobs, key=lambda job: str(job.get("created_at", ""))),
+        "candidates": counts,
+        "candidate_trend": _hours(trend),
+        "priority_candidates": priority,
+    }
 
 
 def _sensor_statuses(
@@ -103,30 +168,10 @@ def _sensor_quality(
 def _candidate_trend(
     threat_candidates: list[dict[str, Any]], generated_at: datetime
 ) -> list[dict[str, Any]]:
-    hour_start = generated_at.replace(minute=0, second=0, microsecond=0)
-    trend_hours = [hour_start - timedelta(hours=offset) for offset in range(23, -1, -1)]
-    trend_counts = {hour: 0 for hour in trend_hours}
+    trend = _trend_hours(generated_at)
     for candidate in threat_candidates:
-        first_seen = _utc_datetime(candidate.get("first_seen"))
-        if first_seen is None or first_seen < trend_hours[0] or first_seen > generated_at:
-            continue
-        bucket = first_seen.replace(minute=0, second=0, microsecond=0)
-        if bucket in trend_counts:
-            trend_counts[bucket] += 1
-    return [{"hour": hour.isoformat(), "count": trend_counts[hour]} for hour in trend_hours]
-
-
-def _priority_candidates(threat_candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return sorted(
-        (
-            candidate
-            for candidate in threat_candidates
-            if _candidate_workflow_status(candidate)
-            in {"NEEDS_REVIEW", "IN_REVIEW", "ACTION_REQUIRED", "ACTION_IN_PROGRESS"}
-        ),
-        key=lambda candidate: str(candidate.get("last_seen", "")),
-        reverse=True,
-    )[:5]
+        _observe(trend, _utc_datetime(candidate.get("first_seen")), generated_at)
+    return _hours(trend)
 
 
 def _sensor_attention(
@@ -202,13 +247,17 @@ def _prioritize_attention(
     )[:8]
 
 
-def _finished_since(jobs: list[dict[str, Any]], status: str, window_start: datetime) -> int:
-    return sum(
-        job.get("status") == status
-        and (_utc_datetime(job.get("completed_at")) or datetime.min.replace(tzinfo=UTC))
-        >= window_start
-        for job in jobs
-    )
+def _count_job(
+    job: Row, by_status: dict[str, int], finished: dict[str, int], window_start: datetime
+) -> None:
+    status = job.get("status")
+    if not isinstance(status, str):
+        return
+    if status in by_status:
+        by_status[status] += 1
+    elif status in finished:
+        completed = _utc_datetime(job.get("completed_at")) or _MIN_UTC
+        finished[status] += completed >= window_start
 
 
 def _analysis_counts(jobs: list[dict[str, Any]], window_start: datetime) -> dict[str, Any]:
@@ -219,15 +268,19 @@ def _analysis_counts(jobs: list[dict[str, Any]], window_start: datetime) -> dict
         "INGESTING",
         "ANALYZING",
     }
+    by_status = dict.fromkeys(active_statuses, 0)
+    finished = dict.fromkeys(("COMPLETED", "FAILED", "PARTIALLY_COMPLETED"), 0)
+    active = 0
+    for job in jobs:
+        active += str(job.get("status")) in active_statuses
+        _count_job(job, by_status, finished, window_start)
     return {
         "total": len(jobs),
-        "active": sum(str(job.get("status")) in active_statuses for job in jobs),
-        "by_status": {
-            status: sum(job.get("status") == status for job in jobs) for status in active_statuses
-        },
-        "completed_24h": _finished_since(jobs, "COMPLETED", window_start),
-        "failed_24h": _finished_since(jobs, "FAILED", window_start),
-        "partially_completed_24h": _finished_since(jobs, "PARTIALLY_COMPLETED", window_start),
+        "active": active,
+        "by_status": by_status,
+        "completed_24h": finished["COMPLETED"],
+        "failed_24h": finished["FAILED"],
+        "partially_completed_24h": finished["PARTIALLY_COMPLETED"],
     }
 
 
@@ -237,29 +290,14 @@ def _dashboard_snapshot(
     heartbeat_timeout_seconds: int = 30,
 ) -> dict[str, Any]:
     generated_at = (now or datetime.now(UTC)).astimezone(UTC)
-    window_start = generated_at - timedelta(hours=24)
     sensors = repo.list_sensors()
-    jobs = repo.list_jobs()
-    threat_candidates, communication_count = _dashboard_candidates(repo, jobs)
+    data = repo.query_dashboard(generated_at)
+    priority_candidates = data["priority_candidates"]
+    recent_analyses = data["recent_analyses"]
 
     sensor_status_by_id = _sensor_statuses(sensors, generated_at, heartbeat_timeout_seconds)
     sensor_statuses = list(sensor_status_by_id.values())
     sensor_quality = _sensor_quality(sensors, sensor_status_by_id)
-    severity_counts = {
-        severity: sum(
-            str(candidate.get("severity", "LOW")).upper() == severity
-            for candidate in threat_candidates
-        )
-        for severity in ("CRITICAL", "HIGH", "MEDIUM", "LOW")
-    }
-    candidate_trend = _candidate_trend(threat_candidates, generated_at)
-    workflow_counts = _candidate_workflow_counts(threat_candidates)
-    priority_candidates = _priority_candidates(threat_candidates)
-    recent_analyses = sorted(
-        jobs,
-        key=lambda job: str(job.get("created_at", "")),
-        reverse=True,
-    )[:5]
     attention = _prioritize_attention(
         _sensor_attention(sensors, sensor_status_by_id),
         _analysis_attention(recent_analyses),
@@ -277,22 +315,9 @@ def _dashboard_snapshot(
                 int(sensor.get("dropped_packets", 0) or 0) for sensor in sensors
             ),
         },
-        "analyses": _analysis_counts(jobs, window_start),
-        "candidates": {
-            "total": len(threat_candidates),
-            "communication_status": communication_count,
-            "critical": severity_counts["CRITICAL"],
-            "high": severity_counts["HIGH"],
-            "medium": severity_counts["MEDIUM"],
-            "low": severity_counts["LOW"],
-            "new_24h": sum(
-                (_utc_datetime(candidate.get("first_seen")) or datetime.min.replace(tzinfo=UTC))
-                >= window_start
-                for candidate in threat_candidates
-            ),
-            **workflow_counts,
-        },
-        "candidate_trend": candidate_trend,
+        "analyses": data["analyses"],
+        "candidates": data["candidates"],
+        "candidate_trend": data["candidate_trend"],
         "priority_candidates": [
             {
                 "id": candidate["id"],

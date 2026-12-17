@@ -40,6 +40,13 @@ export type Job = {
   error_code?: string
 };
 
+// New controllers send only the count and report headlines. Older controllers
+// ignore the view parameter and still return the complete Job fields.
+export type HistoryJob = Omit<Job, 'network_anomaly'> & {
+  sensor_count?: number;
+  network_anomaly?: Partial<Pick<NetworkAnomalyReport, 'summary' | 'warnings'>>;
+};
+
 export const terminalStatuses = new Set(['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'CANCELLED']);
 
 export type DetectorWeights = Record<string, number>;

@@ -463,7 +463,12 @@ worker 결과 게시 실패는 `INVALID_DDOS_RESULT`와 FAILED 상태이며 해�
 | `DELETE` | `/api/v1/analysis-jobs/{job_id}` | 204 | terminal 작업 삭제 |
 | `POST` | `/api/v1/analysis-jobs/{job_id}/reanalyze` | 201 | 재분석 (새 job 생성) |
 
-**Query**: `GET /api/v1/analysis-jobs?status=COMPLETED&sensor_ids=uuid&page=1&page_size=50`
+**Query**: `GET /api/v1/analysis-jobs?status=COMPLETED&source_type=PCAP_UPLOAD&page=1&page_size=50&view=history`
+
+`view`를 생략하거나 `default`로 지정하면 기존 목록 응답을 유지한다. `history`는 이력 화면용으로
+센서 ID 목록 대신 `sensor_count`를 반환하고, 분석 결과는 요약과 경고, 제공된 경우 후보 생략 수와
+분석 범위 제한을 포함한다. 상세 보고서는 `GET /api/v1/analysis-jobs/{job_id}`로 조회한다.
+두 보기의 검색·정렬·페이지 기준과 `total`은 같다. 그 외의 `view` 값은 422로 거부한다.
 
 #### Flow 조회
 

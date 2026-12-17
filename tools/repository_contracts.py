@@ -160,6 +160,9 @@ PUBLICATION = (
 CONTRACTS = "tests/test_repository_contracts.py"
 SHARED_CASES = (
     PUBLICATION,
+    f"{CONTRACTS}::test_page_and_dashboard_read_boundaries",
+    f"{CONTRACTS}::test_dashboard_projection_contract",
+    f"{CONTRACTS}::test_history_page_and_compact_report_contract",
     f"{CONTRACTS}::test_signature_round_trip",
     f"{CONTRACTS}::test_signature_delete_http",
     f"{CONTRACTS}::test_sensor_replacement_and_group_isolation",

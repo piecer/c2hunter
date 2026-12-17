@@ -7,6 +7,8 @@ from contextlib import AbstractContextManager
 from datetime import datetime
 from typing import Any, Protocol, Self
 
+from .job_history import HistoryQuery
+
 
 class WorkerLifecycle(Protocol):
     def for_background_worker(self) -> Self: ...
@@ -133,6 +135,10 @@ class SensorStore(SensorInventory, SensorGroups, Protocol):
     ) -> tuple[dict[str, Any] | None, str]: ...
 
 
+class HistoryReader(Protocol):
+    def query_job_page(self, query: HistoryQuery) -> dict[str, Any]: ...
+
+
 class JobInventory(Protocol):
     def list_jobs(self) -> list[dict[str, Any]]: ...
 
@@ -164,6 +170,7 @@ class JobDeletion(Protocol):
 class JobStore(
     ActiveCaptures,
     JobDeletion,
+    HistoryReader,
     JobInventory,
     JobSummary,
     JobReader,
@@ -347,9 +354,11 @@ class ExportArtifactStore(ArtifactWriter, Protocol):
     ) -> tuple[dict[str, Any], AbstractContextManager[Iterator[bytes]]] | None: ...
 
 
-class DashboardReader(
-    SensorInventory, JobInventory, CandidateInventory, WorkflowReader, Protocol
-): ...
+class DashboardQueries(Protocol):
+    def query_dashboard(self, generated_at: datetime) -> dict[str, Any]: ...
+
+
+class DashboardReader(SensorInventory, DashboardQueries, Protocol): ...
 
 
 class AllowlistOperations(

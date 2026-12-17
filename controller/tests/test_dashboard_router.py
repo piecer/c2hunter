@@ -21,12 +21,7 @@ def test_dashboard_registered_from_a_read_only_router():
     router = importlib.import_module(MODULE).dashboard_router
     assert set(operations(get_type_hints(router)["repository"])) == {
         "list_sensors",
-        "list_jobs",
-        "list_candidate_sets",
-        "list_candidate_actions",
-        "list_candidate_decisions",
-        "list_candidate_ti_lookups",
-        "list_candidate_misp_actions",
+        "query_dashboard",
     }
     app = FastAPI()
     app.include_router(router(repository([], [], {}), heartbeat_timeout_seconds=lambda: 30))

@@ -243,7 +243,7 @@ it('keeps history search drafts local, applies whitelisted URL filters, and reac
     return Response.json({ items: [{ id: `job-${page}`, name: `Stored result ${page}`, status: 'COMPLETED', candidate_count: 0 }], page, page_size: 50, total: 201 });
   });
   await screen.findByRole('link', { name: 'Stored result 4' });
-  expect(Object.fromEntries(new URL(String(fetcher.mock.calls[0][0]), 'http://localhost').searchParams)).toEqual({ page: '4', page_size: '50', search: 'beacon', status: 'COMPLETED', source_type: 'PCAP_UPLOAD', sort: 'name' });
+  expect(Object.fromEntries(new URL(String(fetcher.mock.calls[0][0]), 'http://localhost').searchParams)).toEqual({ page: '4', page_size: '50', search: 'beacon', status: 'COMPLETED', source_type: 'PCAP_UPLOAD', sort: 'name', view: 'history' });
   expect(screen.getByText('Analyses 151–200 of 201')).toBeInTheDocument();
   await userEvent.type(screen.getByLabelText('Search'), ' draft');
   expect(fetcher).toHaveBeenCalledTimes(1);
@@ -254,6 +254,10 @@ it('keeps history search drafts local, applies whitelisted URL filters, and reac
   expect(screen.getByLabelText('Search')).toHaveValue('beacon');
   await userEvent.click(screen.getByRole('button', { name: 'Next analyses' }));
   await screen.findByRole('link', { name: 'Stored result 5' });
+  expect(screen.getByLabelText('Location')).not.toHaveTextContent('view=');
+  for (const [url] of fetcher.mock.calls) {
+    expect(new URL(String(url), 'http://localhost').searchParams.getAll('view')).toEqual(['history']);
+  }
   expect(screen.getByText('Analyses 201–201 of 201')).toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'Next analyses' })).toBeDisabled();
 });

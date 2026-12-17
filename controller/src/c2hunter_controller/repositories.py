@@ -22,6 +22,7 @@ from c2hunter_analysis.pcap_postings import (
 from . import _baseline_storage as baseline_storage
 from . import _candidate_result_storage as candidate_result_storage
 from . import _candidate_workflow_storage as candidate_workflow_storage
+from . import _dashboard_storage as dashboard_storage
 from . import _detector_preset_storage as detector_preset_storage
 from . import historical_ai as historical_dto
 from . import historical_ai_sql as historical_sql
@@ -140,6 +141,7 @@ class Repository(
     ports.ExportQueueStore,
     ports.SensorStore,
     ports.JobStore,
+    ports.DashboardQueries,
     domain_ports.HistoricalSourceReader,
     domain_ports.CaptureStore,
     domain_ports.StructuralIndexStore,
@@ -732,6 +734,10 @@ class MemoryRepository(
         "Delete a candidate by ID. Returns True if deleted."
         with self._lock:
             return candidate_workflow_storage.memory_delete_candidate(self, candidate_id)
+
+    def query_dashboard(self, generated_at: datetime) -> dict[str, Any]:
+        with self._lock:
+            return dashboard_storage.memory_dashboard(self, generated_at)
 
     def list_candidate_sets(self) -> dict[str, list[dict[str, Any]]]:
         with self._lock:
@@ -1478,6 +1484,10 @@ class SQLiteRepository(
                 "INSERT INTO audit_events(kind,object_id,occurred_at,data) VALUES(?,?,?,?)",
                 (kind, object_id, datetime.now().astimezone().isoformat(), self._serialize(data)),
             )
+
+    def query_dashboard(self, generated_at: datetime) -> dict[str, Any]:
+        with self._lock:
+            return dashboard_storage.sqlite_dashboard(self, generated_at)
 
     def list_candidate_sets(self) -> dict[str, list[dict[str, Any]]]:
         with self._lock:

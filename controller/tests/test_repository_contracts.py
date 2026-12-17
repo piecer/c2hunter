@@ -24,6 +24,371 @@ def signature():
     return {"id": "shared", "name": "test", "created_at": "2026-01-01", "enabled": True}
 
 
+def test_dashboard_projection_contract(adapter, monkeypatch):
+    from test_dashboard_read import NOW, reference_repository
+
+    from c2hunter_controller.dashboard_read import _dashboard_snapshot
+
+    for job_id in ("z", "a"):
+        adapter.save_job(
+            {
+                "id": job_id,
+                "status": "COMPLETED",
+                "created_at": "same",
+                "completed_at": (NOW - timedelta(hours=24)).isoformat(),
+                "network_anomaly": {"flows": [{"x": "x" * 10000}]},
+            }
+        )
+        adapter.save_candidates(
+            job_id,
+            [
+                {
+                    "id": job_id + str(i),
+                    "candidate_ip": "203.0.113.7",
+                    "last_seen": "same",
+                    "first_seen": (NOW - timedelta(hours=i)).isoformat(),
+                    "excluded": i == 1,
+                    "severity": "high" if i % 2 else "CRITICAL",
+                    "candidate_kind": "COMMUNICATION_STATUS" if i == 2 else "C2",
+                    "evidence": [None, {"x": "z" * 500}, True, {}],
+                    "evidence_count": 8,
+                }
+                for i in range(26)
+            ],
+        )
+    frozen = reference_repository([], adapter.list_jobs(), adapter.list_candidate_sets())
+    frozen.list_candidate_decisions = adapter.list_candidate_decisions
+    frozen.list_candidate_actions = adapter.list_candidate_actions
+    original = adapter.list_candidate_sets
+    for name in (
+        "list_jobs",
+        "list_candidate_sets",
+        "list_candidate_misp_actions",
+        "list_candidate_ti_lookups",
+    ):
+        monkeypatch.setattr(adapter, name, lambda *a: pytest.fail("full inventory read"))
+
+    def compare():
+        expected = _dashboard_snapshot(frozen, NOW)
+        got = _dashboard_snapshot(adapter, NOW)
+        assert got == expected
+        return got["candidates"]
+
+    assert compare()["total"] == 48
+    decision = {
+        "id": "decision",
+        "candidate_id": "a0",
+        "verdict": "CONFIRMED_C2",
+        "confidence": "HIGH",
+        "note": "reviewed",
+        "created_by": "operator",
+        "created_at": NOW.isoformat(),
+    }
+    adapter.save_candidate_decision(decision)
+    assert compare()["action_required"] == 1
+    adapter.save_candidate_action(
+        {
+            "id": "action",
+            "candidate_id": "a0",
+            "verdict_id": "decision",
+            "status": "COMPLETED",
+            "created_at": NOW.isoformat(),
+        }
+    )
+    assert compare()["action_completed"] == 1
+    adapter.save_candidate_decision(
+        {
+            **decision,
+            "id": "later",
+            "verdict": "UNDER_REVIEW",
+            "created_at": (NOW + timedelta(seconds=1)).isoformat(),
+        }
+    )
+    assert compare()["in_review"] == 1
+    assert adapter.delete_candidate("a0")
+    frozen.list_candidate_sets = original
+    assert compare()["total"] == 47
+
+
+def test_history_page_and_compact_report_contract(adapter, monkeypatch):
+    client = TestClient(create_app(Settings(environment="test"), adapter))
+    for key in ("z", "a", "m"):
+        adapter.save_job(
+            {
+                "id": key,
+                "name": "관측 Straße",
+                "status": "COMPLETED",
+                "created_at": "same",
+                "source_type": "SENSOR_CAPTURE",
+                "sensor_ids": ["s1", "s2"],
+                "sensor_count": 999,
+                "candidate_selection": {"truncated": True, "omitted_count": 13, "unused": "detail"},
+                "description": "기록 " + key,
+                "candidate_count": 0,
+                "analysis": {"module": "network_anomaly", "settings": "hidden"},
+                "warnings": ["limited"],
+                "network_anomaly": {
+                    "summary": {
+                        "issue_count": 0,
+                        "coverage_complete": False,
+                        "counts_are_lower_bounds": True,
+                        "truncated": True,
+                        "large": "x" * 5000,
+                    },
+                    "warnings": ["partial"],
+                    "flows": [{"detail": "x" * 20000}],
+                },
+            }
+        )
+    path = "/api/v1/analysis-jobs"
+    params = {"page": 2, "page_size": 1, "sort": "-created_at"}
+    expected = adapter.list_jobs()[1]["id"]
+    full = client.get(path, params=params)
+    assert full.json()["items"][0]["id"] == expected
+    assert full.json()["items"][0]["network_anomaly"]["flows"]
+    compact = client.get(path, params={**params, "view": "history"})
+    assert compact.status_code == 200 and len(compact.content) < 1024
+    assert compact.json() == {
+        "page": 2,
+        "page_size": 1,
+        "total": 3,
+        "items": [
+            {
+                "id": expected,
+                "name": "관측 Straße",
+                "description": "기록 " + expected,
+                "source_type": "SENSOR_CAPTURE",
+                "sensor_count": 2,
+                "candidate_selection": {"truncated": True, "omitted_count": 13},
+                "created_at": "same",
+                "analysis": {"module": "network_anomaly"},
+                "warnings": ["limited"],
+                "status": "COMPLETED",
+                "candidate_count": 0,
+                "network_anomaly": {
+                    "summary": {
+                        "issue_count": 0,
+                        "coverage_complete": False,
+                        "counts_are_lower_bounds": True,
+                        "truncated": True,
+                    },
+                    "warnings": ["partial"],
+                },
+            }
+        ],
+    }
+    assert client.get(f"{path}/{expected}").json()["network_anomaly"]["flows"]
+    assert client.get(path, params={"view": "other"}).status_code == 422
+    monkeypatch.setattr(adapter, "list_jobs", lambda: pytest.fail("full job inventory"))
+    assert client.get(path, params=params).content == full.content
+    for search in ("관측", "STRASSE", "기록"):
+        query = {**params, "view": "history", "search": search, "status": "COMPLETED"}
+        assert client.get(path, params=query).content == compact.content
+    empty = client.get(path, params={**params, "page": 4, "view": "history"})
+    assert empty.json() == {"page": 4, "page_size": 1, "total": 3, "items": []}
+
+
+def test_page_and_dashboard_read_boundaries(adapter):
+    from test_dashboard_read import NOW, reference_repository
+
+    from c2hunter_controller.dashboard_read import _dashboard_snapshot
+    from c2hunter_controller.job_history import HistoryQuery
+
+    for field in ("status", "source_type"):
+        for value in ([], {}):
+            for size in (0, 4096):
+                adapter.save_job(
+                    {
+                        "id": "types",
+                        "name": "ok",
+                        "status": "COMPLETED",
+                        "description": "x" * size,
+                        field: value,
+                    }
+                )
+                for search in (None, "ok"):
+                    query = HistoryQuery(
+                        page=1,
+                        page_size=2,
+                        status=str(value) if field == "status" else None,
+                        source_type=str(value) if field == "source_type" else None,
+                        search=search,
+                        sort="-created_at",
+                        history=True,
+                    )
+                    assert adapter.query_job_page(query)["total"] == 0
+    adapter.save_job({"id": "types", "name": "ok", "status": "COMPLETED", "source_type": "[]"})
+    assert adapter.query_job_page(HistoryQuery(1, 2, None, "[]", None, "name", True))["total"] == 1
+
+    for key, values in (("x", {}), ("y", {"name": None}), ("z", {"name": "관측\0ok"})):
+        adapter.save_job({"id": key, "status": "COMPLETED", **values})
+    adapter.save_candidates(
+        "z",
+        [
+            {
+                "id": "first",
+                "candidate_ip": "203.0.113.4",
+                "severity": None,
+                "last_seen": None,
+                "current_verdict": {"verdict": "CONFIRMED_C2"},
+                "current_action": {"status": "IN_PROGRESS"},
+            },
+            {
+                "id": "second",
+                "candidate_ip": "203.0.113.4",
+                "first_seen": "2026-08-13T21:30:00+09:00",
+            },
+        ],
+    )
+    jobs = adapter.list_jobs()
+    expected = _dashboard_snapshot(
+        reference_repository([], jobs, adapter.list_candidate_sets()), NOW
+    )
+    for sort in ("name", "-name", "-updated_at", "status", "source_type"):
+        for search in (None, "None", "관측", "\0"):
+            query = HistoryQuery(1, 2, "COMPLETED", None, search, sort, False)
+            assert adapter.query_job_page(query) == query.select(jobs)
+    assert _dashboard_snapshot(adapter, NOW) == expected
+    if isinstance(adapter, MemoryRepository):
+        return
+    conn = adapter.connection
+    conn.execute("BEGIN")
+    try:
+        conn.execute("CREATE TEMP TABLE borrowed_work(n INTEGER)")
+        assert adapter.query_job_page(query) == query.select(jobs)
+        assert _dashboard_snapshot(adapter, NOW) == expected
+        assert conn.execute("SELECT COUNT(*) FROM borrowed_work").fetchone()[0] == 0
+    finally:
+        conn.rollback()
+    if isinstance(adapter, SQLiteRepository):
+        assert not conn.execute(
+            "SELECT 1 FROM sqlite_temp_master WHERE name='borrowed_work'"
+        ).fetchone()
+    else:
+        assert conn.execute("SELECT to_regclass('pg_temp.borrowed_work')").fetchone()[0] is None
+        conn.rollback()
+
+
+def test_sqlite_mixed_history_does_not_scan_small_rows_with_json1():
+    from test_dashboard_read import NOW, reference_repository
+
+    from c2hunter_controller.dashboard_read import _dashboard_snapshot
+    from c2hunter_controller.job_history import HistoryQuery
+
+    with closing(SQLiteRepository(":memory:")) as repo, closing(sqlite3.connect(":memory:")) as db:
+        # Count JSON validation without replacing the native validity decision.
+        inspected = []
+
+        def observe(raw):
+            inspected.append(len(raw))
+            return db.execute("SELECT json_valid(?)", (raw,)).fetchone()[0]
+
+        for i in range(2049):
+            repo.save_job({"id": str(i), "name": "same", "created_at": "same"})
+        report = [{"text": "x" * 8192}]
+        repo.save_job({"id": "large", "name": "same", "network_anomaly": {"flows": report}})
+        repo.save_job({"id": "text", "name": "same", "extra": "x" * 65536})
+        repo.save_candidates(
+            "large",
+            [
+                {"id": str(i), "candidate_ip": "192.0.2.1", "evidence": report if i == 1 else []}
+                for i in range(32)
+            ],
+        )
+        jobs = repo.list_jobs()
+        expected = reference_repository([], jobs, repo.list_candidate_sets())
+        query = HistoryQuery(205, 10, None, None, None, "-name", False)
+        repo.connection.create_function("json_valid", 1, observe)
+        assert repo.query_job_page(query) == query.select(jobs)
+        assert _dashboard_snapshot(repo, NOW) == _dashboard_snapshot(expected, NOW)
+        assert len(inspected) <= 3
+        assert all(8192 <= size < 65536 for size in inspected)
+
+
+@pytest.mark.parametrize("table", ["objects", "candidate_records"])
+@pytest.mark.parametrize("padding", [0, 65536])
+def test_sqlite_dashboard_and_history_keep_blob_json(tmp_path, table, padding):
+    from test_dashboard_read import NOW
+
+    from c2hunter_controller.dashboard_read import _dashboard_snapshot
+    from c2hunter_controller.job_history import HistoryQuery
+
+    with closing(SQLiteRepository(tmp_path / "legacy.db")) as repo:
+        repo.save_job({"id": "a", "name": "서울", "description": "x" * padding})
+        repo.save_candidates(
+            "a", [{"id": "c", "candidate_ip": "192.0.2.1", "detail": "x" * padding}]
+        )
+        query = HistoryQuery(1, 1, None, None, "서울", "name", False)
+        expected = _dashboard_snapshot(repo, NOW)
+        with repo.connection:
+            repo.connection.execute(
+                "UPDATE objects SET data=CAST(data AS BLOB) WHERE kind='job'"
+                if table == "objects"
+                else "UPDATE candidate_records SET data=CAST(data AS BLOB)"
+            )
+        assert repo.query_job_page(query) == query.select(repo.list_jobs())
+        assert _dashboard_snapshot(repo, NOW) == expected
+
+
+@pytest.mark.parametrize("padding", [0, 8192])
+def test_sqlite_legacy_json_selection_and_off_page_guide(tmp_path, padding):
+    from test_dashboard_read import NOW
+
+    from c2hunter_controller.job_history import HistoryQuery
+    from c2hunter_controller.pcap_attack_guidance_schema import GuidanceError
+
+    with closing(SQLiteRepository(tmp_path / "keys.db")) as repo:
+        repo.save_job({"id": "a", "name": "B", "description": "x" * padding})
+        repo.save_job({"id": "b", "name": "A"})
+        query = HistoryQuery(1, 1, None, None, None, "name", False)
+        prefix = '{"payload":["' + "x" * padding + '"],"id":"b",'
+        for data in (prefix + r'"\u006eame":"Z"}', prefix + r'"name":"A","name":"Z"}'):
+            with repo.connection:
+                repo.connection.execute(
+                    "UPDATE objects SET data=? WHERE kind='job' AND id='b'", (data,)
+                )
+            assert repo.query_job_page(query) == query.select(repo.list_jobs())
+        with repo.connection:
+            repo.connection.execute(
+                "UPDATE objects SET data=? WHERE kind='job' AND id='b'",
+                (prefix + r'"name":"Z","\u0070cap_attack_guidance":null}',),
+            )
+        with pytest.raises(GuidanceError):
+            repo.query_job_page(query)
+        with pytest.raises(GuidanceError):
+            repo.query_dashboard(NOW)
+        assert not repo.connection.in_transaction
+
+
+@pytest.mark.parametrize("padding", [0, 8192])
+def test_sqlite_dashboard_uses_persisted_candidate_values(tmp_path, padding):
+    from test_dashboard_read import NOW, reference_repository
+
+    from c2hunter_controller.dashboard_read import _dashboard_snapshot
+
+    with closing(SQLiteRepository(tmp_path / "candidate-keys.db")) as repo:
+        repo.save_job({"id": "j"})
+        repo.save_candidates("j", [{"id": "c", "candidate_ip": "192.0.2.1"}])
+        repo.save_job({"id": "other"})
+        repo.save_candidates(
+            "other", [{"id": "other", "candidate_ip": "192.0.2.2", "description": "x" * padding}]
+        )
+        for fields in (
+            r'"\u0065xcluded":true',
+            r'"excluded":true,"excluded":false',
+            r'"severity":"HIGH","severity":"LOW"',
+            r'"unused":NaN',
+        ):
+            prefix = '{"id":"c","candidate_ip":"192.0.2.1","payload":["' + "x" * padding + '"],'
+            data = prefix + fields + "}"
+            with repo.connection:
+                repo.connection.execute(
+                    "UPDATE candidate_records SET data=? WHERE candidate_id='c'", (data,)
+                )
+            expected = reference_repository([], repo.list_jobs(), repo.list_candidate_sets())
+            assert _dashboard_snapshot(repo, NOW) == _dashboard_snapshot(expected, NOW)
+
+
 def test_signature_round_trip(adapter):
     item = signature()
     assert adapter.save_payload_signature(item) == item

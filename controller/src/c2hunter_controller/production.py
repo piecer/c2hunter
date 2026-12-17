@@ -48,6 +48,7 @@ from c2hunter_analysis.pcap_postings import PostingQueryLimits as PostingQueryLi
 from c2hunter_controller import _baseline_storage as baseline_storage
 from c2hunter_controller import _candidate_result_storage as candidate_result_storage
 from c2hunter_controller import _candidate_workflow_storage as candidate_workflow_storage
+from c2hunter_controller import _dashboard_storage as dashboard_storage
 from c2hunter_controller import _detector_preset_storage as detector_preset_storage
 from c2hunter_controller import historical_ai as historical_dto
 from c2hunter_controller import historical_ai_sql as historical_sql
@@ -890,6 +891,10 @@ class PostgresRepository(
 
     def append_audit_event(self, kind: str, object_id: str, data: dict[str, Any]) -> None:
         self._audit(kind, object_id, data)
+
+    def query_dashboard(self, generated_at: datetime) -> dict[str, Any]:
+        with self._shared_cursor() as cursor:
+            return dashboard_storage.postgres_dashboard(self, cursor, generated_at)
 
     def list_candidate_sets(self) -> dict[str, list[dict[str, Any]]]:
         with self._shared_cursor() as cursor:

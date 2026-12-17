@@ -20,6 +20,9 @@ CANARY = "unpublished-fixture-canary"
 NATIVE_SUITES = ("candidate_result", "candidate_workflow", "detector_preset")
 PUBLICATION_CASE = "test_first_success_preserves_parts_and_duplicate_keeps_analyst_edit"
 SHARED_CASES = (
+    "test_page_and_dashboard_read_boundaries",
+    "test_dashboard_projection_contract",
+    "test_history_page_and_compact_report_contract",
     "test_signature_round_trip",
     "test_signature_delete_http",
     "test_sensor_replacement_and_group_isolation",
