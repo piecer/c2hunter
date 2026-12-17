@@ -24,6 +24,7 @@ from c2hunter_analysis.pcap_postings import (
 )
 
 from . import historical_generation as baseline_values
+from . import job_history
 from ._capture_policy import (
     _AI_TERMINAL_STATUSES,
     _JOB_TERMINAL_STATUSES,
@@ -485,6 +486,10 @@ class MemoryJobStorage:
             if job_summary is not None:
                 summaries[job_id] = project_job_guidance(job_summary, compact=True)
         return summaries
+
+    def query_job_page(self, query: job_history.HistoryQuery) -> dict[str, Any]:
+        with self._lock:
+            return job_history.memory_page(self.jobs, query)
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:

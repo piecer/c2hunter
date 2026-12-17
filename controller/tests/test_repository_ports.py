@@ -36,7 +36,7 @@ def test_signature_router_consumes_only_the_four_signature_operations():
 def test_repository_methods_are_implemented_not_just_inherited_stubs(backend):
     contract = operations(Repository)
     actual = operations(backend)
-    assert len(contract) == 162
+    assert len(contract) == 164
     assert not contract.keys() - actual.keys()
     for name, method in contract.items():
         assert actual[name] is not method, name
@@ -99,6 +99,7 @@ EXPECTED = {
         "get_sensor_credential",
         "update_sensor_configuration",
     ),
+    "DashboardQueries": ("query_dashboard",),
     "JobStore": (
         "create_job",
         "save_job",
@@ -111,6 +112,7 @@ EXPECTED = {
         "get_job_by_idempotency",
         "get_job_summaries",
         "list_jobs",
+        "query_job_page",
         "list_active_live_jobs",
         "delete_job",
         "delete_retained_source",

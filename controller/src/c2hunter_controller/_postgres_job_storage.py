@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable
 from typing import Any
 
+from . import job_history
 from ._postgres_session import PostgresSession, deepcopy
 from .pcap_attack_guidance_schema import project_job_guidance, validate_job_guidance
 
@@ -233,6 +234,10 @@ class PostgresJobStorage(PostgresJobParts):
                 )
                 for row in rows
             }
+
+    def query_job_page(self, query: job_history.HistoryQuery) -> dict[str, Any]:
+        with self._lock, self._shared_cursor() as cursor:
+            return job_history.postgres_page(cursor, query)
 
     def list_jobs(self) -> list[dict[str, Any]]:
         return [project_job_guidance(job, compact=True) for job in self._list("job")]

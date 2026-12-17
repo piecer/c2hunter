@@ -45,7 +45,7 @@ it('mounts using the caller query client and existing transport, loading then re
   pending.release(listing());
   expect(await screen.findByRole('link', { name: job.name })).toHaveAttribute('href', `/analyses/${encodeURIComponent(job.id)}`);
   expect(fetcher).toHaveBeenCalledTimes(1);
-  expect(fetcher.mock.calls[0][0]).toBe('/api/v1/analysis-jobs?page=1&page_size=50&sort=-created_at');
+  expect(fetcher.mock.calls[0][0]).toBe('/api/v1/analysis-jobs?page=1&page_size=50&sort=-created_at&view=history');
   expect(client.getQueryCache().getAll().map(query => query.queryKey)).toEqual([['analysis-history', '']]);
   expect(screen.getByRole('heading', { name: 'Analysis history' })).toHaveAttribute('id', 'history-list-heading');
 });
@@ -55,7 +55,7 @@ it('keeps drafts local and applies only whitelisted filters while preserving lit
   const { fetcher, client } = mount(route, async url => listing([job], Number(url.searchParams.get('page')), 151));
   await screen.findByRole('link', { name: job.name });
   expect(screen.getByLabelText('Location').textContent).toBe(route);
-  expect(Object.fromEntries(new URL(String(fetcher.mock.calls[0][0]), 'http://localhost').searchParams)).toEqual({ page: '3', page_size: '50', sort: 'name', search: 'beacon case', status: 'COMPLETED', source_type: 'PCAP_UPLOAD' });
+  expect(Object.fromEntries(new URL(String(fetcher.mock.calls[0][0]), 'http://localhost').searchParams)).toEqual({ page: '3', page_size: '50', sort: 'name', view: 'history', search: 'beacon case', status: 'COMPLETED', source_type: 'PCAP_UPLOAD' });
   expect(client.getQueryCache().getAll()[0].queryKey).toEqual(['analysis-history', 'page=3&search=beacon+case&status=COMPLETED&source_type=PCAP_UPLOAD&sort=name']);
   expect(screen.getByText('Analyses 101–150 of 151')).toBeVisible();
   await userEvent.clear(screen.getByLabelText('Search'));
@@ -193,6 +193,19 @@ it('closes a confirmed successful delete and refreshes the current history page'
   expect(await screen.findByText('표시할 데이터가 없습니다')).toBeVisible();
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   expect(fetcher).toHaveBeenCalledTimes(3);
+});
+
+it('uses compact sensor counts, including zero, and still renders legacy rows', async () => {
+  mount('/analyses', async () => listing([
+    { ...job, id: 'compact', sensor_count: 37, candidate_selection: { truncated: true, omitted_count: 13 } },
+    { ...job, id: 'empty', sensor_count: 0 },
+    { ...job, id: 'legacy', sensor_ids: ['left', 'right'] },
+  ]));
+  const rows = within(await screen.findByRole('table', { name: 'Analysis history' })).getAllByRole('row');
+  expect(rows[1]).toHaveTextContent('37 sensor(s)');
+  expect(rows[1]).toHaveTextContent('13 candidates omitted');
+  expect(rows[2]).toHaveTextContent('0 sensor(s)');
+  expect(rows[3]).toHaveTextContent('2 sensor(s)');
 });
 
 it('preserves unknown versus zero counts, source sizes and module warning qualifications', async () => {

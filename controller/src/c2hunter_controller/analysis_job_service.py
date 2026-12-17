@@ -15,13 +15,13 @@ from .analysis_job_requests import (
     selected_ddos_reference,
 )
 from .api_errors import ApiError
-from .api_pagination import _page
 from .config import Settings
-from .repository_ports import JobInventory
+from .job_history import HistoryQuery
+from .repository_ports import HistoryReader
 from .schemas import AnalysisJobCreate
 
 
-class JobListing(JobInventory, Protocol):
+class JobListing(HistoryReader, Protocol):
     def get_candidates(self, job_id: str) -> list[dict[str, Any]]: ...
 
 
@@ -35,26 +35,11 @@ def list_jobs(
     source_type: str | None,
     search: str | None,
     sort: str,
+    history: bool = False,
 ) -> dict[str, Any]:
-    items = repo.list_jobs()
-    if status:
-        items = [item for item in items if item["status"] == status]
-    if source_type:
-        items = [item for item in items if item.get("source_type") == source_type]
-    if search:
-        normalized = search.casefold()
-        items = [
-            item
-            for item in items
-            if normalized in str(item.get("name", "")).casefold()
-            or normalized in str(item.get("description", "")).casefold()
-        ]
-    descending = sort.startswith("-")
-    field = sort.removeprefix("-")
-    if field not in {"created_at", "updated_at", "name", "status", "source_type"}:
-        raise ApiError(422, "INVALID_SORT", "허용되지 않은 정렬 필드")
-    items.sort(key=lambda item: str(item.get(field, "")), reverse=descending)
-    result = _page(items, page, page_size)
+    result = repo.query_job_page(
+        HistoryQuery(page, page_size, status, source_type, search, sort, history)
+    )
     result["items"] = [_summary(repo, item, job_projector) for item in result["items"]]
     return result
 

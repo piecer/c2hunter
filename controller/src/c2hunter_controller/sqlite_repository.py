@@ -15,6 +15,7 @@ from c2hunter_analysis.pcap_index import (
     PCAP_OFFSET_INDEX_SCHEMA_VERSION,
 )
 
+from . import job_history
 from ._capture_policy import (
     _AI_TERMINAL_STATUSES,
     _JOB_TERMINAL_STATUSES,
@@ -531,6 +532,10 @@ class SQLiteJobStorage(SQLiteObjectStore, PostingIndexQueueRepositoryMixin):
             selected,
         ).fetchall()
         return {str(row[0]): project_job_guidance(json.loads(row[1]), compact=True) for row in rows}
+
+    def query_job_page(self, query: job_history.HistoryQuery) -> dict[str, Any]:
+        with self._lock:
+            return job_history.sqlite_page(self.connection, query)
 
     def list_jobs(self) -> list[dict[str, Any]]:
         return [project_job_guidance(job, compact=True) for job in self._list("job")]

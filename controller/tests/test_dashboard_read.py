@@ -29,15 +29,97 @@ def repository(
     candidates: dict[str, list[dict[str, Any]]],
     decisions: list[dict[str, Any]] | None = None,
 ) -> SimpleNamespace:
-    return SimpleNamespace(
+    from c2hunter_controller.candidate_read import _candidate_workflow_index
+    from c2hunter_controller.dashboard_read import dashboard_data
+
+    def query(now: datetime) -> dict[str, Any]:
+        rows = ((key, "", row) for key, values in candidates.items() for row in values)
+        return dashboard_data(
+            jobs, rows, _candidate_workflow_index(repo), now, lambda top: [row for _, _, row in top]
+        )
+
+    repo = SimpleNamespace(
+        query_dashboard=query,
         list_sensors=lambda: sensors,
-        list_jobs=lambda: jobs,
-        list_candidate_sets=lambda: candidates,
         list_candidate_decisions=lambda cid: decisions or [],
         list_candidate_actions=lambda cid: [],
         list_candidate_ti_lookups=lambda cid: [],
         list_candidate_misp_actions=lambda cid: [],
     )
+    return repo
+
+
+def reference_repository(
+    sensors: list[dict[str, Any]],
+    jobs: list[dict[str, Any]],
+    candidates: dict[str, list[dict[str, Any]]],
+) -> SimpleNamespace:
+    """Independent exhaustive reference for differential tests across native stores."""
+    from c2hunter_controller.candidate_read import (
+        _candidate_workflow_counts,
+        _candidate_workflow_index,
+        _candidate_workflow_status,
+        _public_candidate,
+        _with_candidate_workflow,
+    )
+    from c2hunter_controller.dashboard_read import _analysis_counts, _candidate_trend, _utc_datetime
+
+    def reference(now: datetime) -> dict[str, Any]:
+        parents = {str(job["id"]): job for job in jobs}
+        workflow = _candidate_workflow_index(repo)
+        visible = [
+            _public_candidate(_with_candidate_workflow(candidate, workflow), parents[key])
+            for key, rows in repo.list_candidate_sets().items()
+            if key in parents
+            for candidate in rows
+            if not candidate.get("excluded", False)
+        ]
+        threats = [row for row in visible if row.get("candidate_kind") != "COMMUNICATION_STATUS"]
+        cutoff = now - timedelta(hours=24)
+        return {
+            "analyses": _analysis_counts(jobs, cutoff),
+            "recent_analyses": sorted(
+                jobs, key=lambda job: str(job.get("created_at", "")), reverse=True
+            )[:5],
+            "candidates": {
+                "total": len(threats),
+                "communication_status": len(visible) - len(threats),
+                **{
+                    level.lower(): sum(
+                        str(row.get("severity", "LOW")).upper() == level for row in threats
+                    )
+                    for level in ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+                },
+                "new_24h": sum(
+                    (_utc_datetime(row.get("first_seen")) or datetime.min.replace(tzinfo=UTC))
+                    >= cutoff
+                    for row in threats
+                ),
+                **_candidate_workflow_counts(threats),
+            },
+            "candidate_trend": _candidate_trend(threats, now),
+            "priority_candidates": sorted(
+                (
+                    row
+                    for row in threats
+                    if _candidate_workflow_status(row)
+                    in {"NEEDS_REVIEW", "IN_REVIEW", "ACTION_REQUIRED", "ACTION_IN_PROGRESS"}
+                ),
+                key=lambda row: str(row.get("last_seen", "")),
+                reverse=True,
+            )[:5],
+        }
+
+    repo = SimpleNamespace(
+        query_dashboard=reference,
+        list_sensors=lambda: sensors,
+        list_candidate_sets=lambda: candidates,
+        list_candidate_decisions=lambda cid: [],
+        list_candidate_actions=lambda cid: [],
+        list_candidate_ti_lookups=lambda cid: [],
+        list_candidate_misp_actions=lambda cid: [],
+    )
+    return repo
 
 
 def empty_snapshot() -> dict[str, Any]:
@@ -453,6 +535,22 @@ def test_attention_fills_unused_slots_from_each_category_in_order(read_model: Mo
         analyses[3],
         *candidates[2:],
     ]
+
+
+def test_analysis_counts_visit_each_job_once(read_model: ModuleType) -> None:
+    class Jobs(list):
+        passes = 0
+
+        def __iter__(self):
+            self.passes += 1
+            return super().__iter__()
+
+    jobs = Jobs([{"status": v} for v in ("COMPLETED", "ANALYZING", [], None, {}, "UNKNOWN")])
+    expected = empty_snapshot()["analyses"]
+    expected.update(total=6, active=1)
+    expected["by_status"]["ANALYZING"] = 1
+    assert read_model._analysis_counts(jobs, NOW - timedelta(hours=24)) == expected
+    assert jobs.passes == 1
 
 
 def test_analysis_counts_use_inclusive_rolling_cutoff_not_trend_hours(

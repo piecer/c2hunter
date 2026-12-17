@@ -6,12 +6,12 @@ import { hasRole } from './authentication';
 import RoleControl from './RoleControl';
 import { Icon } from './ConsoleIcons';
 import { listEnum, listPage, useListReturn, useResultSelection } from './useResultSelection';
-import { terminalStatuses, type Job } from './analysis';
+import { terminalStatuses, type HistoryJob, type Job } from './analysis';
 import AsyncState from './AsyncState';
 import { items, type Page } from './listData';
 import { fmt, formatBytes } from './viewFormatting';
 
-function AnalysisResult({ job }: { job: Job }) {
+function AnalysisResult({ job }: { job: HistoryJob }) {
   const module = job.analysis?.module ?? 'c2';
   const network = module === 'network_anomaly';
   const warnings = [...(job.warnings ?? []), ...(network ? job.network_anomaly?.warnings ?? [] : [])];
@@ -29,7 +29,10 @@ function AnalysisResult({ job }: { job: Job }) {
       {summary.counts_are_lower_bounds === true && <small className="warning">Counts are lower bounds</small>}
       {detailAvailability}{warning}</>;
   }
-  return <><small>C2</small><strong>{job.candidate_count ?? 'Unavailable'}</strong> candidates<small>{job.packet_count ?? 'Unavailable'} packets · {job.flow_count ?? 'Unavailable'} flows</small>{warning}</>;
+  const selection = job.candidate_selection;
+  return <><small>C2</small><strong>{job.candidate_count ?? 'Unavailable'}</strong> candidates<small>{job.packet_count ?? 'Unavailable'} packets · {job.flow_count ?? 'Unavailable'} flows</small>
+    {selection?.truncated === true && <small className="warning">{typeof selection.omitted_count === 'number' ? `${selection.omitted_count} candidates omitted` : 'Candidate list truncated'}</small>}
+    {warning}</>;
 }
 
 const historyStatuses = ['CREATED', 'WAITING_FOR_SENSOR', 'CAPTURING', 'UPLOADING', 'INGESTING', 'ANALYZING', 'COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'CANCELLED'];
@@ -66,13 +69,13 @@ export default function AnalysisHistory() {
   const draft = draftState.signature === navigation.signature ? draftState.value : applied;
   const setDraft = (value: HistoryListState) => setDraftState({ signature: navigation.signature, value });
   // Query navigation changes the list, not these pending mutation owners.
-  const [editing, setEditing] = useState<{ job: Job; name: string; description: string }>();
-  const [deleting, setDeleting] = useState<Job>();
-  const parameters = new URLSearchParams({ page: String(applied.page), page_size: '50', sort: applied.sort });
+  const [editing, setEditing] = useState<{ job: HistoryJob; name: string; description: string }>();
+  const [deleting, setDeleting] = useState<HistoryJob>();
+  const parameters = new URLSearchParams({ page: String(applied.page), page_size: '50', sort: applied.sort, view: 'history' });
   if (applied.search) parameters.set('search', applied.search);
   if (applied.status) parameters.set('status', applied.status);
   if (applied.source) parameters.set('source_type', applied.source);
-  const query = useQuery<Page<Job>, Error>({
+  const query = useQuery<Page<HistoryJob>, Error>({
     queryKey: ['analysis-history', navigation.signature],
     enabled: valid,
     queryFn: () => api.get(`/analysis-jobs?${parameters.toString()}`),
@@ -131,7 +134,7 @@ export default function AnalysisHistory() {
             <small>{job.source?.filename} · {formatBytes(job.source?.size_bytes)}</small>
           </> : <>
             <strong>{job.mode === 'HISTORICAL' ? 'Historical sensors' : 'Live sensors'}</strong>
-            <small>{job.sensor_ids?.length ?? 0} sensor(s)</small>
+            <small>{job.sensor_count ?? job.sensor_ids?.length ?? 0} sensor(s)</small>
           </>}</td>
           <td><span className={`badge ${job.status.toLowerCase()}`}>{job.status}</span></td>
           <td>{fmt(job.start_time)}<small>to {fmt(job.end_time)}</small></td>

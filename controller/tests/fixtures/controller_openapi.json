@@ -7071,6 +7071,20 @@
               "title": "Sort",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "view",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "enum": [
+                "default",
+                "history"
+              ],
+              "title": "View",
+              "type": "string"
+            }
           }
         ],
         "responses": {

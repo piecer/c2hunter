@@ -357,3 +357,42 @@ def test_dashboard_attention_preserves_each_operational_category() -> None:
     assert "OFFLINE_SENSOR" in attention_kinds
     assert "FAILED_ANALYSIS" in attention_kinds
     assert "CRITICAL_CANDIDATE" in attention_kinds
+
+
+def test_dashboard_projects_only_five_of_ten_thousand(monkeypatch):
+    from c2hunter_controller import dashboard_read
+
+    repo = MemoryRepository()
+    repo.save_job({"id": "j", "status": "COMPLETED"})
+    repo.save_candidates(
+        "j",
+        [
+            {
+                "id": str(i),
+                "candidate_ip": "192.0.2.1",
+                "last_seen": f"{i:05d}",
+                "severity": "HIGH",
+                "evidence": [{"type": "fact"}, None],
+            }
+            for i in range(10_000)
+        ],
+    )
+    original = dashboard_read._public_candidate
+    projected = []
+
+    def observe(row, job):
+        projected.append(row["id"])
+        return original(row, job)
+
+    monkeypatch.setattr(dashboard_read, "_public_candidate", observe)
+    snapshot = dashboard_read._dashboard_snapshot(repo)
+    assert snapshot["candidates"]["total"] == snapshot["candidates"]["high"] == 10_000
+    assert [row["id"] for row in snapshot["priority_candidates"]] == [
+        "9999",
+        "9998",
+        "9997",
+        "9996",
+        "9995",
+    ]
+    assert all(row["evidence_count"] == 1 for row in snapshot["priority_candidates"])
+    assert len(projected) <= 5
