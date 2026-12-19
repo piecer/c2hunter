@@ -15,12 +15,13 @@ from . import repository_domain_ports as domain
 from . import repository_ports as ports
 from . import snapshot_dispatch
 from .auth_store import AuthStore
-from .capture_limits import limit_flow_records
+from .capture_limits import attach_packet_limit_warning, limit_flow_records
 from .capture_publication import publish_capture, transition_capture
 from .capture_snapshot import select_capture
 from .config import Settings
 from .jobs import JobState, StateMachine
 from .live_capture_policy import attach_live_capture_delivery, capture_participant_sensor_ids
+from .observation_publication import pin_live_observations
 from .pcap_preparation_worker import PcapPreparationWorker, attach_ddos_coverage_context
 from .queueing import ControllerQueue
 from .schemas import Heartbeat
@@ -147,14 +148,7 @@ def bind_dispatch(
         if summary["discarded_packets"] <= 0:
             return
         job["capture_limit"] = summary
-        warning = (
-            "capture.max_packets 제한으로 분석 데이터셋을 "
-            f"{summary['retained_packets']} packets로 절단했습니다 "
-            f"({summary['discarded_packets']} packets 제외)"
-        )
-        warnings = job.setdefault("warnings", [])
-        if warning not in warnings:
-            warnings.append(warning)
+        attach_packet_limit_warning(job)
 
     def enqueue_worker_job(job: dict[str, Any]) -> None:
         snapshot_dispatch.enqueue(work_queue, job)
@@ -178,6 +172,7 @@ def bind_dispatch(
         # image, parts and idempotency binding in the one authorized reservation.
         if job.get("mode") != "LIVE" or config.inline_flow_records_enabled:
             return job
+        pin_live_observations(job, enabled=getattr(config, "c2_observations_enabled", False))
         if local_analysis_worker_health_path is not None and isinstance(flows, MemoryFlowStore):
             job["volatile_capture"] = {"owner": "local-analysis-v1", "store": flows.continuity_id}
         machine.transition(job, JobState.WAITING_FOR_SENSOR, "sensor selection validated")

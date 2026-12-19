@@ -23,10 +23,12 @@ from .analysis_job_requests import (
     selected_ddos_reference,
 )
 from .api_errors import ApiError
+from .capture_limits import attach_packet_limit_warning
 from .capture_snapshot import refresh_source
 from .config import Settings
 from .jobs import JobState, StateMachine
 from .live_capture_policy import attach_delivery_warning
+from .observation_publication import freeze_observations
 from .pcap_preparation_worker import attach_ddos_coverage_context
 from .reanalysis_selection import prepare_reanalysis_traffic
 from .repository_ports import JobMetadataWriter, JobReader
@@ -239,6 +241,7 @@ def _propagate_coverage(
         if quality_key in source:
             reanalysis_job[quality_key] = deepcopy(source[quality_key])
     attach_delivery_warning(reanalysis_job)
+    attach_packet_limit_warning(reanalysis_job)
     if source.get("error_code") == "LIVE_CAPTURE_RESTART_INCOMPLETE":
         reanalysis_job["capture_incomplete"] = True
     if module == "ddos_attack":
@@ -256,6 +259,29 @@ def _bind_reanalysis(job: dict[str, Any], identity: RequestIdentity, refresh: bo
         job["reanalysis_request_binding"] = identity.reanalysis_binding
 
 
+def _validated_child_request(fields: dict[str, Any]) -> AnalysisJobCreate:
+    try:
+        return AnalysisJobCreate.model_validate(fields)
+    except ValidationError:
+        # Do not put a retained observation into a server exception or error body.
+        if any(isinstance(row, dict) and "c2_observation" in row for row in fields["flow_records"]):
+            raise ApiError(
+                409, "REANALYSIS_SOURCE_INVALID", "Invalid retained C2 dataset"
+            ) from None
+        raise
+
+
+def _inherit_observations(source: dict[str, Any], child: dict[str, Any]) -> None:
+    if "c2_observation_version" in source:
+        child["c2_observation_version"] = source["c2_observation_version"]
+    try:
+        freeze_observations(child)
+    except (TypeError, ValueError) as exc:
+        raise ApiError(
+            409, "REANALYSIS_SOURCE_INVALID", "Invalid retained C2 observations"
+        ) from exc
+
+
 def _build_child(
     repo: JobReader,
     job_id: str,
@@ -268,13 +294,15 @@ def _build_child(
     reference: dict[str, Any] | None,
     admission: JobAdmission,
 ) -> dict[str, Any]:
-    from .retained_job_snapshot import retained_job
+    from .retained_job_snapshot import retained_selection
 
     flow_records, selection_metadata = prepare_reanalysis_traffic(
-        source, payload.traffic_selection, lambda source_id: retained_job(repo, source_id)
+        source,
+        payload.traffic_selection,
+        lambda source_id: retained_selection(repo, source_id, source),
     )
     suffix = "-reanalyze"
-    request = AnalysisJobCreate.model_validate(
+    request = _validated_child_request(
         {
             "name": source["name"][: 200 - len(suffix)] + suffix,
             "idempotency_key": payload.idempotency_key,
@@ -292,6 +320,7 @@ def _build_child(
         request, parent_job_id=job_id, dataset_id=source["dataset_id"]
     )
     restore_capture_times(flow_records, request.flow_records, reanalysis_job["flow_records"])
+    _inherit_observations(source, reanalysis_job)
     if selection_metadata is not None:
         reanalysis_job["traffic_selection"] = selection_metadata
     module = parameters.get("module", "c2")

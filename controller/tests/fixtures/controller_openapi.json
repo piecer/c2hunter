@@ -2072,6 +2072,11 @@
             "title": "Bidirectional",
             "type": "boolean"
           },
+          "c2_observation": {
+            "maxLength": 4000,
+            "title": "C2 Observation",
+            "type": "string"
+          },
           "capture_interface_id": {
             "anyOf": [
               {

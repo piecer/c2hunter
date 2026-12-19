@@ -8,11 +8,13 @@ here; packet-local network evidence is deliberately not part of C2 Flow.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from ipaddress import ip_address
 from typing import Any, TypedDict
 
 from .domain import AllowlistEntry, AnalysisContext, Flow, normalize_tcp_syn_observations
+from .protocol_observations import ObservationBudget
 
 _PACKET_ONLY_FIELDS = (
     "raw_packet_hex",
@@ -33,6 +35,23 @@ _PACKET_ONLY_FIELDS = (
 )
 
 
+@dataclass(frozen=True, kw_only=True)
+class ObservedFlow(Flow):
+    """Keep the exact compact evidence out of legacy Flow and its fixed history schema."""
+
+    c2_observation: str
+
+
+def _flow(record: dict[str, Any], budget: ObservationBudget) -> Flow:
+    factory: type[Flow] = Flow
+    if "c2_observation" in record:
+        budget.admit(record)
+        factory = ObservedFlow
+    for field in _PACKET_ONLY_FIELDS:
+        record.pop(field, None)
+    return factory(**record)
+
+
 def normalize_flows(
     records: Iterable[Mapping[str, Any]],
     *,
@@ -40,7 +59,8 @@ def normalize_flows(
     parse_timestamp: Callable[[str], datetime] = datetime.fromisoformat,
 ) -> list[Flow]:
     """Copy records and retain each adapter's missing-timestamp exception contract."""
-    flows = []
+    flows: list[Flow] = []
+    budget = ObservationBudget()
     for stored in records:
         record = dict(stored)
         record.setdefault("source_port", None)
@@ -52,9 +72,7 @@ def normalize_flows(
         record["tcp_syn_only_observations"] = normalize_tcp_syn_observations(
             record.get("tcp_syn_only_observations")
         )
-        for field in _PACKET_ONLY_FIELDS:
-            record.pop(field, None)
-        flows.append(Flow(**record))
+        flows.append(_flow(record, budget))
     return flows
 
 

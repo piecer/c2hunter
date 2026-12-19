@@ -12,6 +12,8 @@ import re
 from dataclasses import dataclass, fields
 from typing import Any, NoReturn, cast
 
+from c2hunter_analysis.protocol_observations import ObservationBudget
+
 from ._capture_time import capture_record, submicrosecond_ns
 from .schemas import FlowBatchCreate
 
@@ -279,6 +281,15 @@ def _decode_root(text: str) -> dict[str, object]:
     return root
 
 
+def _check_capture_observations(records: object) -> None:
+    budget = ObservationBudget()
+    if isinstance(records, list):
+        for row in records:
+            if isinstance(row, dict) and "c2_observation" in row:
+                if budget.admit(row).kind != "AGGREGATE":
+                    raise ValueError("LIVE observations require AGGREGATE")
+
+
 def decode_delivery_batch(
     body: bytes,
     wire_sha256: str,
@@ -301,6 +312,7 @@ def decode_delivery_batch(
         raise ValueError("invalid batch ID")
     origin = _origin(raw["delivery"])
     del raw["delivery"]
+    _check_capture_observations(raw["records"])
     batch = FlowBatchCreate.model_validate(raw)
     if not isinstance(expected_sensor_id, str) or not expected_sensor_id:
         raise ValueError("expected sensor ID must be nonempty text")

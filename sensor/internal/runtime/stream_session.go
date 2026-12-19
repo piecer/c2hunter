@@ -115,6 +115,9 @@ func (s *streamSession) open(ctx context.Context, jobs []CaptureStream, acquired
 		cfg := s.pipeline.cfg
 		stream.limitDuration(s.pipeline.localStart, cfg.Limits.Duration)
 		stream.aggregate = flow.NewAggregatorWithPayloadPreview(cfg.SensorID, job.CaptureID, cfg.IdleTimeout, cfg.PayloadPreviewBytes)
+		stream.aggregate.EnableObservations(job.Observations)
+		maxBytes := cfg.BatchMaxBytes
+		stream.aggregate.SetObservationRoom(func(r flow.Record) int { return maxBytes - recordSize(r) })
 		stream.queue = batch.NewQueue[flow.Record](cfg.BatchMaxItems, cfg.BatchMaxBytes, recordSize)
 		s.active[job.CaptureID] = stream
 		s.watchBudget(stream)
@@ -196,7 +199,7 @@ func (s *streamSession) consume(ctx context.Context, events <-chan packetEvent) 
 			s.finishExhausted()
 			tick = s.schedule(timer, true)
 		case <-tick:
-			if err := s.fence(ctx, events); err != nil {
+			if err := s.fence(ctx, events, time.Time{}); err != nil {
 				return readStop(ctx, err)
 			}
 			tick = s.schedule(timer, true)

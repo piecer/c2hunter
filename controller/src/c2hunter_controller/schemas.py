@@ -3,18 +3,27 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
 from ipaddress import ip_address, ip_network
 from typing import Annotated, Any, Literal, NamedTuple
 
 from c2hunter_analysis.c2_input import normalize_target_ip
+from c2hunter_analysis.protocol_observations import (
+    MAX_LENGTH,
+    ObservationBudget,
+    record_observation,
+)
 from c2hunter_analysis.scoring import DEFAULT_DETECTOR_WEIGHTS, MAX_DETECTOR_WEIGHT
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
     SerializerFunctionWrapHandler,
+    TypeAdapter,
+    ValidationError,
+    ValidationInfo,
     WithJsonSchema,
     field_validator,
     model_serializer,
@@ -1688,8 +1697,49 @@ class ICMPQuotedFlow(BaseModel):
     protocol: Literal["TCP", "UDP"]
 
 
+_FLOW_TIMESTAMP = TypeAdapter(datetime)
+
+
 class FlowRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    c2_observation: (
+        Annotated[str, Field(strict=True, max_length=MAX_LENGTH)] | SkipJsonSchema[None]
+    ) = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_observation(cls, value: Any) -> Any:
+        if isinstance(value, Mapping) and "c2_observation" in value:
+            record_observation(value)
+        return value
+
+    # Both raw observation checks (row and job preflight) materialize Python
+    # inputs. Restore only the wire forms that strict JSON accepts but strict
+    # Python rejects, leaving element validation to the declared field types.
+    @field_validator("timestamp", mode="before")
+    @classmethod
+    def json_timestamp(cls, value: object, info: ValidationInfo) -> object:
+        if info.mode == "json" and isinstance(value, str):
+            try:
+                return _FLOW_TIMESTAMP.validate_strings(value, strict=True)
+            except ValidationError:
+                # Let the caller's strictness decide on lax forms such as a date alone.
+                return value
+        return value
+
+    @field_validator("packet_sizes", mode="before")
+    @classmethod
+    def json_packet_sizes(cls, value: object, info: ValidationInfo) -> object:
+        return tuple(value) if info.mode == "json" and isinstance(value, list) else value
+
+    @model_serializer(mode="wrap")
+    def omit_unobserved(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Old custody commitments include defaulted fields. Never add a synthetic null.
+        result: dict[str, Any] = handler(self)
+        if self.c2_observation is None:
+            result.pop("c2_observation", None)
+        return result
+
     ddos_packet_evidence: dict[str, Any] | None = None
     sensor_id: str
     timestamp: datetime
@@ -1909,6 +1959,21 @@ class AnalysisJobCreate(BaseModel):
     internal_networks: list[str] = Field(min_length=1, max_length=256)
     flow_records: list[FlowRecord] = Field(default_factory=list)
     ddos_normal_reference: DDoSNormalReference | None = None
+
+    @field_validator("flow_records", mode="before")
+    @classmethod
+    def preflight_observations(cls, records: Any) -> Any:
+        # PCAP and reanalysis also enter this model. Check the dataset before
+        # Pydantic materializes per-row models or accumulates per-row errors.
+        if isinstance(records, list | tuple):
+            budget = ObservationBudget()
+            for row in records:
+                if isinstance(row, FlowRecord):
+                    if row.c2_observation is not None:
+                        budget.admit(vars(row))
+                elif isinstance(row, Mapping) and "c2_observation" in row:
+                    budget.admit(row)
+        return records
 
     @field_validator("internal_networks")
     @classmethod

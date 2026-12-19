@@ -159,6 +159,23 @@ polling하고 heartbeat 및 batch/segment 업로드로 관측 상태와 결과�
   취소된 작업의 종료 사유를 바꾸지 않는다.
 - 일반 C2 분석은 저장된 Flow snapshot을 사용한다. 별도 packet dedup helper가 있지만
   이 ingestion/Controller/worker 경로에서 packet-level canonical dedup을 수행하지 않는다.
+- 선택 기능 `C2HUNTER_C2_OBSERVATIONS_ENABLED`의 기본값은 `false`다. C2 LIVE 및 PCAP
+  신규 작업에서만 수집 버전을 정한다. 활성화 전 Controller와 Worker를 호환 버전으로
+  함께 준비한다. 이후 설정 변경은 이미 만든 작업이나 재분석의 수집 버전을 바꾸지 않는다.
+  센서는 별도 허가를 받은 스트림만 관측하며, PCAP은 저장된 캡처에서 패킷별로 처리한다.
+  기존 구형 레코드·일반 시간창·인라인 요청으로부터 관측값을 새로 만들지 않는다.
+- 센서는 같은 부팅에서 센서·수집 ID별로 쓴 관측 한도를 인터페이스와 재배정 사이에 공유한다.
+  허가 없는 배정도 포함해 최대 4,096개를 기억한다. 이후 기억할 수 없는 신규 배정에서는
+  일반 Flow만 보낸다. 상세 표본 추적은 한 허가당 동시에 최대 2,048개, 같은 방향의 IP 쌍당
+  최대 8개다. 관측을 켠 집계에서만 IPv6 Hop-by-Hop 뒤 TCP 데이터에 섞인 것으로 확인된
+  링크 패딩을 제외해 길이·해시·payload 패킷 수를 계산한다. 원본 프레임은 변경하지 않는다.
+- 새 관측 배치는 `flow-batch-spool-v2`에 요청 본문 바이트와 해시를 그대로 보관한다.
+  재시도 때 요청을 다시 만들지 않으며, 관측 없는 배치의 보관 형식은 바꾸지 않는다.
+  구형 센서는 이 새 형식을 읽지 못하므로 **다운그레이드 전에 관측 배치 전송을 완료**해야 한다.
+- 관측은 방향별 첫 payload의 제한된 헤더와 패킷 간격을 바탕으로 한다. 첫 payload가
+  16 KiB를 넘거나 불완전하면 다음 패킷에서 대신 찾지 않는다. 연결 재조립이나 복호화를
+  하지 않으며 경로, UA, 질의 이름, 본문을 새 필드에 넣지 않는다. 기존 허가된 도메인 및
+  payload 특징 수집과 별개다. ACK·빈 flush와 패킷 크기의 최솟값·최댓값은 이벤트가 아니다.
 
 ### 3.4 Analysis Worker (`analysis/`)
 
@@ -166,6 +183,10 @@ polling하고 heartbeat 및 batch/segment 업로드로 관측 상태와 결과�
   일반 C2 경로는 heartbeat clock offset을 context에 주입하지 않으며 chunked query API가 아니다.
 - 각 detector는 `Detector.analyze(context) -> Iterable[Evidence]` 공통 계약을 구현한다.
 - detector는 증거만 산출하고 최종 합산은 scoring 모듈이 수행한다.
+- C2 입력은 관측 문자열이 있는 행에만 해당 근거를 유지한다. 표본은 요청 횟수나 확정된
+  beacon이 아니며 기존 점수에 가중하지 않는다. Controller는 한도와 선택을 적용한 스냅샷에
+  예상 요약을 고정하고 Worker는 실제 정규화한 입력 전체에서 요약을 다시 계산한다.
+  새 결과가 예상과 다르면 정상 완료로 게시하지 않는다. 세부 계약은 `docs/data-model.md` 참조.
 - candidate IP 단위로 증거를 합산·감점하고 0~100 clamp 및 severity를 계산한다.
 - 분석가가 승인한 활성 Payload signature의 job별 immutable snapshot을 exact/structural
   detector에 전달한다. 단일-host 복합 beacon과 analyst signature도 동일 Evidence/score

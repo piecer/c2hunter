@@ -1,9 +1,25 @@
 package flowbatch
 
 import (
+	"crypto/rand"
 	"fmt"
 	"time"
 )
+
+var bootID = NewStreamUUID()
+
+// ProcessBootID is shared by config negotiation and every stream in this process.
+func ProcessBootID() string { return bootID }
+
+func NewStreamUUID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("cannot allocate capture identity")
+	}
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
 
 // CheckControlACK confirms declaration only, never batch durability.
 func (s Stream) CheckControlACK(data []byte, kind string) error {

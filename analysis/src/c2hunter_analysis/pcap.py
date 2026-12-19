@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from typing import Any
 
+from .c2_packet_observation import PacketObservationBudget
 from .ddos_packets import packet_sample
 from .payload_features import extract_payload_features
 
@@ -173,6 +174,14 @@ def bounded_pcap_prefix(
     raise PcapParseError("file is not a classic PCAP or PCAPNG capture")
 
 
+def _capture_packets(content: bytes, max_packets: int) -> tuple[str, Iterator[_CapturedPacket]]:
+    if content[:4] in _CLASSIC_MAGIC:
+        return "PCAP", _iter_classic_pcap(content, max_packets)
+    if content[:4] == _PCAPNG_SECTION:
+        return "PCAPNG", _iter_pcapng(content, max_packets)
+    raise PcapParseError("file is not a classic PCAP or PCAPNG capture")
+
+
 def parse_pcap(
     content: bytes,
     *,
@@ -185,6 +194,7 @@ def parse_pcap(
     allow_no_supported_packets: bool = False,
     truncate_at_max_packets: bool = False,
     retain_network_evidence: bool = False,
+    retain_c2_observations: bool = False,
 ) -> PcapParseResult:
     """Parse bounded PCAP/PCAPNG bytes into the existing flow-analysis contract."""
     if max_packets < 1:
@@ -193,14 +203,8 @@ def parse_pcap(
         raise ValueError("retain_payload_sample_bytes must be between 0 and 256")
     networks = _networks(internal_networks)
     iterator_max_packets = max_packets + 1 if truncate_at_max_packets else max_packets
-    if content[:4] in _CLASSIC_MAGIC:
-        capture_format = "PCAP"
-        packets = _iter_classic_pcap(content, iterator_max_packets)
-    elif content[:4] == _PCAPNG_SECTION:
-        capture_format = "PCAPNG"
-        packets = _iter_pcapng(content, iterator_max_packets)
-    else:
-        raise PcapParseError("file is not a classic PCAP or PCAPNG capture")
+    capture_format, packets = _capture_packets(content, iterator_max_packets)
+    observations = PacketObservationBudget() if retain_c2_observations else None
     records: list[dict[str, Any]] = []
     captured_packet_count = 0
     captured_timestamps: list[datetime] = []
@@ -226,6 +230,7 @@ def parse_pcap(
             retain_packet_bytes_as_bytes,
             retain_payload_sample_bytes,
             retain_network_evidence,
+            observations,
         )
         if decoded is not None:
             if retain_network_evidence:
@@ -530,12 +535,13 @@ def _decode_packet(
     retain_packet_bytes_as_bytes: bool,
     retain_payload_sample_bytes: int,
     retain_network_evidence: bool = False,
+    observations: PacketObservationBudget | None = None,
 ) -> dict[str, Any] | None:
     network = _network_packet(captured.data, captured.link_type)
     if network is None:
         return None
     version, packet = network
-    decoded = _decode_ipv4(packet) if version == 4 else _decode_ipv6(packet)
+    decoded = _decode_ipv4(packet) if version == 4 else _decode_ipv6(packet, observations)
     if decoded is None:
         return None
     source_ip = str(decoded["source_ip"])
@@ -564,6 +570,10 @@ def _decode_packet(
     }
     tcp_flags = decoded.pop("tcp_flags", None)
     tcp_sequence = decoded.pop("tcp_sequence", None)
+    if observations is not None:
+        observations.attach(
+            record, payload, complete=_complete_transport(captured, decoded, payload)
+        )
     if retain_network_evidence:
         record.update(decoded.pop("packet_evidence", {}))
         record["tcp_sequence"] = tcp_sequence
@@ -572,7 +582,6 @@ def _decode_packet(
             record.get("packet_evidence_complete")
             and len(captured.data) == captured.original_length
         )
-    if retain_network_evidence:
         flags_value = sum(
             (1 << index) * int(bool((tcp_flags or {}).get(name)))
             for index, name in enumerate(("fin", "syn", "rst", "psh", "ack", "urg", "ece", "cwr"))
@@ -625,16 +634,31 @@ def _decode_packet(
     if retain_payload_sample_bytes and payload:
         record["payload_sample_hex"] = payload[:retain_payload_sample_bytes].hex()
     if retain_packet_bytes:
-        if retain_packet_bytes_as_bytes:
-            record["raw_packet_bytes"] = captured.data
-        else:
-            record["raw_packet_hex"] = captured.data.hex()
-        record["raw_packet_link_type"] = captured.link_type
-        record["raw_packet_captured_length"] = len(captured.data)
-        record["raw_packet_original_length"] = captured.original_length
-        record["raw_packet_index"] = captured.packet_index
-        record["raw_packet_interface_id"] = captured.interface_id
+        _retain_packet(record, captured, retain_packet_bytes_as_bytes)
     return record
+
+
+def _complete_transport(captured: _CapturedPacket, decoded: dict[str, Any], payload: bytes) -> bool:
+    # Legacy packet evidence accepts a shorter UDP datagram within the IP payload.
+    # Require exact agreement for C2 without changing the older evidence contract.
+    return (
+        len(captured.data) == captured.original_length
+        and decoded["packet_evidence"]["packet_evidence_complete"] is True
+        and decoded.get("ipv6_options_complete", True) is True
+        and (decoded["protocol"] != "UDP" or decoded["transport_length"] == 8 + len(payload))
+    )
+
+
+def _retain_packet(record: dict[str, Any], captured: _CapturedPacket, as_bytes: bool) -> None:
+    if as_bytes:
+        record["raw_packet_bytes"] = captured.data
+    else:
+        record["raw_packet_hex"] = captured.data.hex()
+    record["raw_packet_link_type"] = captured.link_type
+    record["raw_packet_captured_length"] = len(captured.data)
+    record["raw_packet_original_length"] = captured.original_length
+    record["raw_packet_index"] = captured.packet_index
+    record["raw_packet_interface_id"] = captured.interface_id
 
 
 def _network_packet(packet: bytes, link_type: int) -> tuple[int, bytes] | None:
@@ -707,6 +731,7 @@ def _decode_ipv4(packet: bytes) -> dict[str, Any] | None:
     )
     result: dict[str, Any] = {
         "ip_length": total_length,
+        "transport_length": len(transport),
         "source_ip": ip_address(packet[12:16]),
         "destination_ip": ip_address(packet[16:20]),
         "source_port": source_port,
@@ -733,7 +758,33 @@ def _decode_ipv4(packet: bytes) -> dict[str, Any] | None:
     return result
 
 
-def _decode_ipv6(packet: bytes) -> dict[str, Any] | None:
+def _ipv6_extension_end(packet: bytes, header: int, offset: int, end: int) -> int | None:
+    if offset + 2 > end:
+        return None
+    if header == 44:
+        length = 8
+    elif header == 51:
+        length = (packet[offset + 1] + 2) * 4
+    else:
+        length = (packet[offset + 1] + 1) * 8
+    return offset + length if offset + length <= end else None
+
+
+def _ipv6_options_fit(packet: bytes, offset: int, end: int) -> bool:
+    """Check TLV framing without reading beyond this extension or interpreting values."""
+    while offset < end:
+        if packet[offset] == 0:  # Pad1 has no length byte.
+            offset += 1
+        elif offset + 2 > end:
+            return False
+        else:
+            offset += 2 + packet[offset + 1]
+    return offset == end
+
+
+def _decode_ipv6(
+    packet: bytes, observations: PacketObservationBudget | None = None
+) -> dict[str, Any] | None:
     if len(packet) < 40 or packet[0] >> 4 != 6:
         return None
     payload_length = int.from_bytes(packet[4:6], "big")
@@ -742,44 +793,38 @@ def _decode_ipv6(packet: bytes) -> dict[str, Any] | None:
     offset = 40
     first_fragment = True
     fragmented = False
+    check_options = observations is not None and observations.remaining_rows > 1
+    options_complete = True
     for _ in range(8):
-        if next_header in {0, 43, 60}:
-            if offset + 2 > end:
-                return None
-            length = (packet[offset + 1] + 1) * 8
-            following = packet[offset]
-        elif next_header == 44:
-            fragmented = True
-            if offset + 8 > end:
-                return None
-            following = packet[offset]
-            first_fragment = (int.from_bytes(packet[offset + 2 : offset + 4], "big") >> 3) == 0
-            length = 8
-        elif next_header == 51:
-            if offset + 2 > end:
-                return None
-            following = packet[offset]
-            length = (packet[offset + 1] + 2) * 4
-        else:
+        if next_header not in {0, 43, 44, 51, 60}:
             break
-        if length < 8 or offset + length > end:
+        extension_end = _ipv6_extension_end(packet, next_header, offset, end)
+        if extension_end is None:
             return None
-        next_header = following
-        offset += length
+        if next_header == 44:
+            fragmented = True
+            first_fragment = (int.from_bytes(packet[offset + 2 : offset + 4], "big") >> 3) == 0
+        elif check_options and next_header in {0, 60}:
+            # An invalid TLV invalidates C2 observations, not the row or DDoS evidence.
+            options_complete = options_complete and _ipv6_options_fit(
+                packet, offset + 2, extension_end
+            )
+        next_header, offset = packet[offset], extension_end
     protocol, source_port, destination_port, payload, tcp_flags, tcp_sequence = _transport(
         next_header, packet[offset:end], first_fragment
     )
     result: dict[str, Any] = {
         "ip_length": 40 + payload_length,
+        "transport_length": end - offset,
+        "ipv6_options_complete": options_complete,
         "source_ip": ip_address(packet[8:24]),
         "destination_ip": ip_address(packet[24:40]),
         "source_port": source_port,
         "destination_port": destination_port,
         "protocol": protocol,
         "payload": payload,
+        "tcp_flags": tcp_flags,
     }
-    if tcp_flags:
-        result["tcp_flags"] = tcp_flags
     result["tcp_sequence"] = tcp_sequence
     result["packet_evidence"] = _packet_evidence(
         next_header,

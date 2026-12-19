@@ -19,6 +19,7 @@
 | dashboard 시각·집계·bounded 표현 | `controller/src/c2hunter_controller/dashboard_read.py` | 앱 초기화, 새 capture/analysis 실행 |
 | worker C2 후보 cap/metadata 검증/안정 ID | `controller/src/c2hunter_controller/c2_result_admission.py` | repository write, job 전환, queue ACK |
 | C2 flow/context/scoring 옵션 공통 구성 | `analysis/src/c2hunter_analysis/c2_input.py` | adapter별 필수 키/기본값, detector 실행, 출력 직렬화 |
+| C2 패킷·집계 관측 검증과 데이터셋 요약 | `analysis/src/c2hunter_analysis/protocol_observations.py` | 수집 권한, 저장 트랜잭션, 점수 계산 |
 | Controller/Worker C2 진입점 | `controller/src/c2hunter_controller/jobs.py`, `sensor/worker/src/c2hunter_worker/analysis.py` | 공통 flow 변환/옵션 계산의 복제 |
 | Enrichment pool/future/capacity/background repository 소유 | `controller/src/c2hunter_controller/candidate_enrichment_runtime.py` | provider 정책, management 등록, primary repository 종료 |
 | 후보 자동화, 연동 설정·클라이언트 선택 | `controller/src/c2hunter_controller/candidate_automation.py`, `controller/src/c2hunter_controller/integration_policy.py` | executor 세대 교체, HTTP 등록 |
@@ -52,6 +53,8 @@
 | 로컬 C2 평가 보고서 | `controller/src/c2hunter_controller/c2_evaluation_cli.py` | `main` | `controller/tests/test_c2_evaluation_cli.py` | `test_cli_writes_bound_report_and_refuses_overwrite` |
 | 오프라인 전용 SQLite 조립·publication 재조회 | `controller/src/c2hunter_controller/c2_evaluation_publication.py` | `replay_publication` | `controller/tests/test_c2_evaluation_publication.py` | `test_local_publication_reads_back_actual_production_admission` |
 | opt-in 탐지 단계 관측 | `controller/src/c2hunter_controller/jobs.py` | `evaluate_candidates` | `controller/tests/test_c2_evaluation_trace.py` | `test_observer_exposes_target_filter_before_detector_execution` |
+| C2 관측 모델과 요약 | `analysis/src/c2hunter_analysis/protocol_observations.py` | `summarize_observations` | `controller/tests/test_c2_observation_contract.py` | `test_summary_of_mixed_observations_preserves_unknown_and_sampled_counts` |
+| C2 데이터셋 관측 고정·결과 검증 | `controller/src/c2hunter_controller/observation_publication.py` | `admit_observations` | `controller/tests/test_observation_publication.py` | `test_forged_worker_summary_fails_before_candidate_publication` |
 | Python 복잡도와 크기 | `tools/check_maintainability.py` | `violations` | `controller/tests/test_maintainability_gate.py` | `test_only_one_unmodified_move_can_inherit_debt` |
 | Controller 의존성 | `tools/check_controller_structure.py` | `check_structure` | `controller/tests/test_controller_structure.py` | `test_controller_cannot_import_app_at_runtime` |
 | 실DB 계약 실행 | `tools/repository_contracts.py` | `run_matrix` | `controller/tests/test_repository_contracts_gate.py` | `test_launcher_requires_complete_passing_collection_and_private_fixture` |

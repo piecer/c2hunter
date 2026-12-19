@@ -64,7 +64,14 @@ type CaptureScope struct {
 	Protocols  [4]bool
 }
 
+// ObservationGrant is bound only by an authenticated config poll. It is not
+// a local capture setting or part of the capture_jobs wire shape.
+type ObservationGrant struct {
+	Rows, Bytes int
+}
+
 type CaptureJob struct {
+	Observations    ObservationGrant `json:"-" yaml:"-"`
 	CaptureID       string
 	DeliveryVersion string
 	Scope           CaptureScope

@@ -27,9 +27,12 @@ type jsonPresence bool
 func (p *jsonPresence) UnmarshalJSON(_ []byte) error { *p = true; return nil }
 
 type deliveryProbe struct {
-	Version    jsonPresence `json:"version"`
-	Body       jsonPresence `json:"body"`
-	WireSHA256 jsonPresence `json:"wire_sha256"`
+	Version    jsonPresence     `json:"version"`
+	Body       jsonPresence     `json:"body"`
+	WireSHA256 jsonPresence     `json:"wire_sha256"`
+	Delivery   jsonPresence     `json:"delivery"`
+	Records    jsonPresence     `json:"records"`
+	Flows      legacyFlowsProbe `json:"flows"`
 }
 
 var deliveryUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -79,6 +82,7 @@ type preparedDelivery struct {
 	wireSHA256  string
 	sensorID    string
 	recordCount int
+	fromV1      bool
 }
 
 // NewWithDelivery is opt-in. New and runtime callers remain on the legacy path.
@@ -172,6 +176,9 @@ func encodeDelivery(b Batch) ([]byte, error) {
 	if err := b.validatePrepared(); err != nil {
 		return nil, err
 	}
+	if !b.delivery.fromV1 && hasObservations(b.Flows) {
+		return encodeObserved(b.delivery), nil
+	}
 	return json.Marshal(deliveryDisk{spoolVersion, b.BatchID, b.delivery.body, b.delivery.wireSHA256})
 }
 
@@ -183,6 +190,10 @@ func decodeDelivery(data []byte) (Batch, error) {
 	if disk.Version != spoolVersion || len(data)-base64.StdEncoding.EncodedLen(len(disk.Body)) > maxDeliveryMetadata {
 		return Batch{}, fmt.Errorf("invalid spool version or metadata size")
 	}
+	return restoreDelivery(disk)
+}
+
+func restoreDelivery(disk deliveryDisk) (Batch, error) {
 	if disk.WireSHA256 != wireDigest(disk.Body) {
 		return Batch{}, fmt.Errorf("flow body checksum mismatch")
 	}
@@ -196,7 +207,7 @@ func decodeDelivery(data []byte) (Batch, error) {
 	if body.Records == nil {
 		return Batch{}, fmt.Errorf("records must be an array")
 	}
-	flows, err := json.Marshal(body.Records)
+	flows, err := marshalCheckedFlows(body.Records)
 	if err != nil {
 		return Batch{}, err
 	}
@@ -204,8 +215,12 @@ func decodeDelivery(data []byte) (Batch, error) {
 	if disk.BatchID != body.BatchID || body.BatchID != deliveryID(body.Delivery, digest) {
 		return Batch{}, fmt.Errorf("delivery identity/content mismatch")
 	}
+	if disk.Version == observedSpoolVersion && !canonicalObserved(body, flows, disk.Body) {
+		return Batch{}, errObservedStorage
+	}
 	batch := Batch{BatchID: body.BatchID, Flows: body.Records}
 	batch.delivery = prepareDelivery(disk.Body, batch, digest)
+	batch.delivery.fromV1 = disk.Version == spoolVersion
 	return batch, nil
 }
 
@@ -337,7 +352,7 @@ func closedObject(d *json.Decoder, v reflect.Value) error {
 			return fmt.Errorf("unknown or duplicate structural key %q", name)
 		}
 		seen[name] = true
-		if err := closedValue(d, v.Field(index)); err != nil {
+		if err := closedMember(d, name, v.Field(index)); err != nil {
 			return err
 		}
 	}

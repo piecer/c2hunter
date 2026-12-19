@@ -43,6 +43,7 @@ import PcapAttackGuidance, { PcapGuidanceAIScope } from './PcapAttackGuidance';
 import DDoSAIInterpretation from './DDoSAIInterpretation';
 import ReportLanguageScope, { ReportLanguageSelector } from './ReportLanguage';
 import C2DiscoverySelection from './C2DiscoverySelection';
+import C2ObservationSummary from './C2ObservationSummary';
 import C2AssessmentDetails, { type AIAssessment } from './C2AssessmentDetails';
 import HistoricalReferenceInput, { type BaselineReference } from './HistoricalReferenceInput';
 import HistoricalReferenceDetails from './HistoricalReferenceDetails';
@@ -1086,6 +1087,7 @@ function JobDetailOwner({ id }: { id: string }) {
           {[[t('Packets', '패킷'), j.packet_count], [t('Flows', 'Flow'), j.flow_count], [t('Retained candidates', '보존 후보'), candidates.isError ? undefined : candidates.data?.total], [t('Sensors', '센서'), Array.isArray(j.sensor_ids) ? j.sensor_ids.length : undefined]].map(([label, value]) => <li key={String(label)}><span>{label}</span><strong>{typeof value === 'number' ? value.toLocaleString() : t('Unknown', '확인 불가')}</strong></li>)}
         </ul>
         {(j.start_time || j.end_time || j.updated_at) && <p className="muted">{t('Observed', '관측')}: {fmt(j.start_time)} – {fmt(j.end_time)} · {t('Updated', '갱신')}: {fmt(j.updated_at)}</p>}
+        <C2ObservationSummary job={j} selectedId={id}/>
         {!terminal && <div className="c2-active-status"><p role="status">{t('Current phase', '현재 단계')}: {j.processing?.phase ?? j.status}</p>{typeof j.progress_percent === 'number' && <label>{t('Progress', '진행률')} <progress value={j.progress_percent} max="100">{j.progress_percent}%</progress></label>}<RoleControl minimum="ANALYST"><button className="danger" disabled={cancel.isPending} onClick={() => cancel.mutate()}>{cancel.isPending ? t('Cancelling…', '취소 중…') : t('Cancel analysis', '분석 취소')}</button></RoleControl></div>}
         {cancel.error && <p role="alert" className="error-text">{cancel.error.message}</p>}{notice && <p role="status">{notice}</p>}
         {candidates.data?.workflow_counts && <section aria-label={t('Candidate workflow', 'Candidate 처리 현황')} className="c2-workflow-summary"><p>{t('Workflow scope: minimum score 0 · Excluded candidates omitted · Before severity/verdict/workflow/TI filters (not this page).', '처리 현황 범위: 최소 점수 0 · 제외 후보 미포함 · 심각도/판정/처리 상태/TI 필터 적용 전 집계 (현재 페이지 아님).')}</p><ul>{([

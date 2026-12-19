@@ -59,6 +59,7 @@ def _summary(
             "volatile_capture",
             "ddos_attack",
             "pcap_attack_guidance",
+            "c2_observations",
         }
     }
     candidate_count = item.get("candidate_count")
@@ -70,6 +71,15 @@ def _summary(
 
 class SensorAdmission(AdmissionReader, Protocol):
     def get_sensor(self, sensor_id: str) -> dict[str, Any] | None: ...
+
+
+def _reject_inline_observations(payload: AnalysisJobCreate) -> None:
+    if any("c2_observation" in row.model_fields_set for row in payload.flow_records):
+        raise ApiError(
+            422,
+            "INLINE_C2_OBSERVATION_FORBIDDEN",
+            "C2 observations are not accepted from inline flow records",
+        )
 
 
 def create_job(
@@ -85,6 +95,7 @@ def create_job(
     begin_live_capture: Callable[[dict[str, Any]], dict[str, Any]],
     enqueue_analysis: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> dict[str, Any]:
+    _reject_inline_observations(payload)
     binding = (
         request_binding(
             "ordinary",

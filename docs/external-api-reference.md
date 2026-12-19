@@ -246,6 +246,14 @@ Flow batch의 `tcp_flags`는 FIN/SYN/RST/ACK 등의 uint64 count와 `rst_ratio`,
 작업 요청의 빈 선택은 전체를 의미하지만, 센서에 전달된 목록이 비어 있으면 해당 조건에 맞는 패킷이 없다.
 센서는 집계 전에 두 조건을 모두 확인하고 서버는 분석 범위를 확정할 때 다시 검사한다.
 협상 후 `open`이 오지 않아도 일반 시간창 데이터로 대신 채우지 않는다.
+선택적인 C2 관측을 지원하는 센서는 위 전달 헤더에 `X-C2Hunter-Observation: c2-observation-v1`과
+`X-C2Hunter-Observation-Boot: <현재 boot_id>`를 추가한다. 응답에서 `observation_grants`의
+해당 `capture_id` 항목을 받은 경우에만 이 부팅에서 새로 여는 스트림에 `c2_observation`을
+보낼 수 있다. 항목은 `version`, `rows`, `bytes`이며 한도는 센서별로 할당한 총량이다.
+설정 재조회는 한도 초기화가 아니다. 항목이 없으면 기존 방식으로 수집한다. 기존 `capture_jobs`,
+`capture_scopes` 구조와 `open`, `end`는 바뀌지 않는다. 일반 배치나 인라인 작업 생성 요청에
+이 필드를 넣지 않는다. 전송하는 값은 `docs/data-model.md`의 `AGGREGATE` 문자열이다.
+센서는 배치 업로드 시 리디렉션을 따르지 않는다. Controller의 최종 주소를 설정해야 한다.
 모든 전송은 기존 인증을 거치는 `flow-batches` POST이며 제어 헤더와 배치 해시 헤더는 함께 보낼 수 없다.
 
 - `X-C2Hunter-Flow-Control: open`: `version`, `capture_id`, `boot_id`, `stream_epoch`, `interface`,
@@ -426,6 +434,9 @@ flow는 queue 공개 전에 durable storage에 commit되며, 준비 lease는 처
 
 기존 raw binary `POST /api/v1/pcap-analysis-jobs?...`는 호환 경로로 유지된다. 아래 query
 parameter는 이 legacy 경로에만 적용된다.
+동일 키로 기존 작업을 재검증하는 도중 그 작업이 삭제되거나 다른 작업으로 교체되면
+새 작업을 생성하지 않는다. 기존 요청 조건의 충돌 검사를 먼저 적용하며, 원래 작업이
+더 이상 해당 키의 소유자가 아니면 409 `PCAP_REPLAY_CONFLICT`를 반환한다.
 
 **Legacy query parameters**:
 
@@ -503,6 +514,19 @@ worker 결과 게시 실패는 `INVALID_DDOS_RESULT`와 FAILED 상태이며 해�
 사용하지 않고 갱신된 작업에 적용한다.
 일반 재분석도 LIVE 원본이 아직 확정되지 않았거나 저장된 수집 요약과 레코드 수가 맞지 않으면
 409 `REANALYSIS_SOURCE_NOT_READY`를 반환한다. 201은 작업 접수 응답이며 분석 완료를 뜻하지 않는다.
+재사용할 원본의 관측 종류가 수집 경로에 맞지 않거나 보관된 행에서 다시 계산한 요약이
+고정된 요약과 다르면 409 `REANALYSIS_SOURCE_INVALID`로 거절한다.
+
+관측값이 있는 C2 작업의 완료 상세에는 `c2_observations`가 추가된다. 목록에는 포함되지 않는다.
+버전은 `c2-observation-v1`이다. `rows`는 `packet` + `aggregate` + `legacy`이며, `legacy`는
+버전과 무관하게 관측 필드가 없는 행 수다. 관측한 행은 `complete`, `sampled`, `unsupported`,
+`limited`로 나뉜다. `payload_packets`는 수를 아는 행만 합산하고 `retained_packets`는 실제
+`bursts` 표본에 포함된 패킷 수다. 첫 payload 해석 결과를 `headers`, `incomplete`, `opaque`로
+구분한다. `headers`는 `dns_queries`, `dns_responses`, `http_requests`, `http_responses`,
+`tls_clients`, `tls_servers`의 합이다. 해당 수치는 선택된 데이터셋 전체 기준이며 `target_ip`나
+개별 후보에 귀속되지 않는다. 필드 부재는 미관측이지 정상이나 0이 아니다. 수집 전달 상태와도 별개다.
+필수 관측 요약이 누락되거나 일치하지 않는 Worker 결과, 관측 전용 필드를 후보 안에 포함한
+결과는 `INVALID_C2_RESULT`로 실패한다. 개별 후보로 관측 정보를 복사하지 않는다.
 
 `late_delivery`는 작업 상세를 읽을 때 확인한다. 목록에 이 값이 없다고 해서 늦게 도착한 배치가
 없다는 뜻은 아니다. `HISTORICAL`의 일반 시간창 조회는 협상된 LIVE 작업별 배치를 합산하지 않는다.

@@ -7,6 +7,7 @@ type JobSource = { filename?: string; capture_format?: string; size_bytes?: numb
 type JobTransition = { from_status?: string; to_status: string; occurred_at?: string; reason?: string };
 type JobProcessing = { phase: string; phase_started_at?: string; updated_at?: string; attempt?: number };
 export type Job = {
+  c2_observations?: unknown;
   traffic_selection?: unknown;
   candidate_selection?: { limit: number; eligible_count: number; selected_count: number; omitted_count: number; truncated: boolean };
   network_anomaly?: NetworkAnomalyReport;
@@ -42,7 +43,7 @@ export type Job = {
 
 // New controllers send only the count and report headlines. Older controllers
 // ignore the view parameter and still return the complete Job fields.
-export type HistoryJob = Omit<Job, 'network_anomaly'> & {
+export type HistoryJob = Omit<Job, 'network_anomaly' | 'c2_observations'> & {
   sensor_count?: number;
   network_anomaly?: Partial<Pick<NetworkAnomalyReport, 'summary' | 'warnings'>>;
 };

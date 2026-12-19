@@ -80,6 +80,39 @@ LIVE 한도 도달 보고는 센서가 적은 `reported_at` 대신 Controller가
 LIVE·재분석 작업의 비공개 `processing.phase`가 `ANALYSIS_ENQUEUE_PENDING`이면 전송 확인 대기 중이다.
 복구 주기마다 최대 8개의 작업을 순환 조회하고, 확인 시 같은 작업·시도의 대기 상태만 갱신한다.
 
+#### C2 관측 정보 (`c2-observation-v1`)
+
+Flow의 선택 필드 `c2_observation`은 최대 4,000 ASCII 바이트의 공백 없는 JSON **문자열**이다.
+필드가 없으면 미관측이며 명시적 null은 허용하지 않는다. 보관된 원문과 저장용 투영 모두에
+포함한다. 기존 데이터셋에 기본값을 쓰지 않는다. 필드 순서와 의미는 다음과 같다.
+
+1. `v`: 정수 1. `kind`: PCAP의 단일 `PACKET` 또는 센서의 방향별 `AGGREGATE`.
+2. `state`: 표본을 모두 보존한 `COMPLETE`, 앞부분만 보존한 `SAMPLED`, 근거가 부족한
+   `UNSUPPORTED`, 추가 관측 한도를 나타내는 `LIMIT`. 마지막 두 상태의 `payload_packets`는
+   null이고 `bursts`는 빈 배열이다. 관측된 0은 `COMPLETE`이고 `parser=NONE`이다.
+3. `payload_packets`: 데이터가 실린 TCP/UDP 패킷 수. 재전송도 포함한다. `bursts`는 최대
+   128개의 `[시작µs,끝µs,패킷 수,payload 바이트]`다. 기준은 해당 행의 시작 시각이며,
+   상대 시각을 µs로 내린 뒤 연속한 payload 간격이 50,000µs 이하면 하나로 묶는다.
+   원 시각의 역전 또는 표본 한도에 도달하면 표본 추가를 중단한다. 보존량은 세 번째 값의
+   합이고, 전체 수와의 차이가 누락 패킷 수다. `PACKET`의 시작·끝 오프셋은 모두 0이다.
+4. `parser`: 첫 payload에서 제한된 헤더를 읽은 `HEADER`, 짧거나 형식이 맞지 않거나
+   검사 한도를 넘은 `INCOMPLETE`, 해석하지 않는 `UNSUPPORTED`, payload가 없는 `NONE`.
+   `meta`는 `HEADER` 이외에는 빈 배열이다. `HEADER`의 `[역할,코드,부가값]`은 아래와 같다.
+
+| 역할 | 포트(양 끝 중 하나) | 코드 | 부가값 |
+|---|---|---|---|
+| `DNS_QUERY` / `DNS_RESPONSE` | UDP 53 | 단일 IN 질문의 QTYPE 1–65535 | 질의 0, 응답 RCODE 0–15 |
+| `HTTP_REQUEST` | TCP 80/8000/8080 | GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH 순으로 1–7 | 0 |
+| `HTTP_RESPONSE` | TCP 80/8000/8080 | HTTP/1.x 상태 100–599 | 0 |
+| `TLS_CLIENT_HELLO` / `TLS_SERVER_HELLO` | TCP 443/8443 | TLS 레코드의 minor 0–4 (협상 버전 아님) | 0 |
+
+정수는 0 이상 2⁵³−1 이하이며 소수·지수·불리언은 허용하지 않는다. 행별 JSON 증가량은
+필드명과 이스케이프를 포함해 4 KiB 이내다. 존재하는 문자열 길이에 64를 더해 작업별 누적
+1 MiB 및 4,096행 한도를 검사한다. 남은 예산이 부족하면 마지막 여유분으로 `LIMIT`을
+표시하고 이후에는 관측 필드를 생략한다. 개별 전송 크기 제한에 걸리면 표시도 생략할 수 있다.
+관측 예산이 끝나도 기존 Flow는 계속 보존한다. 패킷 수집 한도로 집계 자체가 잘린 행에는
+귀속할 수 없는 관측 필드를 남기지 않고 재분석에도 해당 데이터셋의 절단 경고를 전달한다.
+
 `analysis.module=ddos_attack` 작업은 job metadata에 bounded `ddos_attack` 상세 report와
 `ddos_attack_summary` 목록 projection을 저장한다. 별도 Candidate row를 만들지 않는다. full report는
 작업 상세 및 inline/PCAP 생성 응답에서 반환하고 목록 응답에서는 제외한다. 재분석은 같은 immutable

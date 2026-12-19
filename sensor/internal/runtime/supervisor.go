@@ -13,7 +13,9 @@ import (
 // complete cancel-and-join handoffs, including Run startup and teardown. mu
 // protects publication state only; it is never held across child calls or joins.
 type Supervisor struct {
-	lifecycle  sync.Mutex
+	lifecycle sync.Mutex
+	grants    observationLedger // lifecycle only; spans all owners on this process boot
+
 	mu         sync.RWMutex
 	ctx        context.Context
 	group      *CaptureGroup
@@ -93,7 +95,9 @@ func (s *Supervisor) Apply(version int64, members []CaptureRuntime) error {
 		return fmt.Errorf("capture generation exhausted")
 	}
 	s.stopOwned()
-	group.inheritAssignments(s.group)
+	grants := s.stageObservations(group, nil)
+	group.inheritAssignments(s.group, grants)
+	s.commitObservations(grants)
 	s.mu.Lock()
 	s.group = group
 	s.version = version

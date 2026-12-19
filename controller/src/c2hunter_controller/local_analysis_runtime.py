@@ -23,6 +23,18 @@ from .snapshot_dispatch import local_delivery_current, local_recovery_needed
 logger = logging.getLogger(__name__)
 
 
+def _validate_recovery_rows(records: list[dict[str, Any]]) -> None:
+    from c2hunter_analysis.protocol_observations import ObservationBudget
+
+    from .schemas import FlowRecord
+
+    budget = ObservationBudget()
+    for record in records:
+        if isinstance(record, dict) and "c2_observation" in record:
+            budget.admit(record)
+        FlowRecord.model_validate(record)
+
+
 def result_releases_inflight(result: dict[str, Any]) -> bool:
     return result.get("status") != "EVENT" or result.get("event") == "ANALYSIS_DELIVERY_SUPERSEDED"
 
@@ -209,8 +221,6 @@ class LocalAnalysisRuntime:
         self.queue.jobs.pop(0)
 
     def recover_one(self) -> None:
-        from .schemas import FlowRecord
-
         job_id = self.recovery_ids[0]
         job = self.repository.get_job(job_id)
         if job is not None and job.get("status") == "ANALYZING":
@@ -234,14 +244,14 @@ class LocalAnalysisRuntime:
                     raise ValueError("missing saved dataset")
                 if len(records) != job.get("flow_count"):
                     raise ValueError("saved flow count mismatch")
-                for record in records:
-                    FlowRecord.model_validate(record)
+                _validate_recovery_rows(records)
                 if sum(int(record.get("packet_count", 1)) for record in records) != job.get(
                     "packet_count"
                 ):
                     raise ValueError("saved packet count mismatch")
             except (ValueError, TypeError):
-                logger.exception("invalid persisted analysis payload: %s", job_id)
+                # Validation tracebacks can include untrusted record values.
+                logger.error("invalid persisted analysis payload: %s", job_id)
                 self.pending = {
                     "job_id": job_id,
                     "receipt": job_id,

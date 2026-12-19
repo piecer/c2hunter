@@ -18,6 +18,7 @@ from .capture_publication import transition_capture
 from .capture_snapshot import drain_due
 from .config import Settings
 from .jobs import JobState, StateMachine
+from .observation_publication import admit_observations
 from .queueing import ControllerQueue
 from .snapshot_dispatch import PendingDispatch, mark_started
 
@@ -28,6 +29,33 @@ class ResultProcessing:
     process_once: Callable[[], bool]
     process_due: Callable[[], bool]
     consume: Callable[[], None]
+
+
+def _incompatible_guidance(module: str, payload: object) -> bool:
+    return (
+        module != "ddos_attack" and isinstance(payload, dict) and "pcap_attack_guidance" in payload
+    )
+
+
+def _admit_c2_fields(
+    job: dict[str, Any], module: str, payload: dict[str, Any]
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Reject wrong-owner observations too; publish neither field on partial success."""
+    if module != "c2":
+        if isinstance(payload, dict) and "c2_observations" in payload:
+            return [], "worker returned C2 observations for an incompatible module"
+        return [], None
+    try:
+        observations = admit_observations(job, payload)
+    except ValueError:
+        return [], "worker returned invalid C2 observations"
+    try:
+        candidates, selection = admit_c2_result(job.get("analysis", {}), payload, job["id"])
+    except (TypeError, ValueError):
+        return [], "worker returned an invalid C2 candidate selection"
+    job["candidate_selection"] = selection
+    job.update(observations)
+    return candidates, None
 
 
 def bind_results(
@@ -89,16 +117,23 @@ def bind_results(
     ) -> None:
         candidates: list[dict[str, Any]] = []
         if result.get("status") == "COMPLETED":
-            if module != "ddos_attack" and "pcap_attack_guidance" in result.get("result", {}):
+            payload = result.get("result", {})
+            if _incompatible_guidance(module, payload):
                 job["error_code"] = "INVALID_DDOS_RESULT"
                 job["error"] = "worker returned PCAP guidance for an incompatible module"
                 machine.transition(job, JobState.FAILED, "invalid PCAP guidance owner")
                 terminal_analysis(job)
                 work_queue.ack_result(receipt)
                 return
+            candidates, error = _admit_c2_fields(job, module, payload)
+            if error is not None:
+                job["error_code"] = "INVALID_C2_RESULT"
+                job["error"] = error
+                machine.transition(job, JobState.FAILED, "invalid C2 worker result")
+                publish_terminal_result(job, module, candidates, receipt)
+                return
             if module == "network_anomaly":
                 job["network_anomaly"] = result["result"]["network_anomaly"]
-                candidates = []
             elif module == "ddos_attack":
                 try:
                     report = _validated_ddos_report(result["result"]["ddos_attack"], job)
@@ -121,20 +156,7 @@ def bind_results(
                 if guide is not None:
                     job["pcap_attack_guidance"] = guide
                 job["ddos_attack_summary"] = _ddos_summary(report)
-                candidates = []
-            elif module == "c2":
-                try:
-                    candidates, job["candidate_selection"] = admit_c2_result(
-                        job.get("analysis", {}), result.get("result", {}), job["id"]
-                    )
-                except (TypeError, ValueError):
-                    job["error_code"] = "INVALID_C2_RESULT"
-                    job["error"] = "worker returned an invalid C2 candidate selection"
-                    machine.transition(job, JobState.FAILED, "invalid C2 worker result")
-                    terminal_analysis(job)
-                    work_queue.ack_result(receipt)
-                    return
-            else:
+            elif module != "c2":
                 job["error_code"] = "UNSUPPORTED_ANALYSIS_MODULE"
                 job["error"] = "worker result references an unsupported analysis module"
                 machine.transition(job, JobState.FAILED, "unsupported analysis module result")
@@ -159,11 +181,10 @@ def bind_results(
             job["error_code"] = error_code
             job["error"] = worker_errors.get(error_code, "worker execution failed")
             machine.transition(job, JobState.FAILED, "worker returned an error")
-        publish_terminal_result(job, result, module, candidates, receipt)
+        publish_terminal_result(job, module, candidates, receipt)
 
     def publish_terminal_result(
         job: dict[str, Any],
-        result: dict[str, Any],
         module: str,
         candidates: list[dict[str, Any]],
         receipt: str,
@@ -177,7 +198,8 @@ def bind_results(
                 "phase_started_at": occurred_at,
                 "updated_at": occurred_at,
             }
-        if result.get("status") == "COMPLETED":
+        # A worker's COMPLETED envelope can still fail controller admission.
+        if job["status"] == JobState.COMPLETED:
             won = complete_analysis(job, candidates)
             if won and module == "c2":
                 schedule_candidate_enrichment(str(job["id"]), candidates)

@@ -14,6 +14,7 @@ from c2hunter_analysis.c2_input import select_target_records
 
 from .api_errors import ApiError
 from .jobs import summarize_candidate_traffic
+from .observation_publication import candidate_fields
 
 if TYPE_CHECKING:
     from .repository_ports import CandidateDetailReader, WorkflowReader
@@ -27,24 +28,21 @@ def _string_list(value: Any) -> list[str]:
     return sorted({str(item) for item in value if item is not None and str(item)})
 
 
+def _dict_list(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list | tuple):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
 def _public_candidate(
     candidate: dict[str, Any], job: dict[str, Any], *, include_traffic: bool = False
 ) -> dict[str, Any]:
     """Expose a stable candidate contract plus bounded traffic-derived context."""
+    candidate = candidate_fields(candidate, reject=False)
     hosts = _string_list(candidate.get("hosts") or candidate.get("internal_hosts"))
     sensors = _string_list(candidate.get("sensors") or candidate.get("sensor_ids"))
-    raw_evidence = candidate.get("evidence")
-    evidence: list[dict[str, Any]] = (
-        [item for item in raw_evidence if isinstance(item, dict)]
-        if isinstance(raw_evidence, list | tuple)
-        else []
-    )
-    raw_adjustments = candidate.get("adjustments")
-    adjustments: list[dict[str, Any]] = (
-        [item for item in raw_adjustments if isinstance(item, dict)]
-        if isinstance(raw_adjustments, list | tuple)
-        else []
-    )
+    evidence = _dict_list(candidate.get("evidence"))
+    adjustments = _dict_list(candidate.get("adjustments"))
     traffic: dict[str, Any] = {
         "protocols": candidate.get("protocols") or [],
         "ports": candidate.get("ports") or [],
@@ -168,8 +166,8 @@ def _candidate_ti_assessment(candidate: dict[str, Any]) -> dict[str, Any]:
 
 
 def _candidate_list_projection(candidate: dict[str, Any]) -> dict[str, Any]:
-    result = dict(candidate)
-    result["ti_assessment"] = _candidate_ti_assessment(candidate)
+    result = dict(candidate_fields(candidate, reject=False))
+    result["ti_assessment"] = _candidate_ti_assessment(result)
     return result
 
 

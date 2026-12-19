@@ -416,7 +416,7 @@ def test_binary_replay_binds_normalized_options_and_bytes_before_parsing(h: Harn
     assert h.events() == ["public"]
 
 
-def test_binary_only_winner_enqueues_after_metadata_save() -> None:
+def test_binary_only_winner_enqueues_after_metadata_save(monkeypatch: pytest.MonkeyPatch) -> None:
     h = Harness(durable=True)
     params = {**PARAMS, "detector_weights": "{}"}
     first = h.client.post(PCAPS, params=params, content=capture(), headers=BINARY)
@@ -426,6 +426,14 @@ def test_binary_only_winner_enqueues_after_metadata_save() -> None:
     assert job and job["status"] == "ANALYZING" and job["flow_count"] == 1
     assert not h.calls.parse.call_args.kwargs["retain_network_evidence"]
     assert h.events()[-2:] == ["worker", "public"]
+    assert (
+        h.client.post(PCAPS, params=params, content=capture(), headers=BINARY).json()
+        == first.json()
+    )
+    assert h.calls.parse.call_count == 2 and h.calls.worker.call_count == 1
+    assert h.calls.reserve.call_count == 1
+    # Only a preflight miss still competes for the reservation and can lose it.
+    monkeypatch.setattr(h.repo, "get_job_by_idempotency", lambda key: None)
     assert (
         h.client.post(PCAPS, params=params, content=capture(), headers=BINARY).json()
         == first.json()

@@ -236,6 +236,7 @@ func (d *packetDecoder) Decode(data []byte, info gopacket.CaptureInfo, iface str
 	} else {
 		p.Protocol = packet.UnknownProtocol
 	}
+	p.ObservationComplete, p.ObservationPadding = d.observationFraming(p, len(data))
 	if classifier != nil {
 		p.Direction, _ = classifier.Classify(iface, p.VLAN, p.SourceIP, p.DestinationIP)
 	} else {

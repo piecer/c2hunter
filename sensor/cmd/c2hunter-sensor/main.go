@@ -341,7 +341,7 @@ func desiredJobs(desired []transport.DesiredCaptureJob) []config.CaptureJob {
 		next = append(next, config.CaptureJob{
 			JobID: job.JobID, CaptureID: job.CaptureID, DeliveryVersion: job.DeliveryVersion, StartTime: job.StartTime, EndTime: job.EndTime,
 			StorePCAP: job.StorePCAP, MaxPackets: parseOptionalInt64(job.MaxPackets, 0), MaxBytes: parseOptionalInt64(job.MaxBytes, 0),
-			BPFFilter: job.BPFFilter, Scope: job.Scope,
+			BPFFilter: job.BPFFilter, Scope: job.Scope, Observations: job.Observations,
 		})
 	}
 	return next

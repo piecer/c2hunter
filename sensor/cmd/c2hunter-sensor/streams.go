@@ -8,6 +8,7 @@ import (
 	"c2hunter/sensor/config"
 	"c2hunter/sensor/internal/capture"
 	"c2hunter/sensor/internal/direction"
+	"c2hunter/sensor/internal/flow"
 	"c2hunter/sensor/internal/flowbatch"
 	"c2hunter/sensor/internal/packet"
 	sensorruntime "c2hunter/sensor/internal/runtime"
@@ -63,12 +64,14 @@ func deliveryStreams(cfg config.Config, sources []config.CaptureSource, startup 
 			budget = sensorruntime.NewCaptureBudget(packets, nbytes)
 		}
 		pcapBudget := sensorruntime.NewPCAPBudget(packets, nbytes)
+		observations := flow.NewObservationBudget(job.Observations.Rows, job.Observations.Bytes)
 		for _, src := range sources {
 			v, err := deliveryStream(cfg, job, src, startup, pcapBudget)
 			if err != nil {
 				return nil, err
 			}
 			v.Budget = budget
+			v.Observations = observations
 			byInterface[src.Interface] = append(byInterface[src.Interface], v)
 		}
 	}

@@ -165,12 +165,15 @@ def sensors_router(
     @app.get("/api/v1/sensors/{sensor_id}/agent-config")
     def get_agent_configuration(
         sensor_id: str,
+        request: Request,
         sensor_token: str | None = Header(alias="X-Sensor-Token"),
         delivery: str | None = Header(None, alias="X-C2Hunter-Delivery"),
     ) -> dict[str, Any]:
         sensor = require_sensor_token(sensor_id, sensor_token)
         jobs = active_capture_jobs(sensor_id, delivery=delivery)
-        assignment = capture_ingress.negotiate(repo, sensor, jobs, delivery)
+        assignment = capture_ingress.negotiate(
+            repo, sensor, jobs, delivery, observation_boot=capture_ingress.observation_boot(request)
+        )
         return {
             "sensor_id": sensor_id,
             "config_version": sensor["config_version"],
