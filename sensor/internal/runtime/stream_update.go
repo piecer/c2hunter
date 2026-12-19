@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"c2hunter/sensor/internal/capture"
+	"c2hunter/sensor/internal/flow"
 )
 
 type streamUpdate struct {
@@ -37,6 +38,7 @@ func (p *Pipeline) streamTerminal() bool {
 // Every interface stages additions before any existing job can be removed.
 // Rejected polls retire only staged streams and leave the old revision live.
 type streamBarrier struct {
+	grants   observationLedger
 	prepared chan error
 	decided  chan struct{}
 	failure  error
@@ -70,12 +72,13 @@ func (b *streamBarrier) decide(ctx context.Context, pipelines []*Pipeline) {
 // Usage is independent of the terminal report: a failed final flush still
 // spent the packet. Retain only budgets, never readers or retired writers.
 type streamAllowance struct {
-	capture *CaptureBudget
-	pcap    *PCAPBudget
+	observations *flow.ObservationBudget
+	capture      *CaptureBudget
+	pcap         *PCAPBudget
 }
 
 func allowanceFor(job CaptureStream) streamAllowance {
-	a := streamAllowance{capture: job.Budget}
+	a := streamAllowance{capture: job.Budget, observations: job.Observations}
 	if job.PCAP != nil {
 		a.pcap = job.PCAP.cfg.Budget
 	}
@@ -93,13 +96,14 @@ func (a streamAllowance) bind(job *CaptureStream) {
 	}
 }
 
+type assignment struct{ sensor, capture string }
+
 // After the old owner joins, transfer the committed allowances and the full
 // pending notice set, not just the page exposed in the last heartbeat.
-func (g *CaptureGroup) inheritAssignments(previous *CaptureGroup) {
+func (previous *CaptureGroup) assignments() (map[assignment]streamAllowance, map[assignment]CaptureCompletion) {
 	if previous == nil {
-		return
+		return nil, nil
 	}
-	type assignment struct{ sensor, capture string }
 	pending := make(map[assignment]CaptureCompletion)
 	spent := make(map[assignment]streamAllowance)
 	for _, member := range previous.members {
@@ -114,6 +118,11 @@ func (g *CaptureGroup) inheritAssignments(previous *CaptureGroup) {
 			p.mu.RUnlock()
 		}
 	}
+	return spent, pending
+}
+
+func (g *CaptureGroup) inheritAssignments(previous *CaptureGroup, grants observationLedger) {
+	spent, pending := previous.assignments()
 	for _, member := range g.members {
 		if p, ok := member.(*Pipeline); ok && len(p.cfg.Streams) > 0 {
 			p.update(func(snapshot *CaptureSnapshot) {
@@ -123,6 +132,7 @@ func (g *CaptureGroup) inheritAssignments(previous *CaptureGroup) {
 					job := &p.cfg.Streams[i]
 					key := assignment{p.cfg.SensorID, job.CaptureID}
 					spent[key].bind(job)
+					job.Observations = grants[key]
 					p.allowances[job.CaptureID] = allowanceFor(*job)
 					if c, stopped := pending[key]; stopped {
 						snapshot.CompletedJobs = append(snapshot.CompletedJobs, c)
@@ -182,15 +192,22 @@ func (s *Supervisor) UpdateStreams(version int64, byInterface map[string][]Captu
 	if err != nil || owner == nil {
 		return false, err
 	}
+	grants := s.stageObservations(s.group, byInterface)
+	if !grants.canUpdate(pipelines, byInterface) {
+		return false, nil
+	}
 	s.mu.Lock()
 	s.updating = true
 	s.mu.Unlock()
-	barrier := &streamBarrier{prepared: make(chan error, len(pipelines)), decided: make(chan struct{})}
+	barrier := &streamBarrier{grants: grants, prepared: make(chan error, len(pipelines)), decided: make(chan struct{})}
 	barrier.done.Add(len(pipelines))
 	for _, p := range pipelines {
 		go p.updateStreams(owner, streamUpdate{jobs: byInterface[p.cfg.Interface], barrier: barrier})
 	}
 	barrier.decide(owner.lifetime.ctx, pipelines)
+	if barrier.failure == nil {
+		s.commitObservations(grants)
+	}
 	s.mu.Lock()
 	s.updating = false
 	if barrier.failure == nil {
@@ -287,6 +304,7 @@ func (s *streamSession) update(ctx context.Context, update streamUpdate, events 
 	var additions []CaptureStream
 	for _, job := range jobs {
 		if _, assigned := s.known[job.CaptureID]; !assigned {
+			job.Observations = barrier.grants[assignment{s.pipeline.cfg.SensorID, job.CaptureID}]
 			additions = append(additions, job)
 		}
 	}
@@ -307,7 +325,7 @@ func (s *streamSession) update(ctx context.Context, update streamUpdate, events 
 			s.finish(v, "CANCELLED")
 		}
 	}
-	return s.fence(ctx, events)
+	return s.fence(ctx, events, now)
 }
 
 // A limit completion remains pending even after its stream stops. Only a
@@ -319,16 +337,15 @@ func (s *streamSession) commitMembership(jobs []CaptureStream) {
 	for _, job := range jobs {
 		id := job.CaptureID
 		next[id] = s.known[id]
-		// A poll supplies freshly constructed limits even for retained jobs.
-		// Keep the actual reservations until removal commits.
-		a, retained := s.pipeline.allowances[id]
-		if !retained {
-			a = allowanceFor(job)
-		}
-		allowances[id] = a
+		// Keep the actual reservations, not fresh limits from the poll.
 		if v := s.active[id]; v != nil {
 			next[id] = v.origin.StreamEpoch
 			active = append(active, id)
+			allowances[id] = allowanceFor(v.job)
+		} else if a, retained := s.pipeline.allowances[id]; retained {
+			allowances[id] = a
+		} else {
+			allowances[id] = allowanceFor(job)
 		}
 	}
 	s.pipeline.update(func(snapshot *CaptureSnapshot) {

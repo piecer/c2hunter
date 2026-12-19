@@ -15,11 +15,22 @@ from c2hunter_analysis.custom import (
     normalize_custom_detector_directory,
 )
 from c2hunter_analysis.detectors import DEFAULT_DETECTORS, run_detectors
-from c2hunter_analysis.domain import AllowlistEntry
+from c2hunter_analysis.domain import AllowlistEntry, Flow
 from c2hunter_analysis.scoring import score_candidates
 
 
 _DETECTOR_REGISTRY = DetectorRegistryCache(DEFAULT_DETECTORS)
+
+
+def _observation_fields(flows: list[Flow]) -> dict[str, Any]:
+    if not any(getattr(flow, "c2_observation", None) is not None for flow in flows):
+        return {}
+    from c2hunter_analysis.protocol_observations import summarize_observations
+
+    summary = summarize_observations(flows)
+    if summary is None:
+        raise ValueError("missing C2 observation summary")
+    return {"c2_observations": summary}
 
 
 def execute_analysis(payload: dict[str, Any]) -> dict[str, Any]:
@@ -43,6 +54,9 @@ def execute_analysis(payload: dict[str, Any]) -> dict[str, Any]:
         require_timestamp=False,
         parse_timestamp=datetime.fromisoformat,
     )
+    # The detector context can be target-filtered; observations describe the
+    # entire immutable dataset, independently of controller-supplied metadata.
+    observations = _observation_fields(flows)
 
     analysis = dict(payload.get("analysis", {}))
     analysis["payload_signatures"] = list(payload.get("payload_signatures", ()))
@@ -79,6 +93,7 @@ def execute_analysis(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "candidates": [_json_value(asdict(candidate)) for candidate in selected],
         "candidate_selection": selection,
+        **observations,
     }
 
 

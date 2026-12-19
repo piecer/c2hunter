@@ -211,28 +211,25 @@ _ReadinessPostgresRepository = PostgresRepository
 
 def _public_job(job: dict[str, Any]) -> dict[str, Any]:
     """Never return retained packets or detector snapshots in control-plane responses."""
+    from .observation_publication import private_observation_keys
     from .pcap_attack_guidance_schema import project_job_guidance
 
     if "pcap_attack_guidance" in job or "pcap_attack_guidance_summary" not in job:
         job = project_job_guidance(job)
-    public = {
-        key: value
-        for key, value in job.items()
-        if key
-        not in {
-            "flow_records",
-            "payload_signatures",
-            "volatile_capture",
-            "message_id",
-            "receipt",
-            "preparation_attempt",
-            "preparation_lease_token",
-            "ddos_reference_snapshot",
-            "ddos_reference_binding",
-            "ddos_request_binding",
-            "reanalysis_request_binding",
-        }
+    private = private_observation_keys(job) | {
+        "flow_records",
+        "payload_signatures",
+        "volatile_capture",
+        "message_id",
+        "receipt",
+        "preparation_attempt",
+        "preparation_lease_token",
+        "ddos_reference_snapshot",
+        "ddos_reference_binding",
+        "ddos_request_binding",
+        "reanalysis_request_binding",
     }
+    public = {key: value for key, value in job.items() if key not in private}
     processing = public.get("processing")
     if isinstance(processing, dict):
         public_processing = dict(processing)

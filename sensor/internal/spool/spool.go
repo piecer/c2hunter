@@ -233,7 +233,7 @@ func (s *Spool) read(id string) (Batch, error) {
 		return Batch{}, err
 	}
 	var b Batch
-	if json.Unmarshal(data, &b) != nil || b.ID != id || b.Attempts < 0 {
+	if decodeBatchFile(data, &b) != nil || b.ID != id || b.Attempts < 0 {
 		return Batch{}, errCorrupt
 	}
 	return b, nil
@@ -381,7 +381,7 @@ func closeWithError(file *os.File, operationErr error) error {
 	return errors.Join(operationErr, file.Close())
 }
 func (s *Spool) write(b Batch) error {
-	data, err := json.Marshal(b)
+	data, err := encodeBatchFile(b)
 	if err != nil {
 		return err
 	}

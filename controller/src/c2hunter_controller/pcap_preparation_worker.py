@@ -11,6 +11,7 @@ from c2hunter_analysis.ddos_signatures import load_reference
 from c2hunter_analysis.network_coverage import attach_network_coverage_context
 from c2hunter_analysis.pcap import PcapParseError, parse_pcap
 
+from .analysis_job_upload import freeze_pcap_observations, observation_options
 from .auth_job_runtime import repair_job_audit, repair_pending_page
 from .auth_store import AuthStore
 from .jobs import JobState, StateMachine
@@ -135,6 +136,7 @@ class PcapPreparationWorker:
             ):
                 raise RuntimeError("retained PCAP source integrity mismatch")
             sensor_id = f"pcap-upload:{digest[:12]}"
+            module = job.get("analysis", {}).get("module")
             try:
                 parsed = parse_pcap(
                     content,
@@ -142,8 +144,8 @@ class PcapPreparationWorker:
                     internal_networks=list(job["internal_networks"]),
                     max_packets=self.max_packets,
                     retain_packet_bytes=False,
-                    retain_network_evidence=job.get("analysis", {}).get("module")
-                    in {"network_anomaly", "ddos_attack"},
+                    retain_network_evidence=module in {"network_anomaly", "ddos_attack"},
+                    **observation_options(module, job),
                 )
             except PcapParseError:
                 self._fail(
@@ -241,6 +243,7 @@ class PcapPreparationWorker:
         }
         attach_ddos_coverage_context(job)
         attach_network_coverage_context(job)
+        freeze_pcap_observations(job)
 
     def _enqueue_prepared(
         self,

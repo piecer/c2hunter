@@ -23,6 +23,7 @@ from c2hunter_analysis.detectors import DEFAULT_DETECTORS, run_detectors
 from c2hunter_analysis.domain import AllowlistEntry
 from c2hunter_analysis.scoring import score_candidates
 
+from .observation_publication import publish_inline_observations
 from .schemas import AnalysisJobCreate, FlowRecord
 
 
@@ -266,6 +267,7 @@ def calculate(
     minimum_score = int(job["analysis"]["minimum_candidate_score"])
     retained, selection = select_scored_candidates(scored, minimum_score, limit)
     job["candidate_selection"] = selection
+    publish_inline_observations(job)
     traffic = summarize_candidate_traffic(
         select_target_records(job["flow_records"], job["analysis"]),
         {candidate.candidate_ip for candidate in retained},

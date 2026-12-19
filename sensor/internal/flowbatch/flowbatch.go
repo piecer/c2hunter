@@ -61,6 +61,7 @@ type FlowRecord struct {
 	IPIDValuesTruncated             bool                     `json:"ip_id_values_truncated,omitempty"`
 	IPIDMonotonicTransitions        uint64                   `json:"ip_id_monotonic_transitions,omitempty"`
 	IPIDTransitionCount             uint64                   `json:"ip_id_transition_count,omitempty"`
+	C2Observation                   string                   `json:"c2_observation,omitempty"`
 }
 
 type TCPSYNOnlyObservation struct {
@@ -101,7 +102,7 @@ func New(records []flow.Record) (Batch, error) {
 	for _, record := range records {
 		flows = append(flows, fromRecord(record))
 	}
-	encoded, err := json.Marshal(flows)
+	encoded, err := marshalCheckedFlows(flows)
 	if err != nil {
 		return Batch{}, fmt.Errorf("encode flow batch: %w", err)
 	}
@@ -121,12 +122,18 @@ func Encode(batch Batch) ([]byte, error) {
 }
 
 func Decode(data []byte) (Batch, error) {
+	if len(data) != 0 && data[0] == '[' {
+		return decodeObserved(data)
+	}
 	var probe deliveryProbe
 	if err := json.Unmarshal(data, &probe); err != nil {
 		return Batch{}, fmt.Errorf("decode flow batch: %w", err)
 	}
 	if probe.Version || probe.Body || probe.WireSHA256 {
 		return decodeDelivery(data)
+	}
+	if probe.strippedObserved(data) {
+		return Batch{}, errObservedStorage
 	}
 	var batch Batch
 	if err := json.Unmarshal(data, &batch); err != nil {
@@ -171,6 +178,7 @@ func fromRecord(record flow.Record) FlowRecord {
 		IPIDValuesTruncated:      record.IPIDValuesTruncated,
 		IPIDMonotonicTransitions: record.IPIDMonotonicTransitions,
 		IPIDTransitionCount:      record.IPIDTransitionCount,
+		C2Observation:            record.C2Observation,
 	}
 	if record.PacketCount > 0 {
 		out.AveragePacketSize = &record.AvgPacketSize

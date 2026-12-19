@@ -7,6 +7,18 @@ from typing import Any
 
 from c2hunter_analysis.candidate_selection import candidate_limit
 
+from .observation_publication import candidate_fields
+
+
+def _worker_candidates(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise ValueError("invalid C2 candidates")
+    for candidate in value:
+        if not isinstance(candidate, dict):
+            raise ValueError("invalid C2 candidates")
+        candidate_fields(candidate, reject=True)
+    return value
+
 
 def admit_c2_result(
     parameters: dict[str, Any], worker_result: dict[str, Any], job_id: str
@@ -17,11 +29,7 @@ def admit_c2_result(
     """
     limit = candidate_limit(parameters)
     minimum_score = int(parameters.get("minimum_candidate_score", 0))
-    raw_candidates = worker_result.get("candidates", [])
-    if not isinstance(raw_candidates, list) or any(
-        not isinstance(candidate, dict) for candidate in raw_candidates
-    ):
-        raise ValueError("invalid C2 candidates")
+    raw_candidates = _worker_candidates(worker_result.get("candidates", []))
     eligible = sorted(
         (
             dict(candidate)

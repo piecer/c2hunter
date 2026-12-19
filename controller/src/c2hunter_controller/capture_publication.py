@@ -8,6 +8,7 @@ from ._capture_delivery_rows import transaction
 from ._capture_time import instant
 from .capture_delivery_store import _binding, _digest, live_sensor_source
 from .flow_batch_delivery import _uuid
+from .observation_publication import freeze_observations
 from .pcap_attack_guidance_schema import validate_job_guidance
 from .repository_backend import backend_kind
 
@@ -22,6 +23,7 @@ _IDENTITY = {
     "start_time",
     "internal_networks",
     "analysis",
+    "c2_observation_version",
 }
 _RECEIPT = "capture_completion_received_at"
 _REPORTS = {"capture_completions", _RECEIPT}
@@ -185,6 +187,10 @@ def publish_capture(
     """Publish once, iff both the job and its exact delivery head are still current."""
     if not _valid_publication(before, prepared):
         return None
+    # Reduce the post-quota input outside the delivery writer lock. The same
+    # revision fence commits the detached metadata and immutable rows together.
+    prepared = dict(prepared)
+    freeze_observations(prepared)
     with transaction(repository, before["id"]) as rows:
         if rows.job is None or not _same_metadata(rows.job, before):
             return None

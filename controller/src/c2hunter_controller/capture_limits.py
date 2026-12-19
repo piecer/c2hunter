@@ -57,6 +57,24 @@ def _positive_int(value: object) -> int | None:
     return value
 
 
+def attach_packet_limit_warning(job: dict[str, Any]) -> None:
+    """Describe this dataset's cut, not a prior attempt or the selected subset."""
+    summary = job.get("capture_limit")
+    if not isinstance(summary, dict):
+        return
+    retained = _positive_int(summary.get("retained_packets"))
+    discarded = _positive_int(summary.get("discarded_packets"))
+    if retained is None or discarded is None:
+        return
+    warning = (
+        "capture.max_packets 제한으로 분석 데이터셋을 "
+        f"{retained} packets로 절단했습니다 ({discarded} packets 제외)"
+    )
+    warnings = job.setdefault("warnings", [])
+    if warning not in warnings:
+        warnings.append(warning)
+
+
 def allocate_sensor_limit(
     configured_limit: object, sensor_ids: list[str], sensor_id: str
 ) -> int | None:
@@ -137,6 +155,7 @@ def limit_flow_records(
 
 def _clear_packet_telemetry(item: dict[str, Any]) -> None:
     # A sample is not necessarily a prefix, even if its count would fit.
+    item.pop("c2_observation", None)
     for field in _PACKET_SAMPLES:
         if field in item:
             item[field] = None

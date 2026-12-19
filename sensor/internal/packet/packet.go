@@ -40,6 +40,8 @@ type Packet struct {
 	TCPSequence                 uint32
 	IPLength                    uint32
 	EvidenceComplete            bool
+	ObservationComplete         bool   `json:"-"` // exact, unfragmented transport framing, independent of legacy evidence
+	ObservationPadding          uint16 `json:"-"` // verified trailing bytes in the legacy IPv6 Hop-by-Hop TCP payload
 }
 
 func (p Packet) ForStorage(storePayload bool) Packet {

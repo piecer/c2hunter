@@ -48,8 +48,14 @@ func (s *streamSession) acceptEvent(event packetEvent) error {
 
 // Wait only for this cohort. Later deadlines still sample their own edges;
 // neither a busy reader nor another deadline can extend the original wait.
-func (s *streamSession) fence(ctx context.Context, events <-chan packetEvent) error {
+func (s *streamSession) fence(ctx context.Context, events <-chan packetEvent, expiredThrough time.Time) error {
+	// More windows may expire while cancelled siblings flush, but a clock
+	// rollback must not leave a removed epoch live for the next poll to replace.
+	// Compare wall time like the controller deadlines, not two monotonic Now readings.
 	through := s.pipeline.cfg.Now()
+	if through.Before(expiredThrough.UTC()) {
+		through = expiredThrough
+	}
 	s.markBoundaries(through)
 	for {
 		until, interrupt := s.fenceLimit(through)

@@ -30,7 +30,13 @@ from .analysis_job_requests import (
     request_binding,
     selected_ddos_reference,
 )
-from .analysis_job_upload import check_capture_reference, read_capture
+from .analysis_job_upload import (
+    check_capture_reference,
+    freeze_pcap_observations,
+    observation_options,
+    observation_pin,
+    read_capture,
+)
 from .api_errors import ApiError
 from .config import Settings
 from .jobs import JobState, StateMachine
@@ -62,6 +68,7 @@ class ParsePcap(Protocol):
         max_packets: int,
         retain_packet_bytes: bool,
         retain_network_evidence: bool,
+        retain_c2_observations: bool = False,
     ) -> PcapParseResult: ...
 
 
@@ -170,6 +177,66 @@ class BinaryUpload:
         return cidrs, binding
 
 
+@dataclass(frozen=True)
+class _Preflight:
+    pin: dict[str, str]
+    immediate: dict[str, Any] | None = None
+    replay_only: tuple[str, str] | None = None  # Original key and winner ID, even without a pin.
+
+    async def resolve(
+        self,
+        repo: AdmissionReader,
+        admission: JobAdmission,
+        job: dict[str, Any],
+        identity: RequestIdentity,
+        reference: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any], bool]:
+        if self.replay_only is None:
+            saved, created = await run_in_threadpool(admission.reserve_analysis, job)
+            if not created:
+                identity.check_winner(saved, reference)
+            return saved, created
+
+        # The key may have been released and reused while the parser ran. This
+        # validation pass can only read the original winner, never reserve it.
+        key, winner_id = self.replay_only
+        current = await run_in_threadpool(repo.get_job_by_idempotency, key)
+        if current is not None:
+            identity.check_winner(current, reference)
+            if current["id"] == winner_id:
+                return current, False
+        raise ApiError(409, "PCAP_REPLAY_CONFLICT", "The original PCAP job is no longer current")
+
+
+def _preflight(
+    repo: AdmissionReader,
+    upload: BinaryUpload,
+    identity: RequestIdentity,
+    digest: str,
+    config: Settings,
+) -> _Preflight:
+    key = upload.idempotency_key
+    if key is None or (saved := repo.get_job_by_idempotency(key)) is None:
+        return _Preflight(observation_pin(config, upload.analysis_module))
+    replay = identity.replay_saved(saved)
+    if replay is not None:
+        return _Preflight({}, immediate=replay)
+
+    # Targetless C2 requests still pass the parser, packet limits and winner checks.
+    # Only the same one-shot dataset can supply a pin for that validation pass.
+    pin = {}
+    if (
+        saved.get("mode") == "PCAP_UPLOAD"
+        and saved.get("source_type") == "PCAP_UPLOAD"
+        and "processing" not in saved
+        and saved.get("dataset_id") == f"pcap:{digest}"
+        and saved.get("analysis", {}).get("module", "c2") == "c2"
+        and observation_options(upload.analysis_module, saved)
+    ):
+        pin = {"c2_observation_version": saved["c2_observation_version"]}
+    return _Preflight(pin, replay_only=(key, saved["id"]))
+
+
 async def _parse(
     parse_pcap: ParsePcap,
     uploaded_bytes: bytes,
@@ -177,6 +244,7 @@ async def _parse(
     cidrs: list[str],
     config: Settings,
     analysis_module: str,
+    pin: dict[str, str],
 ) -> PcapParseResult:
     try:
         return await run_in_threadpool(
@@ -187,6 +255,7 @@ async def _parse(
             max_packets=config.pcap_upload_max_packets,
             retain_packet_bytes=False,
             retain_network_evidence=analysis_module in {"network_anomaly", "ddos_attack"},
+            **observation_options(analysis_module, pin),
         )
     except PcapParseError as exc:
         status = 413 if exc.code == "PCAP_PACKET_LIMIT_EXCEEDED" else 422
@@ -303,14 +372,16 @@ async def create_job(
     parameters = {**upload.parameters, "target_ip": target_ip, "detector_weights": weights}
     cidrs, binding = upload.intent(name, filename, parameters, selection, digest)
     identity = RequestIdentity(binding, selection, target_ip)
-    replay = identity.replay(repo, upload.idempotency_key)
-    if replay is not None:
-        return job_projector()(replay)
+    preflight = _preflight(repo, upload, identity, digest, config)
+    if preflight.immediate is not None:
+        return job_projector()(preflight.immediate)
     if upload.detector_weights is None:
         parameters["detector_weights"] = default_detector_weights() or weights
     reference = selected_ddos_reference(repo, selection, actor, admission.clock)
     sensor_id = f"pcap-upload:{digest[:12]}"
-    parsed = await _parse(parse_pcap, content, sensor_id, cidrs, config, upload.analysis_module)
+    parsed = await _parse(
+        parse_pcap, content, sensor_id, cidrs, config, upload.analysis_module, preflight.pin
+    )
     payload = _parsed_request(
         parsed,
         normalized_name=name,
@@ -322,6 +393,7 @@ async def create_job(
     )
     check_capture_reference(reference, digest)
     job = admission.build_job(payload, dataset_id=f"pcap:{digest}")
+    job.update(preflight.pin)
     admission.attach_snapshots(job, reference, binding=binding)
     _attach_source(
         job,
@@ -331,9 +403,9 @@ async def create_job(
         digest=digest,
         size=len(content),
     )
-    job, created = await run_in_threadpool(admission.reserve_analysis, job)
+    freeze_pcap_observations(job)
+    job, created = await preflight.resolve(repo, admission, job, identity, reference)
     if not created:
-        identity.check_winner(job, reference)
         return job_projector()(job)
     _store_capture(repo, job, content, config)
     del content

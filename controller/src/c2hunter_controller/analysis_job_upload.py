@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Protocol, TypedDict
 
 from fastapi import Request
 
@@ -22,6 +22,34 @@ from .config import Settings
 from .jobs import JobState, StateMachine
 from .repository_ports import JobReader
 from .schemas import AnalysisJobCreate, PcapAnalysisJobCreate
+
+_OBSERVATION_VERSION = "c2-observation-v1"
+
+
+class _ObservationOptions(TypedDict, total=False):
+    retain_c2_observations: bool
+
+
+def observation_pin(config: Settings, module: str) -> dict[str, str]:
+    """Select the producer version only for a newly admitted offline C2 dataset."""
+    if module == "c2" and getattr(config, "c2_observations_enabled", False) is True:
+        return {"c2_observation_version": _OBSERVATION_VERSION}
+    return {}
+
+
+def observation_options(module: str | None, pin: Mapping[str, object]) -> _ObservationOptions:
+    # A staged upload may be prepared after settings change. Never infer a grant
+    # on replay or add an optional keyword to the legacy parser call.
+    if module == "c2" and pin.get("c2_observation_version") == _OBSERVATION_VERSION:
+        return {"retain_c2_observations": True}
+    return {}
+
+
+def freeze_pcap_observations(job: dict[str, Any]) -> None:
+    if observation_options(job.get("analysis", {}).get("module"), job):
+        from .observation_publication import freeze_observations
+
+        freeze_observations(job)
 
 
 class CapturePublisher(JobReader, Protocol):
@@ -73,6 +101,7 @@ def initiate_upload(
         }
     )
     job = admission.build_job(requested)
+    job.update(observation_pin(config, payload.analysis_module))
     admission.attach_snapshots(job, reference, binding=binding)
     job["description"] = payload.description
     job["source"] = {

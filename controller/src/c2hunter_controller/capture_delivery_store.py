@@ -23,10 +23,16 @@ from .flow_batch_delivery import (
     BatchIntegrityError,
     DecodedDeliveryBatch,
     DeliveryOrigin,
+    _unique_object,
     _uuid,
 )
 from .live_capture_policy import capture_participant_sensor_ids
 from .schemas import SensorConfiguration
+
+OBSERVATION_VERSION = "c2-observation-v1"
+_MAX_OBSERVATIONS = 4096
+_MAX_OBSERVATION_BYTES = 1 << 20
+_MAX_PAYLOAD_PACKETS = 2**53 - 1
 
 
 class CaptureChanged(ValueError):
@@ -111,6 +117,21 @@ def _job(rows: DeliveryRows, job_id: str, *, draining: bool = False) -> dict[str
     return job
 
 
+def _capture_identity(job: dict[str, Any]) -> list[Any]:
+    fields = ("id", "created_at", "dataset_id", "sensor_ids", "start_time", "internal_networks")
+    identity = [job[field] for field in fields]
+    # Preserve the exact digest for captures created before this extension.
+    if "c2_observation_version" in job:
+        identity.extend(
+            (
+                job["c2_observation_version"],
+                job.get("source_type"),
+                job.get("analysis", {}).get("module"),
+            )
+        )
+    return identity
+
+
 def _binding(job: dict[str, Any]) -> str:
     capture = dict(job["capture"])
     end = job["end_time"]
@@ -119,8 +140,192 @@ def _binding(job: dict[str, Any]) -> str:
         if job.get("capture_stopped_at") != end or job["status"] != "UPLOADING":
             raise ValueError("invalid capture stop")
         end = capture.pop("requested_end_time")
-    fields = ("id", "created_at", "dataset_id", "sensor_ids", "start_time", "internal_networks")
-    return _digest(([job[field] for field in fields], capture, end))
+    return _digest((_capture_identity(job), capture, end))
+
+
+def _observation_grant(
+    job: dict[str, Any], participants: int, boot: str | None
+) -> dict[str, Any] | None:
+    if (
+        boot is None
+        or job.get("c2_observation_version") != OBSERVATION_VERSION
+        or job.get("analysis", {}).get("module") != "c2"
+        or job.get("source_type") != "SENSOR_CAPTURE"
+    ):
+        return None
+    rows, size = _MAX_OBSERVATIONS // participants, _MAX_OBSERVATION_BYTES // participants
+    if rows < 2 or size < 512:
+        return None
+    return {"boot_id": _uuid(boot), "version": OBSERVATION_VERSION, "rows": rows, "bytes": size}
+
+
+def _save_offer(
+    rows: DeliveryRows,
+    head: dict[str, Any],
+    sensor_id: str,
+    assignment: dict[str, Any],
+    requested: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    key = "offer/" + sensor_id
+    prior = rows.get(key)
+    offer = dict(prior) if prior is not None else assignment
+    if any(offer.get(k) != v for k, v in assignment.items()):
+        offer["changed"] = True
+    if requested is not None:
+        offer.setdefault("observation", requested)
+    if offer != prior:
+        rows.put(key, offer)
+        _advance(rows, head)
+    if requested is None or requested != offer.get("observation"):
+        return None
+    return {k: requested[k] for k in ("version", "rows", "bytes")}
+
+
+def _new_member(
+    binding: dict[str, Any], offer: dict[str, Any] | None, grant: dict[str, Any] | None
+) -> dict[str, Any]:
+    # Only the opening transaction can convey the grant. Retrying an older open
+    # after a capable poll must not upgrade that stream or change its identity.
+    member: dict[str, Any] = {"binding": binding, "conflicted": False}
+    if grant is not None and offer and offer.get("observation") == grant:
+        member["observation"] = grant
+    return member
+
+
+def _observation_values(records: tuple[str, ...]) -> Iterator[str]:
+    for line in records:
+        # Projections are canonical ASCII. Skip deserializing ordinary legacy rows.
+        if '"c2_observation"' not in line and "\\u" not in line:
+            continue
+        row = json.loads(line)
+        if "c2_observation" not in row:
+            continue
+        value = row["c2_observation"]
+        if type(value) is not str or not value.isascii() or len(value) > 4000:
+            raise ValueError("invalid observation projection")
+        yield value
+
+
+def _payload_packets(value: str) -> int:
+    # The delivery decoder owns semantic validation. Meter only the bounded
+    # aggregate projection, never a count or a budget asserted by the sender.
+    try:
+        observation = json.loads(value, object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid observation JSON") from None
+    if (
+        not isinstance(observation, dict)
+        or observation.get("kind") != "AGGREGATE"
+        or "payload_packets" not in observation
+    ):
+        raise ValueError("invalid observation kind or count")
+    count = observation["payload_packets"]
+    if observation.get("state") in ("LIMIT", "UNSUPPORTED") and count is None:
+        return 0
+    if (
+        observation.get("state") not in ("COMPLETE", "SAMPLED")
+        or type(count) is not int
+        or not 0 <= count <= _MAX_PAYLOAD_PACKETS
+    ):
+        raise ValueError("invalid observation payload count")
+    return count
+
+
+def _observation_usage(records: tuple[str, ...]) -> dict[str, int] | None:
+    count = size = packets = 0
+    for value in _observation_values(records):
+        count += 1
+        size += len(value) + 64
+        packets += _payload_packets(value)
+    if not count:
+        return None
+    return {"rows": count, "bytes": size, "payload_packets": packets}
+
+
+def _observation_offer(
+    rows: DeliveryRows, member: dict[str, Any], ref: BatchCommitment
+) -> dict[str, Any]:
+    offer = rows.get("offer/" + ref.sensor_id)
+    grant = member.get("observation")
+    if (
+        not offer
+        or not isinstance(grant, dict)
+        or offer.get("observation") != grant
+        or grant.get("version") != OBSERVATION_VERSION
+        or grant.get("boot_id") != ref.origin.boot_id
+        or type(grant.get("rows")) is not int
+        or type(grant.get("bytes")) is not int
+    ):
+        raise ValueError("observation not granted for stream")
+    return offer
+
+
+def _charged(
+    owner: dict[str, Any], usage: dict[str, int], max_rows: int, max_bytes: int
+) -> dict[str, Any]:
+    previous = owner.get("observation_usage", {"rows": 0, "bytes": 0, "payload_packets": 0})
+    if not isinstance(previous, dict) or previous.keys() != usage.keys():
+        raise ValueError("invalid observation accounting")
+    limits = {"rows": max_rows, "bytes": max_bytes, "payload_packets": _MAX_PAYLOAD_PACKETS}
+    total = {}
+    for key, limit in limits.items():
+        used = previous[key]
+        if type(used) is not int or not 0 <= used <= limit - usage[key]:
+            raise ValueError("observation budget exceeded")
+        total[key] = used + usage[key]
+    return {**owner, "observation_usage": total}
+
+
+@dataclass(frozen=True, slots=True)
+class _ObservationDebit:
+    head: dict[str, Any]
+    offer: dict[str, Any]
+    member: dict[str, Any]
+    usage: dict[str, int]
+
+
+def _plan_debit(
+    rows: DeliveryRows,
+    head: dict[str, Any],
+    member: dict[str, Any],
+    ref: BatchCommitment,
+    stored: dict[str, Any] | None,
+    usage: dict[str, int] | None,
+) -> _ObservationDebit | None:
+    if usage is None:
+        return None
+    offer = _observation_offer(rows, member, ref)
+    if stored is not None and stored.get("key") == ref.physical_key:
+        saved = stored.get("observation_usage")
+        if (
+            not isinstance(saved, dict)
+            or saved != usage
+            or any(type(v) is not int for v in saved.values())
+        ):
+            raise ValueError("observation charge mismatch")
+        return None
+    # Validate the entire debit before any mutation, even a sticky conflict.
+    grant = member["observation"]
+    return _ObservationDebit(
+        _charged(head, usage, _MAX_OBSERVATIONS, _MAX_OBSERVATION_BYTES),
+        _charged(offer, usage, grant["rows"], grant["bytes"]),
+        _charged(member, usage, grant["rows"], grant["bytes"]),
+        usage,
+    )
+
+
+def _reserve_new(
+    rows: DeliveryRows, head: dict[str, Any], ref: BatchCommitment, debit: _ObservationDebit | None
+) -> _Fence:
+    slot = {"commitment": asdict(ref), "key": ref.physical_key, "state": "RESERVED"}
+    if debit is not None:
+        # Pending slots own credits even across failed FlowStore writes.
+        head = debit.head
+        rows.put("offer/" + ref.sensor_id, debit.offer)
+        rows.put("stream/" + ref.origin.stream_epoch, debit.member)
+        slot["observation_usage"] = debit.usage
+    rows.put(_slot_key(ref), slot)
+    return _fence(rows, _advance(rows, head))
 
 
 def _head(rows: DeliveryRows, job: dict[str, Any], capture_id: str) -> dict[str, Any]:
@@ -213,10 +418,16 @@ class CaptureDeliveryStore:
             return _uuid(head["capture_id"])
 
     def offer(self, sensor_id: str, config_version: int) -> str:
+        return self.offer_assignment(sensor_id, config_version, None)[0]
+
+    def offer_assignment(
+        self, sensor_id: str, config_version: int, observation_boot: str | None
+    ) -> tuple[str, dict[str, Any] | None]:
         """Bind a negotiated job UUID and the complete set of assigned interfaces."""
         with transaction(self.repository, self.job_id) as rows:
             job = _job(rows, self.job_id)
-            if sensor_id not in capture_participant_sensor_ids(job):
+            participants = capture_participant_sensor_ids(job)
+            if sensor_id not in participants:
                 raise ValueError("unassigned sensor")
             sensor = rows.sensor(sensor_id)
             if not sensor or sensor.get("config_version") != config_version:
@@ -239,15 +450,8 @@ class CaptureDeliveryStore:
                 }
             else:
                 head = _head(rows, job, self.job_id)
-            key = "offer/" + sensor_id
-            prior = rows.get(key)
-            if prior is None:
-                rows.put(key, assignment)
-                _advance(rows, head)
-            elif prior != assignment and not prior.get("changed"):
-                rows.put(key, {**prior, "changed": True})
-                _advance(rows, head)
-            return self.job_id
+            requested = _observation_grant(job, len(participants), observation_boot)
+            return self.job_id, _save_offer(rows, head, sensor_id, assignment, requested)
 
     def open_stream(
         self,
@@ -260,17 +464,20 @@ class CaptureDeliveryStore:
         with transaction(self.repository, self.job_id) as rows:
             job = _job(rows, self.job_id)
             head = _head(rows, job, stream.capture_id)
-            if stream.sensor_id not in capture_participant_sensor_ids(job):
+            participants = capture_participant_sensor_ids(job)
+            if stream.sensor_id not in participants:
                 raise ValueError("sensor is not a capture participant")
             key = "stream/" + stream.stream_epoch
             binding = _stream_binding(rows, stream, interface, config_version)
+            offer = rows.get("offer/" + stream.sensor_id)
             if started_at is not None:
-                if rows.get("offer/" + stream.sensor_id) is None:
+                if offer is None:
                     raise ValueError("stream not negotiated")
                 binding["started_at"] = started_at
             existing = rows.get(key)
             if existing is None:
-                rows.put(key, {"binding": binding, "conflicted": False})
+                grant = _observation_grant(job, len(participants), stream.boot_id)
+                rows.put(key, _new_member(binding, offer, grant))
                 _advance(rows, head)
             elif existing["binding"] != binding:
                 raise ValueError("stream binding changed")
@@ -365,17 +572,17 @@ class CaptureDeliveryStore:
             self._check_census(rows, stream, fence)
             return CensusSnapshot(stream, fence.revision, final, conflict, summary)
 
-    def _reserve(self, ref: BatchCommitment) -> _Fence:
+    def _reserve(self, ref: BatchCommitment, *, records: tuple[str, ...] = ()) -> _Fence:
+        usage = _observation_usage(records)
         with transaction(self.repository, self.job_id) as rows:
             head, member = self._bound(rows, ref)
             key = _slot_key(ref)
             stored = rows.get(key)
+            debit = _plan_debit(rows, head, member, ref, stored, usage)
             if ref.origin.sequence > _sequence_limit(member.get("final_sequence")):
                 _conflict(rows, head, member)
             elif stored is None:
-                slot = {"commitment": asdict(ref), "key": ref.physical_key, "state": "RESERVED"}
-                rows.put(key, slot)
-                return _fence(rows, _advance(rows, head))
+                return _reserve_new(rows, head, ref, debit)
             elif _load_slot(key, stored).commitment == ref:
                 return _fence(rows, head["revision"])
             else:
@@ -419,7 +626,7 @@ class CaptureDeliveryStore:
     def deliver(self, batch: DecodedDeliveryBatch, flows: ExactFlowStore) -> VerifiedDelivery:
         ref = batch.commitment()
         ref.verify_projection(batch.projected_records)
-        fence = self._reserve(ref)
+        fence = self._reserve(ref, records=batch.projected_records)
         # Never hold a repository lock or transaction across FlowStore I/O.
         flows.put_delivery(ref, batch)
         records = flows.read_delivery(ref)

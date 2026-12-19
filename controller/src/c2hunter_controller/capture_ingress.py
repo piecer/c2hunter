@@ -14,8 +14,8 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationErr
 from ._capture_time import capture_record, submicrosecond_ns
 from .api_errors import ApiError
 from .capture_census import StreamIdentity
-from .capture_delivery_store import CaptureDeliveryStore, ExactFlowStore
-from .flow_batch_delivery import _unique_object, decode_delivery_batch
+from .capture_delivery_store import OBSERVATION_VERSION, CaptureDeliveryStore, ExactFlowStore
+from .flow_batch_delivery import _unique_object, _uuid, decode_delivery_batch
 from .schemas import FlowBatchCreate
 from .storage import FlowStore
 
@@ -87,23 +87,55 @@ def batch_schema() -> dict[str, Any]:
     }
 
 
+def observation_boot(request: Request) -> str | None:
+    headers = request.headers
+    boots = headers.getlist("X-C2Hunter-Observation-Boot")
+    if (
+        len(boots) != 1
+        or len(headers.getlist("X-Sensor-Token")) != 1
+        or headers.getlist("X-C2Hunter-Delivery") != [VERSION]
+        or headers.getlist("X-C2Hunter-Observation") != [OBSERVATION_VERSION]
+    ):
+        return None
+    try:
+        return _uuid(boots[0])
+    except ValueError:
+        return None
+
+
 def negotiate(
-    repo: Any, sensor: dict[str, Any], jobs: list[dict[str, Any]], version: str | None
+    repo: Any,
+    sensor: dict[str, Any],
+    jobs: list[dict[str, Any]],
+    version: str | None,
+    *,
+    observation_boot: str | None = None,
 ) -> dict[str, Any]:
     if version != VERSION:
         return {}
+    try:
+        return _assign(repo, sensor, jobs, observation_boot)
+    except ValueError as exc:
+        raise ApiError(409, "CAPTURE_CHANGED", "Capture assignment changed") from exc
+
+
+def _assign(
+    repo: Any, sensor: dict[str, Any], jobs: list[dict[str, Any]], boot: str | None
+) -> dict[str, Any]:
     # Keep both established capture_jobs shapes exact. Bind selectors by the
     # offered capture identity, never by the order of concurrent assignments.
     scopes = {}
+    grants = {}
     for job in jobs:
         ledger = CaptureDeliveryStore(repo, job["job_id"])
-        try:
-            capture_id = ledger.offer(sensor["sensor_id"], sensor["config_version"])
-        except ValueError as exc:
-            raise ApiError(409, "CAPTURE_CHANGED", "Capture assignment changed") from exc
+        capture_id, grant = ledger.offer_assignment(
+            sensor["sensor_id"], sensor["config_version"], boot
+        )
         scopes[capture_id] = job.pop("scope")
+        if grant is not None:
+            grants[capture_id] = grant
         job.update(capture_id=capture_id, delivery_version=VERSION)
-    return {"capture_scopes": scopes}
+    return {"capture_scopes": scopes, **({"observation_grants": grants} if grants else {})}
 
 
 async def read_batch(request: Request) -> bytes:
@@ -123,9 +155,20 @@ async def read_batch(request: Request) -> bytes:
     return bytes(body)
 
 
+def _legacy_payload(body: bytes) -> Any:
+    raw = json.loads(body)
+    records = raw.get("records") if isinstance(raw, dict) else None
+    # Reject even null on flow records, not a counter name in the open tcp_flags map.
+    if isinstance(records, list) and any(
+        isinstance(row, dict) and "c2_observation" in row for row in records
+    ):
+        raise ApiError(422, "INVALID_DELIVERY", "Observations require negotiated delivery")
+    return raw
+
+
 def _legacy(flows: FlowStore, sensor_id: str, body: bytes) -> dict[str, Any]:
     try:
-        raw = json.loads(body)
+        raw = _legacy_payload(body)
         payload = FlowBatchCreate.model_validate(raw)
     except ValidationError as exc:
         raise RequestValidationError(

@@ -143,7 +143,10 @@ class RequestIdentity:
     def replay(self, repo: AdmissionReader, key: str | None) -> dict[str, Any] | None:
         if key is None:
             return None
-        saved = repo.get_job_by_idempotency(key)
+        return self.replay_saved(repo.get_job_by_idempotency(key))
+
+    def replay_saved(self, saved: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Only an existing request binding or target can authorize an early return."""
         if saved is not None and (
             saved.get("reanalysis_request_binding") is not None
             or self.explicit_traffic_selection

@@ -2,25 +2,17 @@ package runtime
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
 	"time"
 
+	"c2hunter/sensor/internal/flow"
 	"c2hunter/sensor/internal/flowbatch"
 	"c2hunter/sensor/internal/packet"
 )
 
-var processBootID = streamUUID()
+var processBootID = flowbatch.ProcessBootID()
 
-func streamUUID() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic("cannot allocate capture identity")
-	}
-	b[6] = b[6]&0x0f | 0x40
-	b[8] = b[8]&0x3f | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
-}
+func streamUUID() string { return flowbatch.NewStreamUUID() }
 
 func streamIDs(jobs []CaptureStream, uploader FlowUploader) ([]string, error) {
 	if _, ok := uploader.(StreamController); !ok {
@@ -50,6 +42,7 @@ type CaptureStream struct {
 	ConfigVersion      int64
 	StartTime, EndTime time.Time
 	Budget             *CaptureBudget
+	Observations       *flow.ObservationBudget
 	Filter             *packet.Filter
 	PCAP               *PCAPWriter
 }

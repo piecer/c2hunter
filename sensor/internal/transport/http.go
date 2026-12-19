@@ -71,7 +71,8 @@ type DesiredCaptureJob struct {
 	BPFFilter       string    `json:"bpf_filter"`
 
 	// Bound by capture ID from the negotiated response, not the legacy job.
-	Scope config.CaptureScope `json:"-"`
+	Scope        config.CaptureScope     `json:"-"`
+	Observations config.ObservationGrant `json:"-"`
 }
 
 type controllerResponseError struct {
@@ -164,20 +165,13 @@ func (h *HTTP) Claim(ctx context.Context, token string, request EnrollmentReques
 }
 
 func (h *HTTP) AgentConfig(ctx context.Context, sensorID string) (DesiredConfig, error) {
-	// Preserve legacy defaults, but never invent a negotiated revision.
-	var response struct {
-		DesiredConfig
-		Revision *int64          `json:"config_version"`
-		Scopes   json.RawMessage `json:"capture_scopes"`
-	}
-	err := h.doJSON(ctx, http.MethodGet, "/api/v1/sensors/"+url.PathEscape(sensorID)+"/agent-config", nil, &response, h.authToken())
+	var response agentConfigResponse
+	token := h.configToken(sensorID)
+	err := h.doJSON(ctx, http.MethodGet, "/api/v1/sensors/"+url.PathEscape(sensorID)+"/agent-config", nil, &response, token)
 	if err != nil {
 		return DesiredConfig{}, err
 	}
-	if response.Revision != nil {
-		response.ConfigVersion = *response.Revision
-	}
-	if err := bindCaptureScopes(response.CaptureJobs, response.Scopes); err != nil {
+	if err := response.bind(sensorID, token != ""); err != nil {
 		return DesiredConfig{}, err
 	}
 	if err := h.admitDelivery(response.DesiredConfig, response.Revision != nil, response.Scopes != nil); err != nil {
@@ -248,9 +242,24 @@ func (h *HTTP) Heartbeat(ctx context.Context, heartbeat telemetry.Heartbeat) err
 	return h.post(ctx, "/api/v1/sensors/"+url.PathEscape(heartbeat.SensorID)+"/heartbeat", payload)
 }
 
+func validateLegacyFlows(flows []flowbatch.FlowRecord) error {
+	if len(flows) == 0 || flows[0].SensorID == "" {
+		return fmt.Errorf("flow batch sensor ID is required")
+	}
+	for i := range flows {
+		if flows[i].C2Observation != "" {
+			return fmt.Errorf("observation requires negotiated delivery")
+		}
+	}
+	return nil
+}
+
 func flowBatchRequest(batch flowbatch.Batch) ([]byte, string, string, error) {
 	if batch.HasDelivery() {
 		return batch.DeliveryRequest()
+	}
+	if err := validateLegacyFlows(batch.Flows); err != nil {
+		return nil, "", "", err
 	}
 	payload := struct {
 		BatchID string                 `json:"batch_id"`
@@ -259,9 +268,6 @@ func flowBatchRequest(batch flowbatch.Batch) ([]byte, string, string, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("encode flow batch: %w", err)
-	}
-	if len(batch.Flows) == 0 || batch.Flows[0].SensorID == "" {
-		return nil, "", "", fmt.Errorf("flow batch sensor ID is required")
 	}
 	return body, batch.Flows[0].SensorID, "", nil
 }
@@ -283,16 +289,37 @@ func (h *HTTP) UploadFlowBatch(ctx context.Context, batch flowbatch.Batch) (flow
 	if token := h.authToken(); token != "" {
 		request.Header.Set("X-Sensor-Token", token)
 	}
-	response, err := h.client.Do(request)
+	// Never forward a sensor token or committed batch, even on a 307/308.
+	client := *h.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	response, err := client.Do(request)
 	if err != nil {
-		return flowbatch.ACK{}, fmt.Errorf("controller request: %w", err)
+		return flowbatch.ACK{}, flowRequestError{err}
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		message, _ := io.ReadAll(io.LimitReader(response.Body, 2048))
-		return flowbatch.ACK{}, fmt.Errorf("controller returned %s: %s", response.Status, strings.TrimSpace(string(message)))
+		return flowbatch.ACK{}, flowBatchFailure(response, batch)
 	}
 	return readFlowBatchACK(response.Body, batch)
+}
+
+// net/http may include an untrusted malformed Location in the error before
+// CheckRedirect runs. Keep cancellation detectable without logging that value.
+type flowRequestError struct{ cause error }
+
+func (e flowRequestError) Error() string { return "controller flow request failed" }
+func (e flowRequestError) Unwrap() error { return e.cause }
+
+func flowBatchFailure(response *http.Response, batch flowbatch.Batch) error {
+	if response.StatusCode >= 300 && response.StatusCode < 400 {
+		return fmt.Errorf("flow upload returned status %d", response.StatusCode)
+	}
+	for i := range batch.Flows {
+		if batch.Flows[i].C2Observation != "" {
+			return fmt.Errorf("observation delivery returned status %d", response.StatusCode)
+		}
+	}
+	return controllerJSONFailure(response, nil)
 }
 
 func readFlowBatchACK(body io.Reader, batch flowbatch.Batch) (flowbatch.ACK, error) {
@@ -386,8 +413,9 @@ func (h *HTTP) doJSON(ctx context.Context, method, path string, input, output an
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
 	}
+	client := h.client
 	if method == http.MethodGet && strings.HasSuffix(path, "/agent-config") {
-		request.Header.Set("X-C2Hunter-Delivery", flowbatch.DeliveryVersion)
+		client = h.configClient(request, token)
 	}
 	if input != nil {
 		request.Header.Set("Content-Type", "application/json")
@@ -395,20 +423,19 @@ func (h *HTTP) doJSON(ctx context.Context, method, path string, input, output an
 	if token != "" {
 		request.Header.Set("X-Sensor-Token", token)
 	}
-	response, err := h.client.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		return fmt.Errorf("controller request: %w", err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		message, _ := io.ReadAll(io.LimitReader(response.Body, 2048))
-		return fmt.Errorf("controller returned %s: %s", response.Status, strings.TrimSpace(string(message)))
+		return controllerJSONFailure(response, output)
 	}
 	if output == nil {
 		_, _ = io.Copy(io.Discard, response.Body)
 		return nil
 	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(output); err != nil {
+	if err := decodeControllerJSON(response.Body, output); err != nil {
 		return fmt.Errorf("decode response: %w", err)
 	}
 	return nil

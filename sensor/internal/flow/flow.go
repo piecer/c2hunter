@@ -36,10 +36,10 @@ type Record struct {
 	MinPacketSize, MaxPacketSize           uint32
 	AvgPacketSize                          float64
 	TCPFlags                               FlagCounts
-	TCPFlagsObserved                       bool
 	TCPSYNOnlyCount, TCPSYNACKCount        uint64
 	TCPACKOnlyCount                        uint64
 	TCPSYNOnlyObservations                 []TCPSYNOnlyObservation
+	TCPFlagsObserved                       bool
 	TCPSYNOnlyObservationsTruncated        bool
 	SYNACKRatio                            *float64 `json:"syn_ack_ratio,omitempty"`
 	RSTRatio                               *float64 `json:"rst_ratio,omitempty"`
@@ -60,17 +60,22 @@ type Record struct {
 	HopLimitObserved                       bool
 	IPIDObservedCount, IPIDZeroCount       uint64
 	IPIDDistinctCount                      uint16
+	lastIPID                               uint16
 	IPIDValuesTruncated                    bool
+	lastIPIDObserved                       bool
+	observationInvalid                     bool
 	IPIDMonotonicTransitions               uint64
 	IPIDTransitionCount                    uint64
-	packetSizeSum, payloadLengthSum        uint64
+	payloadLengthSum                       uint64
 	hopLimitCounts                         [256]uint32
 	ipIDValues                             map[uint16]struct{}
-	lastIPID                               uint16
-	lastIPIDObserved                       bool
+	tracker                                *observationTracker
+	C2Observation                          string `json:"c2_observation,omitempty"`
 	DDoSPacketEvidence                     *packet.DDoSEvidence
 }
 type Aggregator struct {
+	observations        *ObservationBudget
+	observationRoom     func(Record) int
 	ddosSamples         int
 	ddosSources         map[netip.Addr]int
 	ddosTargets         map[ddosTarget]int
@@ -103,11 +108,13 @@ func (a *Aggregator) AddWithMetadata(p packet.Packet, protocolMetadata metadata.
 	if p.WireLength < 0 {
 		return nil
 	}
+	a.applyObservationFraming(&p, &protocolMetadata)
 	key := Key{a.sensorID, p.Direction, p.IPVersion, p.SourceIP, p.DestinationIP, p.SourcePort, p.DestinationPort, p.Protocol}
 	r := a.active[key]
 	var expired []Record
 	if r != nil && !p.Timestamp.Before(r.EndTime.Add(a.idle)) {
 		expired = append(expired, finalize(*r))
+		a.finishObservations(expired)
 		delete(a.active, key)
 		r = nil
 	}
@@ -123,8 +130,8 @@ func (a *Aggregator) AddWithMetadata(p packet.Packet, protocolMetadata metadata.
 	r.PacketCount++
 	trackNetworkIdentity(r, p)
 	a.trackDDoS(r, p)
-	r.TotalBytes += uint64(p.WireLength)    // #nosec G115 -- negative lengths are rejected at this public boundary
-	r.packetSizeSum += uint64(p.WireLength) // #nosec G115 -- negative lengths are rejected at this public boundary
+	a.observe(r, p)
+	r.TotalBytes += uint64(p.WireLength) // #nosec G115 -- negative lengths are rejected at this public boundary
 	if wireLength < r.MinPacketSize {
 		r.MinPacketSize = wireLength
 	}
@@ -182,6 +189,7 @@ func (a *Aggregator) expire(now time.Time) []Record {
 		}
 	}
 	sortRecords(out)
+	a.finishObservations(out)
 	return out
 }
 func (a *Aggregator) Flush() []Record {
@@ -191,6 +199,7 @@ func (a *Aggregator) Flush() []Record {
 		delete(a.active, key)
 	}
 	sortRecords(out)
+	a.finishObservations(out)
 	return out
 }
 func trackNetworkIdentity(record *Record, value packet.Packet) {
@@ -245,7 +254,7 @@ func finalize(r Record) Record {
 		}
 	}
 	if r.PacketCount > 0 {
-		r.AvgPacketSize = float64(r.packetSizeSum) / float64(r.PacketCount)
+		r.AvgPacketSize = float64(r.TotalBytes) / float64(r.PacketCount)
 		r.AvgPayloadLength = float64(r.payloadLengthSum) / float64(r.PacketCount)
 		addTCPFlagCombinations(&r)
 	}

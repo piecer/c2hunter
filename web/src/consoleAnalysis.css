@@ -53,6 +53,16 @@
   border-top: 1px solid var(--border, #30363d);
   padding: .65rem 0 0;
 }
+.c2-observations {
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.c2-observations summary {
+  padding-block: .75rem;
+  color: var(--accent);
+  cursor: pointer;
+}
 .c2-purpose-nav {
   gap: .25rem;
   padding-bottom: .5rem;
