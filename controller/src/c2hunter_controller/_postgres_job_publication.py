@@ -6,6 +6,7 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
+from ._job_lifecycle import terminal_metadata
 from ._postgres_session import _JOB_TERMINAL_STATUSES, PostgresSession
 from .pcap_attack_guidance_schema import validate_job_guidance
 
@@ -15,27 +16,25 @@ class PostgresJobPublication(PostgresSession):
         validate_job_guidance(job)
         if job.get("status") not in _JOB_TERMINAL_STATUSES:
             raise ValueError("terminal transition requires a terminal target status")
-        metadata = {
-            key: value
-            for key, value in job.items()
-            if key not in {"flow_records", "payload_signatures"}
-        }
-        with self._lock, self.connection.cursor() as cursor:
-            try:
-                cursor.execute(
-                    "UPDATE controller_objects SET data=%s::jsonb WHERE kind='job' AND id=%s "
-                    "AND data->>'status' NOT IN "
-                    "('COMPLETED','PARTIALLY_COMPLETED','FAILED','CANCELLED')",
-                    (self._json(metadata), str(job["id"])),
-                )
-                changed = cursor.rowcount == 1
-                if changed:
-                    self._audit("job", str(job["id"]), metadata)
-                self.connection.commit()
-                return changed
-            except Exception:
-                self.connection.rollback()
-                raise
+        with self._shared_cursor() as cursor:
+            cursor.execute(
+                "SELECT data FROM controller_objects WHERE kind='job' AND id=%s FOR UPDATE",
+                (str(job["id"]),),
+            )
+            row = cursor.fetchone()
+            if row is None or row[0].get("status") in _JOB_TERMINAL_STATUSES:
+                return False
+            metadata = terminal_metadata(job, row[0])
+            cursor.execute(
+                "UPDATE controller_objects SET data=%s::jsonb WHERE kind='job' AND id=%s "
+                "AND data->>'status' NOT IN "
+                "('COMPLETED','PARTIALLY_COMPLETED','FAILED','CANCELLED')",
+                (self._json(metadata), str(job["id"])),
+            )
+            changed = cursor.rowcount == 1
+            if changed:
+                self._audit("job", str(job["id"]), metadata)
+            return changed
 
     def complete_job_with_candidates(
         self, job: dict[str, Any], candidates: list[dict[str, Any]]
@@ -45,11 +44,6 @@ class PostgresJobPublication(PostgresSession):
             raise ValueError("successful publication requires a successful terminal status")
         if type(job.get("candidate_count")) is not int or job["candidate_count"] != len(candidates):
             raise ValueError("candidate_count must match candidates")
-        metadata = {
-            key: value
-            for key, value in job.items()
-            if key not in {"flow_records", "payload_signatures"}
-        }
         connection = self.connection
         with self._lock:
             try:
@@ -62,6 +56,7 @@ class PostgresJobPublication(PostgresSession):
                     if row is None or row[0].get("status") in _JOB_TERMINAL_STATUSES:
                         connection.commit()
                         return False
+                    metadata = terminal_metadata(job, row[0])
                     cursor.execute("DELETE FROM candidate_records WHERE job_id=%s", (job["id"],))
                     cursor.executemany(
                         "INSERT INTO candidate_records("

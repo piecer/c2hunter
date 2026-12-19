@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 import uuid
 from copy import deepcopy
@@ -23,18 +24,24 @@ class MemoryControllerQueue:
         self.jobs: list[dict[str, Any]] = []
         self.results: list[dict[str, Any]] = []
         self._message_ids: set[str] = set()
+        self._enqueue_lock = threading.Lock()
 
     def ready(self) -> bool:
         return True
 
     def enqueue(self, job: dict[str, Any]) -> None:
-        raw_message_id = job.get("message_id")
-        if raw_message_id is not None:
-            message_id = str(raw_message_id)
-            if message_id in self._message_ids:
-                return
-            self._message_ids.add(message_id)
-        self.jobs.append(deepcopy(job))
+        # A failed copy must not reserve a delivery that never made the queue.
+        item = deepcopy(job)
+        with self._enqueue_lock:
+            raw_message_id = item.get("message_id")
+            if raw_message_id is not None:
+                message_id = str(raw_message_id)
+                if message_id in self._message_ids:
+                    return
+                self.jobs.append(item)
+                self._message_ids.add(message_id)
+            else:
+                self.jobs.append(item)
 
     def claim_result(self, timeout: int = 0) -> dict[str, Any] | None:
         del timeout

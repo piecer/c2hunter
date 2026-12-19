@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,15 +34,16 @@ type LossReport struct {
 
 // Immutable snapshots, never payloads. The JSON files remain authoritative.
 type batchMeta struct {
-	id      string
-	created time.Time
-	next    time.Time
-	bytes   uint64
-	file    os.FileInfo
+	id       string
+	created  time.Time
+	next     time.Time
+	bytes    uint64
+	file     os.FileInfo
+	observer *atomic.Uint64
 }
 
 func metadata(b Batch, file os.FileInfo) *batchMeta {
-	return &batchMeta{b.ID, b.CreatedAt.Round(0), b.NextAttempt.Round(0), uint64(len(b.Data)), file}
+	return &batchMeta{b.ID, b.CreatedAt.Round(0), b.NextAttempt.Round(0), uint64(len(b.Data)), file, nil}
 }
 
 func unchanged(a, b os.FileInfo) bool {
@@ -96,7 +98,11 @@ func Open(dir string, limits Limits, now func() time.Time) (*Spool, error) {
 	}
 	return s, nil
 }
-func (s *Spool) Put(batch Batch) error {
+func (s *Spool) Put(batch Batch) error { return s.PutObserved(batch, nil) }
+
+// PutObserved attaches a process-local counter to this exact pending batch.
+// It is never serialized, and retries preserve the observer until removal.
+func (s *Spool) PutObserved(batch Batch, observer *atomic.Uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !safeID.MatchString(batch.ID) {
@@ -120,6 +126,7 @@ func (s *Spool) Put(batch Batch) error {
 	if err := s.write(batch); err != nil {
 		return err
 	}
+	s.index[batch.ID].observer = observer
 	if _, err := s.enforce(); err != nil {
 		return fmt.Errorf("%w: %w", ErrMaintenance, err)
 	}
@@ -239,8 +246,9 @@ func (s *Spool) readCurrent(id string) (Batch, error) {
 	if err != errCorrupt {
 		return b, err
 	}
+	err = s.quarantineCorrupt(id)
 	delete(s.index, id)
-	if err := s.quarantineCorrupt(id); err != nil {
+	if err != nil {
 		return Batch{}, err
 	}
 	if err := s.persistLoss(); err != nil {
@@ -303,13 +311,18 @@ func (s *Spool) inspect(id string, entry os.DirEntry, verify bool) (*batchMeta, 
 	if same && old.created.Equal(b.CreatedAt) && old.next.Equal(b.NextAttempt) && old.bytes == uint64(len(b.Data)) {
 		return old, nil
 	}
-	return metadata(b, info), nil
+	meta := metadata(b, info)
+	if old != nil {
+		meta.observer = old.observer
+	}
+	return meta, nil
 }
 func (s *Spool) quarantineCorrupt(id string) error {
 	corruptName := fmt.Sprintf("%s.corrupt.%d", id, s.now().UnixNano())
 	if err := os.Rename(s.path(id), filepath.Join(s.dir, corruptName)); err != nil {
 		return err
 	}
+	s.observeLoss(id)
 	s.loss.Batches++
 	return nil
 }
@@ -351,12 +364,18 @@ func (s *Spool) evict(batches []*batchMeta, now time.Time) ([]*batchMeta, error)
 		if err := os.Remove(s.path(b.id)); err != nil {
 			return nil, err
 		}
+		s.observeLoss(b.id)
 		delete(s.index, b.id)
 		total -= b.bytes
 		s.loss.Batches++
 		s.loss.Bytes += b.bytes
 	}
 	return nil, nil
+}
+func (s *Spool) observeLoss(id string) {
+	if old := s.index[id]; old != nil && old.observer != nil {
+		old.observer.Add(1)
+	}
 }
 func closeWithError(file *os.File, operationErr error) error {
 	return errors.Join(operationErr, file.Close())
@@ -370,7 +389,11 @@ func (s *Spool) write(b Batch) error {
 	if err != nil {
 		return err
 	}
-	s.index[b.ID] = metadata(b, info)
+	meta := metadata(b, info)
+	if old := s.index[b.ID]; old != nil {
+		meta.observer = old.observer
+	}
+	s.index[b.ID] = meta
 	return nil
 }
 

@@ -49,10 +49,11 @@ type Health struct {
 }
 
 type Runner struct {
-	cfg       Config
-	transport Transport
-	mu        sync.RWMutex
-	health    Health
+	completionAfter CaptureCompletion // owned by the heartbeat loop across retries
+	cfg             Config
+	transport       Transport
+	mu              sync.RWMutex
+	health          Health
 }
 
 func New(cfg Config, transport Transport) (*Runner, error) {
@@ -135,10 +136,7 @@ func (r *Runner) runHeartbeats(ctx context.Context) bool {
 		case <-ticker.C:
 			health := r.Health()
 			status, lastError := r.captureHealth()
-			snapshot := CaptureSnapshot{}
-			if r.cfg.Capture != nil {
-				snapshot = r.cfg.Capture.Snapshot()
-			}
+			snapshot := r.heartbeatSnapshot()
 			if lastError == "" {
 				lastError = health.LastError
 			}
@@ -176,6 +174,9 @@ func (r *Runner) runHeartbeats(ctx context.Context) bool {
 				r.setHealth(StatusDegraded, false, "heartbeat failed: "+err.Error())
 				log.Printf("sensor DEGRADED; heartbeat failed, registration will be retried: %v", err)
 				return false
+			}
+			if n := len(snapshot.CompletedJobs); n > 0 {
+				r.completionAfter = snapshot.CompletedJobs[n-1]
 			}
 		}
 	}

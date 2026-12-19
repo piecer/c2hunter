@@ -295,6 +295,10 @@ class SQLiteObjectStore:
               ON pcap_posting_index_generations(state,created_at,build_id);
             CREATE INDEX IF NOT EXISTS pcap_posting_index_chunks_lookup
               ON pcap_posting_index_chunks(build_id,dimension,canonical_value,chunk_ordinal);
+            CREATE INDEX IF NOT EXISTS objects_pending_dispatch ON objects(id)
+              WHERE kind='job' AND json_extract(data,'$.status')='ANALYZING'
+              AND json_extract(data,'$.mode') IN ('LIVE','REANALYSIS')
+              AND json_extract(data,'$.processing.phase')='ANALYSIS_ENQUEUE_PENDING';
             CREATE INDEX IF NOT EXISTS objects_sensor_pcap_job_uploaded_id
               ON objects(
                 json_extract(data, '$.analysis_job_id'),

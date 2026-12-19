@@ -53,10 +53,32 @@ repository의 `sensor_credential` 객체로 저장된다. 일회성 enrollment�
 | `job_state_transitions` | id, job FK, from/to status, occurred_at, actor type/id, reason/error code; append-only |
 | `capture_datasets` | id, start/end, immutable flag, selected sensors, completeness, flow watermark, pcap availability |
 | `analysis_runs` | id, job/dataset FK, profile and detector-version snapshot, internal networks, allowlist snapshot timestamp/hash, started/completed time, warning JSON |
-| `ingest_batches` (논리 모델) | 현재 batch 재전송 ledger는 PostgreSQL이 아니라 ClickHouse의 `flow_batch_ledger`를 사용함(3절) |
+| `ingest_batches` (논리 모델) | 구형 배치의 중복 확인은 ClickHouse `flow_batch_ledger`를 사용한다. 협상된 LIVE 배치는 작업 저장소에서 아래의 스트림별 검증 상태를 관리한다. |
 | `job_flow_record_chunks` (현재 PostgreSQL) | `(job_id,chunk_no)`별 normalized flow-record 배열 JSONB. 순서대로 읽어 job snapshot을 구성하며 compact metadata와 분리 |
 | `job_flow_records` (legacy) | job ID별 단일 JSONB payload; 명시적 migration이 chunk table로 옮기고 이전 행을 제거하며 읽기 fallback만 유지 |
 | `job_payload_signatures` | job ID PK, 해당 run에 고정한 활성 Payload signature snapshot JSONB. compact metadata와 분리하며 분석·명시적 evidence 작업에서 로드 |
+
+`flow-batch-custody-v1`의 전달 증빙은 PostgreSQL `controller_objects` 또는 SQLite `objects`의
+`capture-delivery-v1/<job_id>` 종류에 저장한다. Memory에서는 같은 정보를 작업별로 분리한다.
+센서 할당, 인터페이스·부팅·스트림, 종료 선언, 순번별 `RESERVED`/`VERIFIED` 상태와 원문 및
+정규화 해시를 보관한다. 이 증빙에 배치 본문을 복제하지 않는다. 분석용으로 확정한 행과
+`capture_delivery`는 작업의 `dataset_id`에 묶인다. 이후 검증된 지연 배치는 원본을 변경하지 않는다.
+센서 시각에 마이크로초 미만의 값이 있으면 `flow-records-projection-ns-v1`으로 나노초 잔여분을
+보존한다. 기존 `flow-records-projection-v1` 해시는 바꾸지 않는다. ClickHouse의 마이크로초 색인은
+시간창 후보를 찾는 데 쓰며, 최종 경계는 저장된 시각을 기준으로 판정한다.
+재분석과 트래픽 선택에서도 이 정밀도를 보존한다. `flow_id`는 마이크로초 단위 행의 기존 키를
+유지하며 그보다 정밀한 행은 같은 순간의 다른 표기를 통합하고 서로 다른 나노초를 구별한다.
+
+LIVE 한도 도달 보고는 센서가 적은 `reported_at` 대신 Controller가 받은 가장 늦은 시각을
+`capture_completion_received_at`에 저장한다. 모든 참여 센서가 보고하면 이 시각과 원래 종료 시각
+(`capture.requested_end_time`) 중 이른 값을 `end_time`과 `capture_stopped_at`에 기록한다.
+패킷 한도로 잘린 집계는 보존한 패킷에 귀속할 수 없는 표본과 도메인·TLS·ICMP 증거를 제거한다.
+`tcp_flags_observed=false`일 때 TCP 카운터 0은 관측값이 아니다. 협상된 센서와 구형 센서가 섞인
+한도 적용 작업은 범위에 맞는 구형 센서의 제한 전 패킷 수를 `capture_delivery.legacy_observed_packets`에
+보존한다. 갱신 시 이미 버려진 구형 패킷만 손실에 더하고, 다시 읽은 검증 배치와 중복 계산하지 않는다.
+
+LIVE·재분석 작업의 비공개 `processing.phase`가 `ANALYSIS_ENQUEUE_PENDING`이면 전송 확인 대기 중이다.
+복구 주기마다 최대 8개의 작업을 순환 조회하고, 확인 시 같은 작업·시도의 대기 상태만 갱신한다.
 
 `analysis.module=ddos_attack` 작업은 job metadata에 bounded `ddos_attack` 상세 report와
 `ddos_attack_summary` 목록 projection을 저장한다. 별도 Candidate row를 만들지 않는다. full report는
@@ -155,9 +177,11 @@ Flow 30일, 분석 결과 180일, 감사 365일, heartbeat 30일이지만 상수
   `ingested_at`. 정규화 Flow/프로토콜 특징은 `data` 안의 JSON에 보존한다.
 - `flow_batch_ledger`: `sensor_id`, `batch_id`, `record_count`, `ingested_at`.
 
-둘 다 `ReplacingMergeTree(ingested_at)`를 사용한다. 데이터와 ledger는 별도 insert이므로
-단일 원자적 PostgreSQL ingest transaction이 아니다. Snapshot은 센서/시간 조건으로
-조회해 JSON을 Python 객체로 복원한다. 아래 3.1–3.3은 확장 논리/목표 모델이며,
+둘 다 `ReplacingMergeTree(ingested_at)`를 사용한다. 구형 배치의 데이터와 ledger는 별도 insert이다.
+협상된 LIVE 배치는 `flow_records.batch_id`에 `delivery/v1/`로 시작하는 저장 키를 사용하고
+`flow_batch_ledger`에는 쓰지 않는다. 작업별 순번과 저장 키로 행을 재조회해 검증한다.
+이 검증은 ClickHouse와 작업 저장소에 걸친 단일 트랜잭션이 아니다. 일반 센서·시간창 조회는
+해당 저장 키를 제외한다. 아래 3.1–3.3은 확장 논리/목표 모델이며,
 별도 `flows`, `dns_events`, `packet_observations` table 등의 현재 구현 명세가 아니다.
 
 ### 3.1 `flows`

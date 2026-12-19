@@ -83,14 +83,17 @@ type TcpFlags struct {
 }
 
 type Batch struct {
-	BatchID string       `json:"batch_id"`
-	Flows   []FlowRecord `json:"flows"`
+	BatchID  string       `json:"batch_id"`
+	Flows    []FlowRecord `json:"flows"`
+	delivery *preparedDelivery
 }
 
 type ACK struct {
-	BatchID   string `json:"batch_id"`
-	Accepted  bool   `json:"accepted"`
-	Duplicate bool   `json:"duplicate"`
+	BatchID     string   `json:"batch_id"`
+	Accepted    bool     `json:"accepted"`
+	Duplicate   bool     `json:"duplicate"`
+	RecordCount int      `json:"record_count,omitempty"`
+	Custody     *Custody `json:"custody,omitempty"`
 }
 
 func New(records []flow.Record) (Batch, error) {
@@ -107,6 +110,9 @@ func New(records []flow.Record) (Batch, error) {
 }
 
 func Encode(batch Batch) ([]byte, error) {
+	if batch.HasDelivery() {
+		return encodeDelivery(batch)
+	}
 	data, err := json.Marshal(batch)
 	if err != nil {
 		return nil, fmt.Errorf("encode flow batch: %w", err)
@@ -115,6 +121,13 @@ func Encode(batch Batch) ([]byte, error) {
 }
 
 func Decode(data []byte) (Batch, error) {
+	var probe deliveryProbe
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return Batch{}, fmt.Errorf("decode flow batch: %w", err)
+	}
+	if probe.Version || probe.Body || probe.WireSHA256 {
+		return decodeDelivery(data)
+	}
 	var batch Batch
 	if err := json.Unmarshal(data, &batch); err != nil {
 		return Batch{}, fmt.Errorf("decode flow batch: %w", err)

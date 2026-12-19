@@ -11,8 +11,10 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from fastapi import APIRouter, Header, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 
+from . import capture_ingress
 from . import repository_domain_ports as domain
 from . import repository_ports as ports
 from .api_errors import ApiError
@@ -20,9 +22,9 @@ from .api_pagination import _page
 from .capture_limits import allocate_sensor_limit
 from .config import Settings
 from .jobs import TERMINAL, JobState
+from .live_capture_scope import CaptureScope
 from .pcap_offset_index_metrics import PcapOffsetIndexMetrics
 from .schemas import (
-    FlowBatchCreate,
     Heartbeat,
     SensorConfigurationResponse,
     SensorConfigurationUpdate,
@@ -68,7 +70,7 @@ def sensors_router(
             raise ApiError(404, "SENSOR_NOT_FOUND", "센서를 찾을 수 없습니다")
         return sensor
 
-    def active_capture_jobs(sensor_id: str) -> list[dict[str, Any]]:
+    def active_capture_jobs(sensor_id: str, *, delivery: str | None = None) -> list[dict[str, Any]]:
         active: list[dict[str, Any]] = []
         for job in repo.list_active_live_jobs():
             if job.get("status") != JobState.CAPTURING or sensor_id not in job.get(
@@ -82,7 +84,7 @@ def sensors_router(
             # A zero quota means the analysis-wide limit is smaller than the
             # number of selected sensors. Do not send the job to this sensor;
             # zero has historically meant "unlimited" in the agent protocol.
-            if max_packets == 0 or max_bytes == 0:
+            if 0 in (max_packets, max_bytes):
                 continue
             active.append(
                 {
@@ -95,6 +97,8 @@ def sensors_router(
                     "bpf_filter": str(capture.get("bpf_filter", "")),
                 }
             )
+            if delivery == capture_ingress.VERSION:
+                active[-1]["scope"] = CaptureScope.from_capture(capture).assignment()
         return active
 
     @app.get(
@@ -162,13 +166,17 @@ def sensors_router(
     def get_agent_configuration(
         sensor_id: str,
         sensor_token: str | None = Header(alias="X-Sensor-Token"),
+        delivery: str | None = Header(None, alias="X-C2Hunter-Delivery"),
     ) -> dict[str, Any]:
         sensor = require_sensor_token(sensor_id, sensor_token)
+        jobs = active_capture_jobs(sensor_id, delivery=delivery)
+        assignment = capture_ingress.negotiate(repo, sensor, jobs, delivery)
         return {
             "sensor_id": sensor_id,
             "config_version": sensor["config_version"],
             "capture_sources": sensor["capture_sources"],
-            "capture_jobs": active_capture_jobs(sensor_id),
+            "capture_jobs": jobs,
+            **assignment,
             "internal_networks": sensor["internal_networks"],
             "heartbeat_interval_seconds": 15,
             "config_poll_interval_seconds": 1,
@@ -263,26 +271,23 @@ def sensors_router(
         record_capture_completions(sensor_id, payload, now)
         return sensor
 
-    @app.post("/api/v1/sensors/{sensor_id}/flow-batches", status_code=202)
-    def ingest_flow_batch(
+    @app.post(
+        "/api/v1/sensors/{sensor_id}/flow-batches",
+        status_code=202,
+        openapi_extra=capture_ingress.batch_schema(),
+    )
+    async def ingest_flow_batch(
         sensor_id: str,
-        payload: FlowBatchCreate,
+        request: Request,
         sensor_token: str | None = Header(alias="X-Sensor-Token"),
+        control: str | None = Header(None, alias=capture_ingress.CONTROL),
+        wire: str | None = Header(None, alias=capture_ingress.WIRE),
     ) -> dict[str, Any]:
-        require_sensor_token(sensor_id, sensor_token)
-        if any(record.sensor_id != sensor_id for record in payload.records):
-            raise ApiError(422, "SENSOR_ID_MISMATCH", "flow record sensor_id가 경로와 다릅니다")
-        accepted, count = flows.ingest_batch(
-            sensor_id,
-            payload.batch_id,
-            [record.model_dump(mode="json") for record in payload.records],
+        await run_in_threadpool(require_sensor_token, sensor_id, sensor_token)
+        body = await capture_ingress.read_batch(request)
+        return await run_in_threadpool(
+            capture_ingress.ingest, repo, flows, sensor_id, body, control, wire
         )
-        return {
-            "batch_id": payload.batch_id,
-            "accepted": accepted,
-            "duplicate": not accepted,
-            "record_count": count,
-        }
 
     def segment_budget(
         sensor_id: str, segment_id: str, analysis_job_id: str | None

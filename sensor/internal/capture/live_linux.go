@@ -40,11 +40,15 @@ func (s *afPacketSource) ReadPacketData() ([]byte, gopacket.CaptureInfo, error) 
 }
 func (s *afPacketSource) Close() error { s.handle.Close(); return nil }
 func (s *afPacketSource) DroppedPackets() uint64 {
+	n, _ := s.SampleDrops()
+	return n
+}
+func (s *afPacketSource) SampleDrops() (uint64, bool) {
 	stats, statsV3, err := s.handle.SocketStats()
 	if err != nil {
-		return 0
+		return 0, false
 	}
-	return uint64(stats.Drops()) + uint64(statsV3.Drops())
+	return uint64(stats.Drops()) + uint64(statsV3.Drops()), true
 }
 
 // SetBPF pushes a classic BPF program into the kernel via SO_ATTACH_FILTER.

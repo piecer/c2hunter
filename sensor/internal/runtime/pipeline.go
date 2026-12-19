@@ -29,6 +29,7 @@ type PCAPSink interface {
 }
 
 type PipelineConfig struct {
+	Streams                      []CaptureStream
 	SensorID, JobID              string
 	ActiveJobIDs                 []string
 	Interface, Direction         string
@@ -82,8 +83,12 @@ type InterfaceSnapshot struct {
 }
 
 type Pipeline struct {
-	cfg     PipelineConfig
-	manager *BatchManager
+	streamUpdates chan streamUpdate
+	streamRetire  chan streamRetirement
+	handoffs      streamHandoffs
+	streamDone    chan struct{} // closed with readerTerminal, before slow joins
+	cfg           PipelineConfig
+	manager       *BatchManager
 	// Instance-local encoding boundary permits deterministic persistence fault tests.
 	encodeBatch    func(flowbatch.Batch) ([]byte, error)
 	ownsManager    bool
@@ -93,7 +98,13 @@ type Pipeline struct {
 	readerTerminal bool
 	readerContext  context.Context
 	// cachedDrop holds the latest dropped-packet count from periodic refresh.
-	cachedDrop atomic.Uint64
+	cachedDrop    atomic.Uint64
+	dropMu        sync.Mutex
+	dropKnown     bool
+	dropChangedAt time.Time // first observation of the current cumulative value
+	streamWriters map[*PCAPWriter]struct{}
+	allowances    map[string]streamAllowance
+	localStart    time.Time // reader's first in-window packet, before filtering
 }
 
 type CaptureBudget struct {
@@ -142,6 +153,9 @@ func (b *CaptureBudget) Reserve(wireBytes uint64) (accepted bool, stopAfter capt
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.stopReason != "" {
+		return false, b.stopReason
+	}
 	if b.maxPackets > 0 && b.packets >= b.maxPackets {
 		b.stopLocked(capture.StopMaxPackets)
 		return false, capture.StopMaxPackets
@@ -164,8 +178,9 @@ func (b *CaptureBudget) Reserve(wireBytes uint64) (accepted bool, stopAfter capt
 }
 
 type packetEvent struct {
-	packet packet.Packet
-	err    error
+	packet   packet.Packet
+	err      error
+	progress time.Time
 }
 
 func NewPipeline(cfg PipelineConfig) (*Pipeline, error) {
@@ -197,15 +212,59 @@ func NewPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		}
 		ownsManager = true
 	}
-	return &Pipeline{cfg: cfg, manager: manager, ownsManager: ownsManager, encodeBatch: flowbatch.Encode}, nil
+	if len(cfg.Streams) > 0 {
+		ids, err := streamIDs(cfg.Streams, manager.cfg.Uploader)
+		if err != nil {
+			return nil, err
+		}
+		cfg.ActiveJobIDs = ids
+		// Ownership handoff may rebind a budget, never the caller's job list.
+		cfg.Streams = append([]CaptureStream(nil), cfg.Streams...)
+	}
+	return &Pipeline{
+		streamUpdates: make(chan streamUpdate), streamRetire: make(chan streamRetirement, 1), streamDone: make(chan struct{}),
+		cfg: cfg, manager: manager, ownsManager: ownsManager, encodeBatch: flowbatch.Encode,
+	}, nil
 }
 
-func (p *Pipeline) Run(ctx context.Context) error {
+func (p *Pipeline) beginCapture() ([]CaptureStream, []string) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	streams := p.cfg.Streams
+	ids := append([]string(nil), p.cfg.ActiveJobIDs...)
+	if len(streams) == 0 {
+		p.snapshot.CompletedJobs = nil
+		if len(ids) == 0 {
+			ids = []string{p.cfg.JobID}
+		}
+	} else {
+		streams, ids = remainingStreams(streams, p.snapshot.CompletedJobs)
+		if len(streams) == 0 {
+			return nil, nil // No reader for inherited limit completions alone.
+		}
+	}
+	p.snapshot.ActiveJobs = ids
+	p.snapshot.LastError = ""
+	p.snapshot.StopReason = ""
+	p.snapshot.Interfaces = []InterfaceSnapshot{{Interface: p.cfg.Interface, Direction: p.cfg.Direction, Status: "CAPTURING"}}
+	return streams, ids
+}
+
+func (p *Pipeline) beginReader(ctx context.Context) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.readerTerminal {
+		p.streamDone = make(chan struct{})
+		p.handoffs.reset(p.streamRetire)
+	}
 	p.readerContext = ctx
 	p.readerReady = false
 	p.readerTerminal = false
-	p.mu.Unlock()
+}
+
+func (p *Pipeline) Run(ctx context.Context) error {
+	p.beginReader(ctx)
+	defer p.revokeReader() // Also signal early returns without a reader.
 	if p.ownsManager {
 		managerCtx, stopManager := context.WithCancel(context.WithoutCancel(ctx))
 		p.manager.Start(managerCtx)
@@ -214,17 +273,10 @@ func (p *Pipeline) Run(ctx context.Context) error {
 			<-p.manager.Done()
 		}()
 	}
-	activeJobs := append([]string(nil), p.cfg.ActiveJobIDs...)
+	streams, activeJobs := p.beginCapture()
 	if len(activeJobs) == 0 {
-		activeJobs = []string{p.cfg.JobID}
+		return nil
 	}
-	p.update(func(s *CaptureSnapshot) {
-		s.ActiveJobs = activeJobs
-		s.CompletedJobs = nil
-		s.LastError = ""
-		s.StopReason = ""
-		s.Interfaces = []InterfaceSnapshot{{Interface: p.cfg.Interface, Direction: p.cfg.Direction, Status: "CAPTURING"}}
-	})
 	defer p.update(func(s *CaptureSnapshot) {
 		s.ActiveJobs = nil
 		if len(s.Interfaces) > 0 && s.Interfaces[0].Status == "CAPTURING" {
@@ -237,6 +289,10 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		return nil
 	}
 	reader, err := p.cfg.Source()
+	var acquired time.Time
+	if err == nil && len(p.cfg.Streams) > 0 {
+		acquired = p.cfg.Now().UTC()
+	}
 	if err == nil && nilCaptureReader(reader) {
 		err = errors.New("packet source returned nil reader")
 	}
@@ -252,52 +308,14 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		return nil
 	}
 	if retainer, ok := reader.(capture.RawFrameRetainer); ok {
-		retainer.SetRetainRawFrame(p.cfg.PCAPSink != nil || len(p.cfg.PCAPSinks) > 0)
+		retainer.SetRetainRawFrame(p.cfg.PCAPSink != nil || len(p.cfg.PCAPSinks) > 0 || hasStreamPCAP(streams))
 	}
 
-	readerCtx, cancelReader := context.WithCancel(ctx)
-
-	events := make(chan packetEvent, p.cfg.PacketQueueSize)
-	readerDone := make(chan struct{})
-	readerStarted := make(chan struct{})
-	go func() {
-		defer close(readerDone)
-		p.markReaderStarted()
-		close(readerStarted)
-		p.readPackets(readerCtx, reader, events)
-	}()
-
-	// Explicit handoff: the reader owns start publication; the parent never
-	// writes ready=true, even when EOF wins the scheduling race.
-	<-readerStarted
-
-	// Periodic socket-stats snapshot (1 s interval). This removes per-packet
-	// syscall overhead from the hot path; DroppedPackets is updated here and
-	// read atomically by both main loop and decode-error handler.
-	statsDone := make(chan struct{})
-	go func() {
-		tick := time.NewTicker(1 * time.Second)
-		defer tick.Stop()
-		defer close(statsDone)
-		for {
-			select {
-			case <-readerCtx.Done():
-				p.cachedDrop.Store(snapshotDroppedPackets(reader))
-				return
-			case <-tick.C:
-				p.cachedDrop.Store(snapshotDroppedPackets(reader))
-			}
-		}
-	}()
-
-	// All post-launch returns revoke and join both users before Close. In
-	// particular, queue/encoding failures must not bypass the ring ownership fence.
-	joinReader := func() {
-		p.revokeReader()
-		cancelReader()
-		<-readerDone
-		<-statsDone
+	if len(p.cfg.Streams) > 0 {
+		defer reader.Close()
+		return p.runStreams(ctx, reader, acquired, streams)
 	}
+	events, joinReader := p.startReader(ctx, reader)
 	defer func() { joinReader(); _ = reader.Close() }()
 
 	aggregator := flow.NewAggregatorWithPayloadPreview(p.cfg.SensorID, p.cfg.JobID, p.cfg.IdleTimeout, p.cfg.PayloadPreviewBytes)
@@ -468,53 +486,75 @@ func (p *Pipeline) markReaderStarted() {
 func (p *Pipeline) revokeReader() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if !p.readerTerminal && p.streamDone != nil {
+		close(p.streamDone)
+	}
 	p.readerTerminal = true
 	p.readerReady = false
 }
 
-func (p *Pipeline) readPackets(ctx context.Context, reader capture.Reader, events chan<- packetEvent) {
+func (p *Pipeline) readPackets(ctx, next context.Context, reader capture.Reader, events chan<- packetEvent) {
+	streaming := len(p.cfg.Streams) != 0
 	for {
 		if ctx.Err() != nil {
 			p.revokeReader()
 			return
 		}
-		pkt, err := reader.Next(ctx)
-		if errors.Is(err, capture.ErrPollTimeout) || errors.Is(err, capture.ErrUnsupportedPacket) {
-			continue
+		var started time.Time
+		if streaming {
+			started = p.cfg.Now()
 		}
-		if errors.Is(err, capture.ErrMalformedPacket) {
-			p.update(func(s *CaptureSnapshot) {
-				s.DecodeErrors++
-				if len(s.Interfaces) > 0 {
-					s.Interfaces[0].DecodeErrors++
-				}
-			})
-			continue
-		}
-		if err != nil {
-			p.revokeReader()
-			select {
-			case events <- packetEvent{err: err}:
-			case <-ctx.Done():
+		pkt, err := reader.Next(next)
+		event := packetEvent{packet: pkt, err: err}
+		switch {
+		case errors.Is(err, capture.ErrPollTimeout):
+			if !streaming {
+				continue
 			}
-			return
+			// Same FIFO as packets: an idle poll begun after the boundary
+			// cannot overtake earlier reads, decoding or blocked handoff.
+			event = packetEvent{progress: started}
+		case errors.Is(err, capture.ErrUnsupportedPacket):
+			continue
+		case errors.Is(err, capture.ErrMalformedPacket):
+			p.update(func(s *CaptureSnapshot) { s.DecodeErrors++ })
+			continue
+		case err != nil:
+			if streaming && errors.Is(err, io.EOF) {
+				event.progress = p.cfg.Now()
+			}
+			p.revokeReader()
 		}
-		select {
-		case events <- packetEvent{packet: pkt}:
-		case <-ctx.Done():
+		if !p.sendEvent(ctx, events, event) || event.err != nil {
 			return
 		}
 	}
 }
 
-// snapshotDroppedPackets queries the reader once for the current cumulative
-// dropped-packet count. It is called from a dedicated 1 s goroutine, not from
-// the per-packet hot path.
-func snapshotDroppedPackets(reader capture.Reader) uint64 {
-	if counter, ok := reader.(capture.DropCounter); ok {
-		return counter.DroppedPackets()
+func (p *Pipeline) sendEvent(ctx context.Context, events chan<- packetEvent, event packetEvent) bool {
+	if len(p.cfg.Streams) != 0 {
+		return p.handoffs.send(ctx, events, event)
 	}
-	return 0
+	select {
+	case events <- event:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// Serialize the periodic and stream-boundary samples. Never poll per packet.
+func (p *Pipeline) sampleDrops(reader capture.Reader) {
+	p.dropMu.Lock()
+	defer p.dropMu.Unlock()
+	n, known := capture.SampleDrops(reader)
+	if known && len(p.cfg.Streams) != 0 && (!p.dropKnown || n != p.cachedDrop.Load()) {
+		p.dropChangedAt = p.cfg.Now()
+	}
+	p.dropKnown = known
+	if known {
+		p.cachedDrop.Store(n)
+	}
 }
 
 func (p *Pipeline) asynchronousStop(ctx context.Context, started time.Time) capture.StopReason {
@@ -575,14 +615,6 @@ func (p *Pipeline) refreshSpoolMetrics() {
 		s.LostBatches = manager.LostBatches
 		s.LostBytes = manager.LostBytes
 	})
-	// Update DroppedPackets from latest periodic snapshot + decode errors.
-	srcDrops := p.cachedDrop.Load()
-	p.update(func(s *CaptureSnapshot) {
-		s.DroppedPackets = srcDrops + s.DecodeErrors
-		if len(s.Interfaces) > 0 {
-			s.Interfaces[0].DroppedPackets = s.DroppedPackets
-		}
-	})
 }
 
 func (p *Pipeline) Snapshot() CaptureSnapshot {
@@ -598,6 +630,9 @@ func (p *Pipeline) snapshotWithReadiness(budget *readinessBudget) CaptureSnapsho
 	out.observation = nil
 	if budget != nil && !budget.failed {
 		ids := p.cfg.ActiveJobIDs
+		if len(p.cfg.Streams) > 0 && len(out.ActiveJobs) > 0 {
+			ids = out.ActiveJobs
+		}
 		if len(ids) == 0 {
 			ids = []string{p.cfg.JobID}
 		}
@@ -619,6 +654,16 @@ func (p *Pipeline) snapshotWithReadiness(budget *readinessBudget) CaptureSnapsho
 	out.ActiveJobs = append([]string(nil), out.ActiveJobs...)
 	out.CompletedJobs = append([]CaptureCompletion(nil), out.CompletedJobs...)
 	out.Interfaces = append([]InterfaceSnapshot(nil), out.Interfaces...)
+	// Observing loss must not depend on a successful batch flush.
+	out.DroppedPackets = p.cachedDrop.Load() + out.DecodeErrors
+	for w := range p.streamWriters {
+		out.PCAPDroppedPackets += w.Snapshot().PCAPDroppedPackets
+	}
+	if len(out.Interfaces) > 0 {
+		// A pipeline owns one interface; CaptureGroup aggregates pipelines.
+		out.Interfaces[0].DecodeErrors = out.DecodeErrors
+		out.Interfaces[0].DroppedPackets = out.DroppedPackets
+	}
 	p.mu.RUnlock()
 	manager := p.manager.Snapshot()
 	out.PendingBytes = manager.PendingBytes
@@ -673,4 +718,60 @@ func recordSize(record flow.Record) int {
 
 func isDuplicate(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "already exists")
+}
+
+func (p *Pipeline) startReader(ctx context.Context, reader capture.Reader) (<-chan packetEvent, func()) {
+	events, _, join := p.startInterruptibleReader(ctx, reader)
+	return events, join
+}
+
+func (p *Pipeline) startInterruptibleReader(ctx context.Context, reader capture.Reader) (<-chan packetEvent, context.CancelFunc, func()) {
+	readerCtx, cancelReader := context.WithCancel(ctx)
+	// Interrupting Next alone leaves its final successful send deliverable.
+	nextCtx, interrupt := context.WithCancel(readerCtx)
+
+	events := make(chan packetEvent, p.cfg.PacketQueueSize)
+	if len(p.cfg.Streams) != 0 {
+		p.handoffs.slots = make(chan struct{}, cap(events))
+	}
+	readerDone := make(chan struct{})
+	readerStarted := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		p.markReaderStarted()
+		close(readerStarted)
+		p.readPackets(readerCtx, nextCtx, reader, events)
+	}()
+
+	// Explicit handoff: the reader owns start publication; the parent never
+	// writes ready=true, even when EOF wins the scheduling race.
+	<-readerStarted
+
+	// Snapshot readers use the cached
+	// cumulative count, including the final sample at shutdown.
+	statsDone := make(chan struct{})
+	go func() {
+		tick := time.NewTicker(1 * time.Second)
+		defer tick.Stop()
+		defer close(statsDone)
+		for {
+			select {
+			case <-readerCtx.Done():
+				p.sampleDrops(reader)
+				return
+			case <-tick.C:
+				p.sampleDrops(reader)
+			}
+		}
+	}()
+
+	// All post-launch returns revoke and join both users before Close. In
+	// particular, queue/encoding failures must not bypass the ring ownership fence.
+	joinReader := func() {
+		p.revokeReader()
+		cancelReader()
+		<-readerDone
+		<-statsDone
+	}
+	return events, interrupt, joinReader
 }

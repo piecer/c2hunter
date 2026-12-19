@@ -33,7 +33,7 @@ type BatchManagerConfig struct {
 // non-blocking; a full bounded queue is accounted as local loss.
 type BatchManager struct {
 	cfg              BatchManagerConfig
-	queue            chan spool.Batch
+	queue            chan queuedWrite
 	uploadNow        chan struct{}
 	startOnce        sync.Once
 	done             chan struct{}
@@ -59,7 +59,7 @@ func NewBatchManager(cfg BatchManagerConfig) (*BatchManager, error) {
 	}
 	return &BatchManager{
 		cfg:       cfg,
-		queue:     make(chan spool.Batch, cfg.QueueSize),
+		queue:     make(chan queuedWrite, cfg.QueueSize),
 		uploadNow: make(chan struct{}, 1),
 		done:      make(chan struct{}),
 	}, nil
@@ -100,25 +100,19 @@ func (m *BatchManager) Snapshot() CaptureSnapshot {
 func (*BatchManager) backgroundRuntime() {}
 
 func (m *BatchManager) Enqueue(batch spool.Batch) bool {
-	select {
-	case m.queue <- batch:
-		return true
-	default:
-		m.recordLocalLoss(batch, "flow batch queue is full")
-		return false
-	}
+	return m.enqueue(queuedWrite{batch: batch})
 }
 
 func (m *BatchManager) writeLoop(ctx context.Context) {
 	for {
 		select {
 		case batch := <-m.queue:
-			m.write(batch)
+			m.writeQueued(batch)
 		case <-ctx.Done():
 			for {
 				select {
 				case batch := <-m.queue:
-					m.write(batch)
+					m.writeQueued(batch)
 				default:
 					return
 				}
@@ -128,7 +122,12 @@ func (m *BatchManager) writeLoop(ctx context.Context) {
 }
 
 func (m *BatchManager) write(batch spool.Batch) {
-	err := m.cfg.Store.Put(batch)
+	m.writeQueued(queuedWrite{batch: batch})
+}
+
+func (m *BatchManager) writeQueued(item queuedWrite) {
+	batch := item.batch
+	err := item.put(m.cfg.Store)
 	if errors.Is(err, spool.ErrMaintenance) {
 		m.fail(err.Error())
 	} else if err != nil && !isDuplicate(err) {

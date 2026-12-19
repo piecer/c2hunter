@@ -51,6 +51,7 @@ from ._capture_policy import (
 from ._capture_policy import _owns_pcap_preparation as _owns_pcap_preparation
 from ._capture_policy import _pcap_export_admission_matches as _pcap_export_admission_matches
 from ._capture_policy import _pcap_export_snapshot as _pcap_export_snapshot
+from ._job_lifecycle import terminal_metadata
 from ._live_index_storage import (
     LiveIndexOperations,
     LivePublication,
@@ -409,7 +410,7 @@ class MemoryRepository(
             current = self.jobs.get(str(job["id"]))
             if current is None or current.get("status") in _JOB_TERMINAL_STATUSES:
                 return False
-            stored = deepcopy(job)
+            stored = deepcopy(terminal_metadata(job, current))
             stored["flow_records"] = deepcopy(current.get("flow_records", []))
             stored["payload_signatures"] = deepcopy(current.get("payload_signatures", []))
             saved_candidates = deepcopy(candidates)

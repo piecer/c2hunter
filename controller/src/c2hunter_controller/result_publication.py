@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from pydantic import ValidationError
@@ -12,9 +13,13 @@ from pydantic import ValidationError
 from . import repository_ports as ports
 from .analysis_report import _ddos_summary, _validated_ddos_report
 from .c2_result_admission import admit_c2_result
+from .capture_delivery_store import CaptureChanged
+from .capture_publication import transition_capture
+from .capture_snapshot import drain_due
 from .config import Settings
 from .jobs import JobState, StateMachine
 from .queueing import ControllerQueue
+from .snapshot_dispatch import PendingDispatch, mark_started
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,8 +65,9 @@ def bind_results(
         if result.get("status") == "EVENT":
             if result.get("event") == "ANALYSIS_STARTED":
                 occurred_at = str(result.get("occurred_at") or clock().isoformat())
-                repo.mark_analysis_started(
-                    str(job["id"]),
+                mark_started(
+                    repo,
+                    job,
                     occurred_at,
                     attempt=(
                         int(result["preparation_attempt"])
@@ -186,29 +192,40 @@ def bind_results(
         persist_claimed_result(result)
         return True
 
+    def advance_capture(candidate: dict[str, Any], now: datetime) -> bool:
+        current = repo.get_job(str(candidate["id"]))
+        if (
+            current is None
+            or current.get("status") != candidate.get("status")
+            or current["end_time"] != candidate["end_time"]
+        ):
+            return False
+        if current["status"] == "CAPTURING":
+            before = deepcopy(current)
+            machine.transition(
+                current,
+                JobState.UPLOADING,
+                "capture ended; waiting for sensor flow batches",
+            )
+            return transition_capture(repo, before, current) is not None
+        if not drain_due(repo, current, now, config.flow_ingestion_grace_seconds):
+            return False
+        return bool(enqueue_analysis(current))
+
+    pending = PendingDispatch(repo, work_queue)
+
     def process_due_live_jobs_once() -> bool:
         now = clock()
-        processed = False
+        processed = pending.run_once()
         for candidate in repo.list_active_live_jobs():
-            status = candidate.get("status")
             end_time = iso_parser()(str(candidate["end_time"]))
             if end_time > now:
                 continue
-            current = repo.get_job(str(candidate["id"]))
-            if current is None or current.get("status") != status:
+            try:
+                processed |= advance_capture(candidate, now)
+            except CaptureChanged:
+                # A concurrent cancellation, publication or revision won. Other jobs are due too.
                 continue
-            if status == "CAPTURING":
-                machine.transition(
-                    current,
-                    JobState.UPLOADING,
-                    "capture ended; waiting for sensor flow batches",
-                )
-                repo.save_job_metadata(current)
-            elif end_time + timedelta(seconds=config.flow_ingestion_grace_seconds) <= now:
-                enqueue_analysis(current)
-            else:
-                continue
-            processed = True
         return processed
 
     def consume_results_once() -> None:

@@ -18,6 +18,7 @@ from typing import Any, BinaryIO
 
 from .queueing import MemoryControllerQueue
 from .repository_ports import LocalAnalysisReader
+from .snapshot_dispatch import local_delivery_current, local_recovery_needed
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +151,7 @@ class LocalAnalysisRuntime:
         self.recovery_ids = deque(
             str(job["id"])
             for job in self.repository.list_jobs()
-            if job.get("status") == "ANALYZING" and str(job["id"]) not in queued
+            if local_recovery_needed(job) and str(job["id"]) not in queued
         )
         if not self.stopped.is_set():
             self.thread.start()
@@ -189,17 +190,23 @@ class LocalAnalysisRuntime:
             if not self.inflight and self.pending is None and self.recovery_ids:
                 self.recover_one()
             if not self.stopped.is_set() and not self.inflight and self.queue.jobs:
-                envelope = self.queue.jobs.pop(0)
-                current = self.repository.get_job_summary(str(envelope["id"]))
-                if self.stopped.is_set():
-                    return
-                if current is not None and current["status"] == "ANALYZING":
-                    self.bridge.jobs.put_nowait({**envelope, "receipt": str(envelope["id"])})
-                    self.inflight = True
+                self._handoff()
             self.last_error = None
         except Exception:
             self.last_error = "local analysis coordinator failed; retrying"
             logger.exception(self.last_error)
+
+    def _handoff(self) -> None:
+        # This coordinator is the sole consumer. A failed read/put must not lose
+        # the only copy after the repository recorded a confirmed delivery.
+        envelope = self.queue.jobs[0]
+        current = self.repository.get_job_summary(str(envelope["id"]))
+        if self.stopped.is_set():
+            return
+        if local_delivery_current(current, envelope):
+            self.bridge.jobs.put_nowait({**envelope, "receipt": str(envelope["id"])})
+            self.inflight = True
+        self.queue.jobs.pop(0)
 
     def recover_one(self) -> None:
         from .schemas import FlowRecord

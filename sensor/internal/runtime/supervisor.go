@@ -19,6 +19,7 @@ type Supervisor struct {
 	group      *CaptureGroup
 	owner      *captureOwner
 	pending    bool
+	updating   bool
 	version    int64
 	generation uint64
 	instanceID string
@@ -92,6 +93,7 @@ func (s *Supervisor) Apply(version int64, members []CaptureRuntime) error {
 		return fmt.Errorf("capture generation exhausted")
 	}
 	s.stopOwned()
+	group.inheritAssignments(s.group)
 	s.mu.Lock()
 	s.group = group
 	s.version = version
@@ -149,12 +151,15 @@ func (s *Supervisor) envelopeLocked() *CaptureReadiness {
 }
 func (s *Supervisor) Version() int64 { s.mu.RLock(); defer s.mu.RUnlock(); return s.version }
 func (s *Supervisor) Snapshot() CaptureSnapshot {
+	return s.snapshotAfter(CaptureCompletion{})
+}
+func (s *Supervisor) snapshotAfter(after CaptureCompletion) CaptureSnapshot {
 	s.mu.RLock()
-	group, owner, generation := s.group, s.owner, s.generation
+	group, owner, generation, updating := s.group, s.owner, s.generation, s.updating
 	s.mu.RUnlock()
 	var out CaptureSnapshot
 	if group != nil {
-		out = group.Snapshot()
+		out = group.snapshotAfter(after)
 	}
 	var complete bool
 	rows := []CaptureReadyInterface{}
@@ -164,7 +169,7 @@ func (s *Supervisor) Snapshot() CaptureSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	envelope := s.envelopeLocked()
-	if group != s.group || owner != s.owner || generation != s.generation {
+	if updating || s.updating || group != s.group || owner != s.owner || generation != s.generation {
 		return CaptureSnapshot{CaptureReadiness: envelope}
 	}
 	out.CaptureReadiness = envelope

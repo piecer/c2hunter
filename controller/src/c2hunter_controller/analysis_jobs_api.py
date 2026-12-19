@@ -11,9 +11,10 @@ from fastapi import APIRouter, Query, Request
 from . import analysis_job_binary as binary
 from . import analysis_job_service as service
 from . import analysis_job_upload as upload
-from . import reanalysis_service
+from . import reanalysis_service, snapshot_dispatch
 from .analysis_job_requests import BuildJob, JobAdmission, JobProjector
 from .api_errors import ApiError
+from .capture_snapshot import with_late_delivery
 from .config import Settings
 from .jobs import StateMachine
 from .queueing import ControllerQueue
@@ -70,7 +71,8 @@ def analysis_jobs_routers(
             begin_live_capture=begin_live_capture,
             enqueue_analysis=enqueue_analysis,
         )
-        return job_projector()(job)
+        saved = snapshot_dispatch.dispatch_live(repo, job, enqueue_worker_job, payload.mode)
+        return job_projector()(saved)
 
     @creation_router.post("/api/v1/pcap-analysis-jobs/initiate", status_code=201)
     def initiate_pcap_analysis_job(
@@ -228,7 +230,7 @@ def analysis_jobs_routers(
         job = repo.get_job_summary(job_id)
         if job is None:
             raise ApiError(404, "JOB_NOT_FOUND", "분석 작업을 찾을 수 없습니다")
-        return job_projector()(job)
+        return job_projector()(with_late_delivery(repo, job))
 
     @reanalysis_router.post("/api/v1/analysis-jobs/{job_id}/reanalyze", status_code=201)
     def reanalyze(job_id: str, payload: ReanalysisRequest, http_request: Request) -> dict[str, Any]:
@@ -237,6 +239,7 @@ def analysis_jobs_routers(
             job_id,
             payload,
             lambda: request_actor(http_request),
+            flows=getattr(http_request.app.state, "flow_store", None),
             admission=admission,
             config=config,
             machine=machine,

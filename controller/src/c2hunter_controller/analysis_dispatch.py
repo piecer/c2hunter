@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -12,13 +13,16 @@ from c2hunter_analysis.network_coverage import attach_network_coverage_context
 
 from . import repository_domain_ports as domain
 from . import repository_ports as ports
+from . import snapshot_dispatch
 from .auth_store import AuthStore
 from .capture_limits import limit_flow_records
+from .capture_publication import publish_capture, transition_capture
+from .capture_snapshot import select_capture
 from .config import Settings
 from .jobs import JobState, StateMachine
-from .live_capture_policy import capture_participant_sensor_ids
+from .live_capture_policy import attach_live_capture_delivery, capture_participant_sensor_ids
 from .pcap_preparation_worker import PcapPreparationWorker, attach_ddos_coverage_context
-from .queueing import ControllerQueue, MemoryControllerQueue
+from .queueing import ControllerQueue
 from .schemas import Heartbeat
 from .storage import FlowStore, MemoryFlowStore
 
@@ -40,7 +44,8 @@ class AnalysisDispatch:
     apply_packet_limit: Callable[[dict[str, Any]], None]
     enqueue_worker: Callable[[dict[str, Any]], None]
     prepare_once: Callable[[], bool]
-    begin_capture: Callable[[dict[str, Any]], dict[str, Any]]
+    prepare_admission: Callable[[dict[str, Any]], dict[str, Any]]
+    admitted_capture: Callable[[dict[str, Any]], dict[str, Any]]
     enqueue: Callable[[dict[str, Any]], dict[str, Any]]
 
 
@@ -57,36 +62,60 @@ def bind_dispatch(
     iso_parser: Callable[[], Callable[[str], datetime]],
 ) -> AnalysisDispatch:
     def record_capture_completions(sensor_id: str, payload: Heartbeat, now: datetime) -> None:
-        for completion in payload.completed_capture_jobs:
-            current = repo.get_job_summary(completion.job_id)
-            if current is None or current.get("status") != JobState.CAPTURING:
-                continue
+        from .api_errors import ApiError
+        from .capture_publication import completion_binding, merge_completion_time
+        from .schemas import CaptureCompletion
+
+        def report(current: dict[str, Any], completion: CaptureCompletion) -> bool:
             capture = current.get("capture", {})
             limit_field = "max_packets" if completion.stop_reason == "MAX_PACKETS" else "max_bytes"
             configured_limit = capture.get(limit_field)
             if not isinstance(configured_limit, int) or configured_limit <= 0:
-                continue
+                return True
             participants = capture_participant_sensor_ids(current)
             if sensor_id not in participants:
-                continue
+                return True
+            before = deepcopy(current)
             completions = dict(current.get("capture_completions", {}))
             completions[sensor_id] = {
                 "stop_reason": completion.stop_reason,
                 "reported_at": payload.reported_at.isoformat(),
             }
             current["capture_completions"] = completions
-            if participants and participants.issubset(completions):
-                capture = dict(current.get("capture", {}))
-                capture.setdefault("requested_end_time", current.get("end_time"))
-                current["capture"] = capture
-                current["end_time"] = now.isoformat()
-                current["capture_stopped_at"] = now.isoformat()
+            complete = participants.issubset(completions)
+            try:
+                merge_completion_time(current, now, complete=complete)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ApiError(409, "CAPTURE_CHANGED", "Invalid capture window") from exc
+            if complete:
                 machine.transition(
                     current,
                     JobState.UPLOADING,
                     "all assigned sensors reached the capture packet/byte limit",
                 )
-            repo.save_job_metadata(current)
+            return transition_capture(repo, before, current) is not None
+
+        for completion in payload.completed_capture_jobs:
+            current = repo.get_job_summary(completion.job_id)
+            if current is None or current.get("status") != JobState.CAPTURING:
+                continue
+            binding = completion_binding(current)
+            for _ in range(3):
+                if report(current, completion):
+                    break
+                current = repo.get_job_summary(completion.job_id)
+                # A deadline or terminal winner makes this a legitimate late report.
+                if current is None or current.get("status") != JobState.CAPTURING:
+                    break
+                if completion_binding(current) != binding:
+                    raise ApiError(409, "CAPTURE_CHANGED", "Capture assignment changed")
+            else:
+                raise ApiError(
+                    503,
+                    "CAPTURE_COMPLETION_RETRY",
+                    "Capture completion was not recorded; retry the heartbeat",
+                    headers={"Retry-After": "1"},
+                )
 
     def payload_signature_snapshot() -> list[dict[str, Any]]:
         return [
@@ -128,13 +157,7 @@ def bind_dispatch(
             warnings.append(warning)
 
     def enqueue_worker_job(job: dict[str, Any]) -> None:
-        envelope: dict[str, Any] = {"id": job["id"]}
-        for key in ("message_id", "preparation_attempt", "preparation_lease_token"):
-            if job.get(key) is not None:
-                envelope[key] = job[key]
-        if isinstance(work_queue, MemoryControllerQueue):
-            envelope["payload"] = job
-        work_queue.enqueue(envelope)
+        snapshot_dispatch.enqueue(work_queue, job)
 
     pcap_preparation_worker = PcapPreparationWorker(
         repo,
@@ -150,22 +173,34 @@ def bind_dispatch(
     def process_pcap_preparations_once() -> bool:
         return pcap_preparation_worker.run_once()
 
-    def begin_live_capture(job: dict[str, Any]) -> dict[str, Any]:
+    def prepare_admission(job: dict[str, Any]) -> dict[str, Any]:
+        # Only a detached proposal may be activated. Publish the complete LIVE
+        # image, parts and idempotency binding in the one authorized reservation.
+        if job.get("mode") != "LIVE" or config.inline_flow_records_enabled:
+            return job
         if local_analysis_worker_health_path is not None and isinstance(flows, MemoryFlowStore):
             job["volatile_capture"] = {"owner": "local-analysis-v1", "store": flows.continuity_id}
         machine.transition(job, JobState.WAITING_FOR_SENSOR, "sensor selection validated")
         machine.transition(job, JobState.CAPTURING, "waiting for live capture range")
-        return repo.save_job_metadata(job)
+        return job
 
-    def enqueue_analysis(job: dict[str, Any]) -> dict[str, Any]:
-        job.setdefault("payload_signatures", payload_signature_snapshot())
-        snapshot = flows.snapshot(
-            list(job["sensor_ids"]),
-            iso_parser()(job["start_time"]),
-            iso_parser()(job["end_time"]),
-        )
+    def admitted_capture(job: dict[str, Any]) -> dict[str, Any]:
+        # Reflect a concurrent rename or cancellation. After deletion the 201
+        # remains a receipt for the original commit, never a second write.
+        return repo.get_job_summary(job["id"]) or job
+
+    def prepare_dataset(job: dict[str, Any]) -> int | None:
+        window = (iso_parser()(job["start_time"]), iso_parser()(job["end_time"]))
+        if job["mode"] == "LIVE":
+            view = select_capture(repo, job, flows, window=window)
+            snapshot = view.snapshot
+            attach_live_capture_delivery(job, view.delivery)
+            revision = view.revision
+        else:
+            snapshot = flows.snapshot(list(job["sensor_ids"]), *window)
+            revision = None
         job["dataset_id"] = snapshot.dataset_id
-        job["flow_records"] = [dict(record) for record in snapshot.records]
+        job["flow_records"] = list(snapshot.records)
         apply_job_packet_limit(job)
         attach_ddos_coverage_context(job)
         attach_network_coverage_context(job)
@@ -173,6 +208,9 @@ def bind_dispatch(
         job["packet_count"] = sum(
             int(record.get("packet_count", 1)) for record in job["flow_records"]
         )
+        return revision
+
+    def transition_to_analysis(job: dict[str, Any], dispatch_reason: str) -> None:
         transitions: list[tuple[JobState, str]] = []
         current_state = JobState(job["status"])
         if current_state == JobState.CREATED:
@@ -187,14 +225,28 @@ def bind_dispatch(
         transitions.extend(
             [
                 (JobState.INGESTING, "immutable dataset snapshot created"),
-                (JobState.ANALYZING, "durable analysis job enqueued"),
+                (JobState.ANALYZING, dispatch_reason),
             ]
         )
         for state, reason in transitions:
             machine.transition(job, state, reason)
-        saved = repo.save_job(job)
-        enqueue_worker_job(job)
-        return saved
+
+    def enqueue_analysis(job: dict[str, Any]) -> dict[str, Any]:
+        before = deepcopy(job) if job["mode"] == "LIVE" else None
+        job.setdefault("payload_signatures", payload_signature_snapshot())
+        revision = prepare_dataset(job)
+        if before is None:
+            transition_to_analysis(job, "durable analysis job enqueued")
+            saved = repo.save_job(job)
+            enqueue_worker_job(saved)
+            return saved
+        transition_to_analysis(job, "immutable dataset ready for worker dispatch")
+        snapshot_dispatch.stage(job)
+        winner = publish_capture(repo, before, job, revision)
+        if winner is None:
+            return {}
+        snapshot_dispatch.dispatch(repo, winner, enqueue_worker_job)
+        return winner
 
     return AnalysisDispatch(
         record_capture_completions,
@@ -204,6 +256,7 @@ def bind_dispatch(
         apply_job_packet_limit,
         enqueue_worker_job,
         process_pcap_preparations_once,
-        begin_live_capture,
+        prepare_admission,
+        admitted_capture,
         enqueue_analysis,
     )

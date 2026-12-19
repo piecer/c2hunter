@@ -666,9 +666,13 @@ function PcapUpload() {
   </>;
 }
 
+const jobDirections = { LIVE: directions, HISTORICAL: ['INBOUND', 'OUTBOUND'] };
+
 function NewAnalysis() {
   const navigate = useNavigate();
   const [mode, setMode] = useState<'LIVE' | 'HISTORICAL'>('LIVE');
+  const [selectedDirections, setSelectedDirections] = useState(jobDirections);
+  const missingLiveDirection = mode === 'LIVE' && selectedDirections.LIVE.length === 0;
   const [analysisModule, setAnalysisModule] = useState('c2');
   const isC2 = analysisModule === 'c2';
   const isDDoS = analysisModule === 'ddos_attack';
@@ -681,6 +685,7 @@ function NewAnalysis() {
     if (mutation.isPending) return;
     if (isC2 && !(event.currentTarget.elements.namedItem('max_candidates') as HTMLInputElement).reportValidity()) return;
     const form = new FormData(event.currentTarget);
+    if (mode === 'LIVE' && !form.has('directions')) return; // An empty request would match all directions.
     const start = new Date();
     const end = new Date(start.getTime() + Number(form.get('duration')) * 1000);
     const body = {
@@ -706,12 +711,23 @@ function NewAnalysis() {
     </div>
     <InputInterpretationLimits module={analysisModule}/>
     <section className="submission-next" aria-label="Submission phase" role="status" aria-live="polite"><strong>{mutation.isPending ? '요청 중 · 서버 수락 확인 대기' : error ? '요청 실패 · 수락 여부 확인 필요' : '입력 준비'}</strong><p>{mutation.isPending ? 'Next: 서버 응답을 기다리세요.' : error ? 'Next: 오류와 기존 작업 상태를 확인한 뒤 재시도하세요.' : 'Next: 필수 입력을 확인한 뒤 분석을 시작하세요.'}</p></section>
-    {error && <p role="alert">{error.message}</p>}<button disabled={mutation.isPending}>{mutation.isPending ? 'Starting…' : 'Start analysis'}</button>
+    {error && <p role="alert">{error.message}</p>}
+    {missingLiveDirection && <p role="alert">Select at least one direction in Advanced options.</p>}
+    <button disabled={mutation.isPending || missingLiveDirection}>{mutation.isPending ? 'Starting…' : 'Start analysis'}</button>
     {analysisModule === 'network_anomaly' && <NetworkSourceCapability selection={mode}/>}
     <details className="input-advanced"><summary>Advanced options / 고급 설정</summary><div className="advanced-fields">
     {analysisModule === 'network_anomaly' && <><NetworkObservationHelp/></>}{isDDoS && <><DDoSAnalysisHelp/><DDoSThresholdFields/><DDoSNormalReference disabled={mutation.isPending}/></>}
     <div className="grid"><label>Maximum packets<input name="max_packets" type="number" min="1" defaultValue="2000000" /></label><label>BPF filter<input name="bpf" defaultValue="ip" /></label></div>
-    <fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><legend>C2 candidate thresholds</legend><div className="grid"><label>Max candidates (최대 후보 수)<input name="max_candidates" type="number" min="1" max="10000" step="1" defaultValue="100" required /></label><label>Minimum score<input name="score" type="number" min="0" max="100" defaultValue="50" /></label><label>Minimum internal hosts<input name="hosts" type="number" min="2" defaultValue="3" /></label></div></fieldset><fieldset><legend>Directions</legend>{['INBOUND','OUTBOUND'].map(value => <label className="check" key={value}><input type="checkbox" name="directions" value={value} defaultChecked/>{value}</label>)}</fieldset><fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><TargetIpField/><SingleHostDetectionFields/><DetectorWeightFields weights={detectorWeights} setWeights={setDetectorWeights} enabled={isC2}/><fieldset><legend>모집단 이상 탐지</legend><label className="check"><input type="checkbox" name="ml_anomaly_enabled"/>후보군 대비 이상 통신 탐지 사용</label><label className="check"><input type="checkbox" name="ml_anomaly_allow_standalone"/>이상 탐지만으로 후보 생성 허용</label><p className="muted">기본값은 사용 안 함입니다. 단독 후보 생성은 실험 기능이며, 허용하지 않으면 다른 탐지 근거가 있는 후보의 점수만 보강합니다.</p></fieldset></fieldset><label className="check"><input type="checkbox" name="store_pcap" defaultChecked/>Store PCAP</label>
+    <fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><legend>C2 candidate thresholds</legend><div className="grid"><label>Max candidates (최대 후보 수)<input name="max_candidates" type="number" min="1" max="10000" step="1" defaultValue="100" required /></label><label>Minimum score<input name="score" type="number" min="0" max="100" defaultValue="50" /></label><label>Minimum internal hosts<input name="hosts" type="number" min="2" defaultValue="3" /></label></div></fieldset>
+    <fieldset><legend>Directions</legend>
+      {jobDirections[mode].map(value => <label className="check" key={value}>
+        <input type="checkbox" name="directions" value={value} checked={selectedDirections[mode].includes(value)} onChange={event => {
+          const next = event.target.checked ? [...selectedDirections[mode], value] : selectedDirections[mode].filter(item => item !== value);
+          setSelectedDirections({ ...selectedDirections, [mode]: next });
+        }}/>{value}
+      </label>)}
+    </fieldset>
+    <fieldset hidden={!isC2} disabled={!isC2} style={!isC2 ? { display: 'none' } : undefined}><TargetIpField/><SingleHostDetectionFields/><DetectorWeightFields weights={detectorWeights} setWeights={setDetectorWeights} enabled={isC2}/><fieldset><legend>모집단 이상 탐지</legend><label className="check"><input type="checkbox" name="ml_anomaly_enabled"/>후보군 대비 이상 통신 탐지 사용</label><label className="check"><input type="checkbox" name="ml_anomaly_allow_standalone"/>이상 탐지만으로 후보 생성 허용</label><p className="muted">기본값은 사용 안 함입니다. 단독 후보 생성은 실험 기능이며, 허용하지 않으면 다른 탐지 근거가 있는 후보의 점수만 보강합니다.</p></fieldset></fieldset><label className="check"><input type="checkbox" name="store_pcap" defaultChecked/>Store PCAP</label>
     </div></details></form></>;
 }
 

@@ -16,6 +16,7 @@ from c2hunter_analysis.pcap_index import (
 )
 
 from . import job_history
+from ._capture_delivery_rows import delivery_kind
 from ._capture_policy import (
     _AI_TERMINAL_STATUSES,
     _JOB_TERMINAL_STATUSES,
@@ -26,6 +27,7 @@ from ._capture_policy import (
     _pcap_export_admission_matches,
     _pcap_export_snapshot,
 )
+from ._job_lifecycle import terminal_metadata
 from ._posting_index_storage import PostingIndexQueueRepositoryMixin
 from ._sqlite_objects import SQLiteObjectStore
 from .capture_source import CaptureSource
@@ -369,11 +371,6 @@ class SQLiteJobStorage(SQLiteObjectStore, PostingIndexQueueRepositoryMixin):
         validate_job_guidance(job)
         if job.get("status") not in _JOB_TERMINAL_STATUSES:
             raise ValueError("terminal transition requires a terminal target status")
-        metadata = {
-            key: value
-            for key, value in job.items()
-            if key not in {"flow_records", "payload_signatures"}
-        }
         with self._lock, self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             row = self.connection.execute(
@@ -382,6 +379,7 @@ class SQLiteJobStorage(SQLiteObjectStore, PostingIndexQueueRepositoryMixin):
             current = json.loads(row[0]) if row is not None else None
             if current is None or current.get("status") in _JOB_TERMINAL_STATUSES:
                 return False
+            metadata = terminal_metadata(job, current)
             cursor = self.connection.execute(
                 "UPDATE objects SET data=? WHERE kind='job' AND id=?",
                 (self._serialize(metadata), str(job["id"])),
@@ -396,18 +394,15 @@ class SQLiteJobStorage(SQLiteObjectStore, PostingIndexQueueRepositoryMixin):
             raise ValueError("successful publication requires a successful terminal status")
         if type(job.get("candidate_count")) is not int or job["candidate_count"] != len(candidates):
             raise ValueError("candidate_count must match candidates")
-        metadata = {
-            key: value
-            for key, value in job.items()
-            if key not in {"flow_records", "payload_signatures"}
-        }
         with self._lock, self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             row = self.connection.execute(
                 "SELECT data FROM objects WHERE kind='job' AND id=?", (str(job["id"]),)
             ).fetchone()
-            if row is None or json.loads(row[0]).get("status") in _JOB_TERMINAL_STATUSES:
+            current = json.loads(row[0]) if row is not None else None
+            if current is None or current.get("status") in _JOB_TERMINAL_STATUSES:
                 return False
+            metadata = terminal_metadata(job, current)
             self.connection.execute("DELETE FROM candidate_records WHERE job_id=?", (job["id"],))
             self.connection.executemany(
                 "INSERT INTO candidate_records("
@@ -496,18 +491,19 @@ class SQLiteJobStorage(SQLiteObjectStore, PostingIndexQueueRepositoryMixin):
                 self.connection.rollback()
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
-        job = self.get_job_summary(job_id)
-        if job is None:
-            return None
-        row = self.connection.execute(
-            "SELECT data FROM job_flow_records WHERE job_id=?", (job_id,)
-        ).fetchone()
-        job["flow_records"] = json.loads(row[0]) if row else []
-        row = self.connection.execute(
-            "SELECT data FROM job_payload_signatures WHERE job_id=?", (job_id,)
-        ).fetchone()
-        job["payload_signatures"] = json.loads(row[0]) if row else []
-        return job
+        with self._lock:
+            job = self.get_job_summary(job_id)
+            if job is None:
+                return None
+            row = self.connection.execute(
+                "SELECT data FROM job_flow_records WHERE job_id=?", (job_id,)
+            ).fetchone()
+            job["flow_records"] = json.loads(row[0]) if row else []
+            row = self.connection.execute(
+                "SELECT data FROM job_payload_signatures WHERE job_id=?", (job_id,)
+            ).fetchone()
+            job["payload_signatures"] = json.loads(row[0]) if row else []
+            return job
 
     def get_job_by_idempotency(self, key: str) -> dict[str, Any] | None:
         with self._lock:
@@ -527,11 +523,14 @@ class SQLiteJobStorage(SQLiteObjectStore, PostingIndexQueueRepositoryMixin):
         if not selected:
             return {}
         placeholders = ",".join("?" for _ in selected)
-        rows = self.connection.execute(
-            f"SELECT id,data FROM objects WHERE kind='job' AND id IN ({placeholders})",  # noqa: S608 -- placeholders contain only generated question marks
-            selected,
-        ).fetchall()
-        return {str(row[0]): project_job_guidance(json.loads(row[1]), compact=True) for row in rows}
+        with self._lock:
+            rows = self.connection.execute(
+                f"SELECT id,data FROM objects WHERE kind='job' AND id IN ({placeholders})",  # noqa: S608 -- placeholders contain only generated question marks
+                selected,
+            ).fetchall()
+            return {
+                str(row[0]): project_job_guidance(json.loads(row[1]), compact=True) for row in rows
+            }
 
     def query_job_page(self, query: job_history.HistoryQuery) -> dict[str, Any]:
         with self._lock:
@@ -707,13 +706,16 @@ class SQLiteJobStorage(SQLiteObjectStore, PostingIndexQueueRepositoryMixin):
             return True
 
     def list_active_live_jobs(self) -> list[dict[str, Any]]:
-        rows = self.connection.execute(
-            "SELECT data FROM objects WHERE kind='job' "
-            "AND json_extract(data, '$.mode')='LIVE' "
-            "AND json_extract(data, '$.status') IN ('CAPTURING','UPLOADING') "
-            "ORDER BY rowid"
-        ).fetchall()
-        return [json.loads(row[0]) for row in rows]
+        # The shared connection can see a CAPTURING proposal before the
+        # idempotency INSERT commits. Serialize assignment with its writer.
+        with self._lock:
+            rows = self.connection.execute(
+                "SELECT data FROM objects WHERE kind='job' "
+                "AND json_extract(data, '$.mode')='LIVE' "
+                "AND json_extract(data, '$.status') IN ('CAPTURING','UPLOADING') "
+                "ORDER BY rowid"
+            ).fetchall()
+            return [json.loads(row[0]) for row in rows]
 
     def delete_job(self, job_id: str) -> bool:
         with self._lock, self.connection:
@@ -788,34 +790,7 @@ class SQLiteJobStorage(SQLiteObjectStore, PostingIndexQueueRepositoryMixin):
             self.connection.execute("DELETE FROM candidate_records WHERE job_id=?", (job_id,))
             self.connection.execute("DELETE FROM job_flow_records WHERE job_id=?", (job_id,))
             self.connection.execute("DELETE FROM job_payload_signatures WHERE job_id=?", (job_id,))
-            live_segment_rows = self.connection.execute(
-                "SELECT id FROM objects WHERE kind='sensor_pcap' "
-                "AND json_extract(data,'$.analysis_job_id')=? ORDER BY id",
-                (job_id,),
-            ).fetchall()
-            live_segment_ids = [str(row[0]) for row in live_segment_rows]
-            for segment_id in live_segment_ids:
-                self.connection.execute(
-                    "DELETE FROM pcap_offset_index_jobs "
-                    "WHERE source_kind='LIVE_SEGMENT' AND source_id=?",
-                    (segment_id,),
-                )
-                self.connection.execute(
-                    "DELETE FROM pcap_capture_source_versions "
-                    "WHERE source_kind='LIVE_SEGMENT' AND source_id=?",
-                    (segment_id,),
-                )
-                self.connection.execute(
-                    "DELETE FROM pcap_offset_index_generations "
-                    "WHERE source_kind='LIVE_SEGMENT' AND source_id=?",
-                    (segment_id,),
-                )
-                self.connection.execute(
-                    "DELETE FROM sensor_pcap_blobs WHERE segment_id=?", (segment_id,)
-                )
-                self.connection.execute(
-                    "DELETE FROM objects WHERE kind='sensor_pcap' AND id=?", (segment_id,)
-                )
+            self._delete_live_sources_locked(job_id)
             self.connection.execute(
                 "DELETE FROM pcap_offset_index_generations WHERE source_kind='PCAP_UPLOAD' "
                 "AND source_id=?",
@@ -836,6 +811,37 @@ class SQLiteJobStorage(SQLiteObjectStore, PostingIndexQueueRepositoryMixin):
             )
             self.connection.commit()
             return cursor.rowcount > 0
+
+    def _delete_live_sources_locked(self, job_id: str) -> None:
+        self.connection.execute("DELETE FROM objects WHERE kind=?", (delivery_kind(job_id),))
+        live_segment_rows = self.connection.execute(
+            "SELECT id FROM objects WHERE kind='sensor_pcap' "
+            "AND json_extract(data,'$.analysis_job_id')=? ORDER BY id",
+            (job_id,),
+        ).fetchall()
+        for row in live_segment_rows:
+            segment_id = str(row[0])
+            self.connection.execute(
+                "DELETE FROM pcap_offset_index_jobs "
+                "WHERE source_kind='LIVE_SEGMENT' AND source_id=?",
+                (segment_id,),
+            )
+            self.connection.execute(
+                "DELETE FROM pcap_capture_source_versions "
+                "WHERE source_kind='LIVE_SEGMENT' AND source_id=?",
+                (segment_id,),
+            )
+            self.connection.execute(
+                "DELETE FROM pcap_offset_index_generations "
+                "WHERE source_kind='LIVE_SEGMENT' AND source_id=?",
+                (segment_id,),
+            )
+            self.connection.execute(
+                "DELETE FROM sensor_pcap_blobs WHERE segment_id=?", (segment_id,)
+            )
+            self.connection.execute(
+                "DELETE FROM objects WHERE kind='sensor_pcap' AND id=?", (segment_id,)
+            )
 
     def delete_retained_source(self, job_id: str) -> bool:
         """Retention seam: metadata/index deletion shares the canonical job transaction."""
