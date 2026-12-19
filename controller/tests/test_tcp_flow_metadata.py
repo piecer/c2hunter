@@ -1,7 +1,15 @@
+import hashlib
+import json
+from copy import deepcopy
+from pathlib import Path
+
 import pytest
+from c2hunter_analysis.c2_input import normalize_flows
 from pydantic import ValidationError
 
 from c2hunter_controller.capture_limits import limit_flow_records
+from c2hunter_controller.flow_batch_delivery import decode_delivery_batch
+from c2hunter_controller.flow_review import decorate_flow
 from c2hunter_controller.schemas import AnalysisParameters, FlowRecord
 
 
@@ -258,29 +266,123 @@ def test_flow_record_rejects_network_identity_counts_above_packet_count(
 
 
 def test_packet_limit_clears_uncertain_tcp_session_metadata() -> None:
-    limited, summary = limit_flow_records(
-        [
-            tcp_record(
-                packet_count=10,
-                total_bytes=1000,
-                tcp_ack_count=8,
-                tcp_ack_only_count=8,
-                tcp_syn_only_observations=[
-                    {"offset_us": 0, "sequence": 1},
-                    {"offset_us": 2_000_000, "sequence": 1},
-                ],
-            )
+    record = tcp_record(
+        packet_count=10,
+        total_bytes=1000,
+        duration_seconds=2,
+        tcp_syn_count=2,
+        tcp_syn_only_count=2,
+        tcp_ack_count=8,
+        tcp_ack_only_count=8,
+        tcp_syn_only_observations=[
+            {"offset_us": 0, "sequence": 1},
+            {"offset_us": 2_000_000, "sequence": 1},
         ],
-        3,
     )
+    FlowRecord.model_validate(record)
+    limited, summary = limit_flow_records([record], 3)
+    FlowRecord.model_validate(limited[0])
     assert limited[0]["packet_count"] == 3
-    assert limited[0]["tcp_flags_observed"] is True
+    # Zero counters are placeholders, not observed absence. Even an empty truncated
+    # SYN array would assert that TCP flags were observed for the retained subset.
+    assert limited[0]["tcp_flags_observed"] is False
     assert limited[0]["tcp_ack_count"] == 0
     assert limited[0]["tcp_ack_only_count"] == 0
     assert limited[0]["bidirectional"] is False
-    assert limited[0]["tcp_syn_only_observations"] == []
-    assert limited[0]["tcp_syn_only_observations_truncated"] is True
+    assert limited[0]["tcp_syn_only_observations"] is None
+    assert limited[0]["tcp_syn_only_observations_truncated"] is False
     assert summary["retained_packets"] == 3
+
+
+def test_quota_cannot_assign_the_go_wire_syn_or_ack_to_a_one_packet_slice() -> None:
+    raw = (Path(__file__).parent / "fixtures/flow_batch_delivery/go-wire-v1.json").read_bytes()
+    batch = decode_delivery_batch(
+        raw,
+        hashlib.sha256(raw).hexdigest(),
+        expected_sensor_id="sensor-a",
+        max_body_bytes=len(raw),
+        preserve_capture_time=True,
+    )
+    (line,) = batch.projected_records
+    row = json.loads(line)
+    original = deepcopy(row)
+    assert row["tcp_flags_observed"] and row["domain"] and row["payload_hash"]
+    assert row["tcp_syn_only_count"] == row["tcp_ack_only_count"] == 1
+    (whole, partial), summary = limit_flow_records([row, row], 3)
+    assert row == whole == original
+    assert summary["discarded_packets"] == 1
+    parsed = FlowRecord.model_validate(partial)
+    assert (parsed.packet_count, parsed.total_bytes, parsed.tcp_flags) == (1, 60, {})
+    assert parsed.tcp_flags_observed is False
+    (flow,) = normalize_flows([partial], require_timestamp=True)
+    assert flow.tcp_flags_observed is False
+    assert parsed.tcp_syn_count == parsed.tcp_ack_count == 0
+    assert parsed.tcp_syn_only_observations is None
+    assert parsed.tcp_syn_only_observations_truncated is False
+    public = decorate_flow("quota", partial, ["10.0.0.0/8"])
+    assert public["has_payload"] is False
+    assert "domain" not in public
+
+
+def test_partial_aggregate_cannot_retain_protocol_samples_without_flag_metadata() -> None:
+    # The sensor exports the last nonempty metadata, not a guaranteed prefix.
+    samples = {
+        "capture_interface_id": 1,
+        "tcp_sequence": 42,
+        "tcp_acknowledgment": 23,
+        "tcp_window": 4096,
+        "ip_ttl": 64,
+        "transport_payload_length": 3,
+        "transport_payload_packet_count": 1,
+        "payload_sample_hex": "010203",
+    }
+    record = tcp_record(
+        **samples,
+        tls_fingerprint="hello",
+        certificate_fingerprint="certificate",
+        domain="last.example",
+        tcp_flags_observed=False,
+        tcp_syn_count=0,
+        tcp_ack_count=0,
+        tcp_syn_only_count=0,
+        tcp_ack_only_count=0,
+    )
+    FlowRecord.model_validate(record)
+    (trimmed,), _ = limit_flow_records([record], 1)
+    parsed = FlowRecord.model_validate(trimmed)
+    assert parsed.bidirectional is False
+    assert parsed.tls_fingerprint is parsed.certificate_fingerprint is parsed.domain is None
+    assert all(trimmed[field] is None for field in samples)
+    assert limit_flow_records([record], 3)[0] == [record]
+
+
+def test_partial_aggregate_cannot_retain_an_icmp_packet_or_its_quote() -> None:
+    record = FlowRecord(
+        sensor_id="sensor-a",
+        timestamp="2026-08-07T00:00:00Z",
+        source_ip="203.0.113.10",
+        destination_ip="10.0.0.10",
+        protocol="ICMP",
+        direction="INBOUND",
+        packet_count=2,
+        total_bytes=200,
+        icmp_type=3,
+        icmp_code=1,
+        icmp_error=True,
+        icmp_quoted_flow={
+            "source_ip": "10.0.0.10",
+            "destination_ip": "203.0.113.10",
+            "source_port": 50000,
+            "destination_port": 443,
+            "protocol": "TCP",
+        },
+        packet_evidence_complete=True,
+    ).model_dump(mode="json")
+    (trimmed,), _ = limit_flow_records([record], 1)
+    parsed = FlowRecord.model_validate(trimmed)
+    assert parsed.packet_evidence_complete is False
+    assert parsed.icmp_error is False
+    assert parsed.icmp_type is parsed.icmp_code is parsed.icmp_quoted_flow is None
 
 
 def test_packet_limit_clears_partial_flow_network_identity_metadata() -> None:

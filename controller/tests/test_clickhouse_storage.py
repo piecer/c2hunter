@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from c2hunter_controller.live_capture_scope import CaptureScope
 from c2hunter_controller.storage import ClickHouseFlowStore
 
 
@@ -86,6 +87,9 @@ def test_snapshot_avoids_final_and_global_sort_and_sets_limits() -> None:
     assert "ORDER BY timestamp" not in query
     assert "max_threads=2" in query
     assert "max_memory_usage=536870912" in query
+    assert "SELECT DISTINCT sensor_id,timestamp,batch_id,record_index,data" in query
+    assert "distinct_overflow_mode='throw'" in query
+    assert query.count(", 6, 'UTC')") == 2
 
 
 def test_snapshot_with_no_sensors_returns_without_query() -> None:
@@ -97,3 +101,46 @@ def test_snapshot_with_no_sensors_returns_without_query() -> None:
 
     assert snapshot.records == ()
     assert store.requests == []
+
+
+def test_scoped_overlap_matches_distinct_labels_without_hydrating_pre_window_rows() -> None:
+    labels = [
+        {"sensor_id": "one", "direction": "OUTBOUND", "protocol": "TcP"},
+        {"sensor_id": "two", "direction": "INBOUND", "protocol": "TCP"},
+        {"sensor_id": "two", "direction": "OUTBOUND", "protocol": "UDP"},
+        {"sensor_id": "three", "direction": "OUTBOUND", "protocol": "ß"},
+    ]
+    raw = b"\n".join(json.dumps(row).encode() for row in labels)
+    store = RecordingClickHouseFlowStore([raw, raw], snapshot_max_memory_bytes=1 << 20)
+    store._initialized = True
+    start = datetime(2026, 7, 27, tzinfo=UTC)
+    sensors = ["one", "two", "three"]
+    for protocols in (["tcp", "SS"], ["tcp", "SS", "x'\\" * 100_000]):
+        scope = CaptureScope.from_capture({"directions": ["OUTBOUND"], "protocols": protocols})
+        assert store.overlapping_sensors(sensors, start, scope=scope) == {"one", "three"}
+    first, second = store.requests
+    assert first == second  # The unrestricted selector list must not expand the SQL or URL.
+    query, data = first
+    assert not data
+    assert_bounded_overlap_query(query)
+
+
+def assert_bounded_overlap_query(query: str) -> None:
+    projection, where = query.split(" FROM flow_records ")
+    assert projection.startswith("SELECT DISTINCT sensor_id,")
+    assert "JSONExtractString(data,'direction')" in projection
+    assert "JSONExtractString(data,'protocol')" in projection
+    assert "NOT startsWith(batch_id, 'delivery/v1/')" in where
+    assert "timestamp >= " in where and "timestamp < " in where
+    assert "max_result_rows=" in where and "max_result_bytes=1048576" in where
+    assert "result_overflow_mode='throw'" in where and "distinct_overflow_mode='throw'" in where
+
+
+def test_unscoped_overlap_still_needs_only_sensor_ids() -> None:
+    store = RecordingClickHouseFlowStore([b'{"sensor_id":"one"}\n'])
+    store._initialized = True
+    start = datetime(2026, 7, 27, tzinfo=UTC)
+    assert store.overlapping_sensors(["one"], start) == {"one"}
+    assert store.requests[0][0].startswith("SELECT DISTINCT sensor_id FROM flow_records ")
+    assert store.overlapping_sensors([], start, scope=CaptureScope.from_capture({})) == set()
+    assert len(store.requests) == 1

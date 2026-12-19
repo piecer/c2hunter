@@ -13,6 +13,7 @@ from c2hunter_analysis.network_coverage import (
 )
 from pydantic import ValidationError
 
+from ._capture_time import restore_capture_times
 from .analysis_job_requests import (
     AdmissionReader,
     JobAdmission,
@@ -22,12 +23,15 @@ from .analysis_job_requests import (
     selected_ddos_reference,
 )
 from .api_errors import ApiError
+from .capture_snapshot import refresh_source
 from .config import Settings
 from .jobs import JobState, StateMachine
+from .live_capture_policy import attach_delivery_warning
 from .pcap_preparation_worker import attach_ddos_coverage_context
 from .reanalysis_selection import prepare_reanalysis_traffic
 from .repository_ports import JobMetadataWriter, JobReader
 from .schemas import AnalysisJobCreate, CaptureParameters, ReanalysisRequest
+from .storage import FlowStore
 
 
 class ReanalysisStore(AdmissionReader, JobReader, JobMetadataWriter, Protocol): ...
@@ -52,10 +56,10 @@ _DDOS_FIELDS = (
 )
 
 
-def _identity(job_id: str, payload: ReanalysisRequest) -> RequestIdentity:
-    inherit_reference = "ddos_normal_reference" not in payload.model_fields_set
-    inherit_traffic = "traffic_selection" not in payload.model_fields_set
+def _intent(payload: ReanalysisRequest, inherit_traffic: bool) -> dict[str, Any]:
     intent_payload = payload.model_dump(mode="json")
+    if not payload.refresh_live_delivery:
+        intent_payload.pop("refresh_live_delivery")
     if "target_ip" not in payload.model_fields_set:
         # Omission inherits and keeps old request hashes; explicit null clears.
         intent_payload.pop("target_ip")
@@ -70,6 +74,13 @@ def _identity(job_id: str, payload: ReanalysisRequest) -> RequestIdentity:
     # before early replay can bypass the non-C2 source-module admission guard.
     if payload.single_host_detection_enabled is None:
         intent_payload.pop("single_host_detection_enabled")
+    return intent_payload
+
+
+def _identity(job_id: str, payload: ReanalysisRequest) -> RequestIdentity:
+    inherit_reference = "ddos_normal_reference" not in payload.model_fields_set
+    inherit_traffic = "traffic_selection" not in payload.model_fields_set
+    intent_payload = _intent(payload, inherit_traffic)
     binding = request_binding(
         "reanalyze",
         {
@@ -92,7 +103,9 @@ def _identity(job_id: str, payload: ReanalysisRequest) -> RequestIdentity:
         payload.ddos_normal_reference,
         inherit_reference=inherit_reference,
         reanalysis_binding=reanalysis_binding,
-        explicit_traffic_selection=not inherit_traffic or "target_ip" in payload.model_fields_set,
+        explicit_traffic_selection=not inherit_traffic
+        or "target_ip" in payload.model_fields_set
+        or payload.refresh_live_delivery,
     )
 
 
@@ -215,6 +228,8 @@ def _propagate_coverage(
     if source.get("source"):
         reanalysis_job["source"] = dict(source["source"])
     for quality_key in (
+        "capture_delivery",
+        "capture_sensor_coverage",
         "capture_quality",
         "capture_limit",
         "capture_incomplete",
@@ -223,6 +238,7 @@ def _propagate_coverage(
     ):
         if quality_key in source:
             reanalysis_job[quality_key] = deepcopy(source[quality_key])
+    attach_delivery_warning(reanalysis_job)
     if source.get("error_code") == "LIVE_CAPTURE_RESTART_INCOMPLETE":
         reanalysis_job["capture_incomplete"] = True
     if module == "ddos_attack":
@@ -233,6 +249,11 @@ def _propagate_coverage(
         reanalysis_job["network_coverage_context"] = network_coverage_context(source)
     attach_ddos_coverage_context(reanalysis_job)
     attach_network_coverage_context(reanalysis_job)
+
+
+def _bind_reanalysis(job: dict[str, Any], identity: RequestIdentity, refresh: bool) -> None:
+    if job["analysis"].get("module", "c2") == "c2" or refresh:
+        job["reanalysis_request_binding"] = identity.reanalysis_binding
 
 
 def _build_child(
@@ -247,12 +268,15 @@ def _build_child(
     reference: dict[str, Any] | None,
     admission: JobAdmission,
 ) -> dict[str, Any]:
+    from .retained_job_snapshot import retained_job
+
     flow_records, selection_metadata = prepare_reanalysis_traffic(
-        source, payload.traffic_selection, repo.get_job
+        source, payload.traffic_selection, lambda source_id: retained_job(repo, source_id)
     )
+    suffix = "-reanalyze"
     request = AnalysisJobCreate.model_validate(
         {
-            "name": f"{source['name']}-reanalyze",
+            "name": source["name"][: 200 - len(suffix)] + suffix,
             "idempotency_key": payload.idempotency_key,
             "sensor_ids": source["sensor_ids"],
             "mode": "REANALYSIS",
@@ -267,16 +291,31 @@ def _build_child(
     reanalysis_job = admission.build_job(
         request, parent_job_id=job_id, dataset_id=source["dataset_id"]
     )
+    restore_capture_times(flow_records, request.flow_records, reanalysis_job["flow_records"])
     if selection_metadata is not None:
         reanalysis_job["traffic_selection"] = selection_metadata
     module = parameters.get("module", "c2")
-    if module == "c2":
-        reanalysis_job["reanalysis_request_binding"] = identity.reanalysis_binding
+    _bind_reanalysis(reanalysis_job, identity, payload.refresh_live_delivery)
     admission.attach_snapshots(
         reanalysis_job, reference, binding=identity.binding if module == "ddos_attack" else None
     )
     _propagate_coverage(source, reanalysis_job, module)
     return reanalysis_job
+
+
+def _retained_source(
+    repo: ReanalysisStore, job_id: str, payload: ReanalysisRequest, flows: FlowStore | None
+) -> dict[str, Any]:
+    from .retained_job_snapshot import retained_job
+
+    source = retained_job(repo, job_id, refresh=payload.refresh_live_delivery)
+    if source is None:
+        raise ApiError(404, "JOB_NOT_FOUND", "분석 작업을 찾을 수 없습니다")
+    if not payload.refresh_live_delivery:
+        return source
+    if payload.traffic_selection is not None:
+        raise ApiError(422, "INVALID_REFRESH_SELECTION", "Select traffic on the refreshed job")
+    return refresh_source(repo, source, flows)
 
 
 def reanalyze(
@@ -291,14 +330,16 @@ def reanalyze(
     execute_analysis: Callable[[dict[str, Any]], dict[str, Any]],
     enqueue_worker_job: Callable[[dict[str, Any]], None],
     job_projector: Callable[[], JobProjector],
+    flows: FlowStore | None = None,
 ) -> dict[str, Any]:
+    from .snapshot_dispatch import dispatch_saved, stage
+
     identity = _identity(job_id, payload)
     replay = identity.replay(repo, payload.idempotency_key)
     if replay is not None:
-        return job_projector()(replay)
-    source = repo.get_job(job_id)
-    if source is None:
-        raise ApiError(404, "JOB_NOT_FOUND", "분석 작업을 찾을 수 없습니다")
+        saved = dispatch_saved(repo, replay, enqueue_worker_job, parent=job_id)
+        return job_projector()(saved)
+    source = _retained_source(repo, job_id, payload, flows)
     capture = _validated_capture(source)
     parameters = _analysis_parameters(source, payload)
     reference = _reference(
@@ -315,20 +356,18 @@ def reanalyze(
         reference=reference,
         admission=admission,
     )
+    inline = config.inline_flow_records_enabled
+    if not inline:
+        machine.transition(child, JobState.WAITING_FOR_SENSOR, "source sensors reused")
+        machine.transition(child, JobState.CAPTURING, "source immutable dataset reused")
+        machine.transition(child, JobState.UPLOADING, "source flow snapshot selected")
+        machine.transition(child, JobState.INGESTING, "reanalysis parameters validated")
+        machine.transition(child, JobState.ANALYZING, "reanalysis snapshot ready for dispatch")
+        stage(child)
     job, created = admission.reserve_analysis(child)
     if not created:
         identity.check_winner(job, reference)
-        return job_projector()(job)
-    if not config.inline_flow_records_enabled:
-        for state, reason in (
-            (JobState.WAITING_FOR_SENSOR, "source sensors reused"),
-            (JobState.CAPTURING, "source immutable dataset reused"),
-            (JobState.UPLOADING, "source flow snapshot selected"),
-            (JobState.INGESTING, "reanalysis parameters validated"),
-            (JobState.ANALYZING, "durable reanalysis job enqueued"),
-        ):
-            machine.transition(job, state, reason)
-        saved = repo.save_job_metadata(job)
-        enqueue_worker_job(job)
-        return job_projector()(saved)
-    return job_projector()(execute_analysis(job) if job["flow_records"] else job)
+    elif inline:
+        return job_projector()(execute_analysis(job) if job["flow_records"] else job)
+    saved = dispatch_saved(repo, job, enqueue_worker_job, parent=job_id)
+    return job_projector()(saved)

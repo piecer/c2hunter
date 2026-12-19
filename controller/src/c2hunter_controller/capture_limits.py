@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .schemas import FlowRecord
+
 _TCP_COUNTER_FIELDS = (
     "tcp_flags.fin",
     "tcp_flags.syn",
@@ -20,6 +22,32 @@ _TCP_SESSION_COUNTER_FIELDS = (
     "tcp_syn_only_count",
     "tcp_syn_ack_count",
     "tcp_ack_only_count",
+)
+
+
+_PACKET_SAMPLES = (
+    "ddos_packet_evidence",
+    "raw_packet_hex",
+    "capture_interface_id",
+    "payload_hash",
+    "last_payload_hash",
+    "payload_prefix_hash",
+    "payload_sample_hex",
+    "payload_length",
+    "payload_entropy",
+    "payload_printable_ratio",
+    "payload_simhash",
+    "payload_feature_version",
+    "tls_fingerprint",
+    "certificate_fingerprint",
+    "domain",
+    "transport_payload_length",
+    "tcp_sequence",
+    "tcp_acknowledgment",
+    "tcp_window",
+    "icmp_type",
+    "icmp_code",
+    "icmp_quoted_flow",
 )
 
 
@@ -89,38 +117,12 @@ def limit_flow_records(
         item["packet_count"] = remaining
         total_bytes = _record_bytes(item)
         item["total_bytes"] = total_bytes * remaining // packet_count
-        item["average_packet_size"] = item["total_bytes"] / remaining
-        # A partial aggregated flow cannot identify which packet-level
-        # observations fall inside the retained prefix. Preserve proportional
-        # byte totals, but fail closed on sampled and identity telemetry.
-        item["packet_sizes"] = []
-        item["hop_limit_min"] = None
-        item["hop_limit_max"] = None
-        item["hop_limit_mode"] = None
-        item["hop_limit_distinct_count"] = 0
-        item["ip_id_observed_count"] = 0
-        item["ip_id_zero_count"] = 0
-        item["ip_id_distinct_count"] = 0
-        item["ip_id_monotonic_transitions"] = 0
-        item["ip_id_transition_count"] = 0
-        item["ip_id_values_truncated"] = True
-        item["ip_ttl"] = None
-        item["transport_payload_packet_count"] = None
-        item["packet_evidence_complete"] = False
-        # Clear TCP counters when packet boundaries are uncertain.
-        tcp_flags = item.get("tcp_flags")
-        if isinstance(tcp_flags, dict):
-            tcp_flags = dict(tcp_flags)
-            item["tcp_flags"] = tcp_flags
-            for key in tuple(tcp_flags):
-                if f"tcp_flags.{key}" in _TCP_COUNTER_FIELDS:
-                    del tcp_flags[key]
-        if item.get("tcp_flags_observed"):
-            for field in _TCP_SESSION_COUNTER_FIELDS:
-                item[field] = 0
-            item["tcp_syn_only_observations"] = []
-            item["tcp_syn_only_observations_truncated"] = True
-            item["bidirectional"] = False
+        item["average_packet_size"] = _average_size(item["total_bytes"], remaining)
+        _clear_packet_telemetry(item)
+        # Only the boundary row was transformed. Validate it before freezing;
+        # count-only inputs to the quota helper are not sensor records.
+        if "sensor_id" in item:
+            FlowRecord.model_validate(item)
         retained.append(item)
         retained_packets += remaining
         remaining = 0
@@ -133,15 +135,54 @@ def limit_flow_records(
     }
 
 
+def _clear_packet_telemetry(item: dict[str, Any]) -> None:
+    # A sample is not necessarily a prefix, even if its count would fit.
+    for field in _PACKET_SAMPLES:
+        if field in item:
+            item[field] = None
+    item["packet_sizes"] = []
+    item["hop_limit_min"] = None
+    item["hop_limit_max"] = None
+    item["hop_limit_mode"] = None
+    item["hop_limit_distinct_count"] = 0
+    item["ip_id_observed_count"] = 0
+    item["ip_id_zero_count"] = 0
+    item["ip_id_distinct_count"] = 0
+    item["ip_id_monotonic_transitions"] = 0
+    item["ip_id_transition_count"] = 0
+    item["ip_id_values_truncated"] = True
+    item["ip_ttl"] = None
+    item["transport_payload_packet_count"] = None
+    item["packet_evidence_complete"] = False
+    item["icmp_error"] = False
+    item["bidirectional"] = False
+    # Derived ratios and connection counts are as uncertain as raw flags.
+    if isinstance(item.get("tcp_flags"), dict):
+        item["tcp_flags"] = {}
+    if item.get("tcp_flags_observed"):
+        # The schema requires numeric defaults, but they are not measurements.
+        # An observation array (even empty) would also require observed flags.
+        item["tcp_flags_observed"] = False
+        for field in _TCP_SESSION_COUNTER_FIELDS:
+            item[field] = 0
+        item["tcp_syn_only_observations"] = None
+        item["tcp_syn_only_observations_truncated"] = False
+
+
+def _average_size(total: int, count: int) -> float | None:
+    # FlowRecord bounds the optional average but not the byte total.
+    return total / count if total <= 65535 * count else None
+
+
 def _record_packets(record: dict[str, Any]) -> int:
-    value = record.get("packet_count", 1)
+    value: object = record.get("packet_count", 1)
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return 1
     return value
 
 
 def _record_bytes(record: dict[str, Any]) -> int:
-    value = record.get("total_bytes", 0)
+    value: object = record.get("total_bytes", 0)
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return 0
     return value

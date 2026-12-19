@@ -79,8 +79,9 @@ func (g *CaptureGroup) Run(ctx context.Context) error {
 		remaining[result.kind]--
 		if result.err != nil && !errors.Is(result.err, context.Canceled) {
 			failures = append(failures, result.err)
+			// Final batches are produced while the foreground sources join.
+			// Keep the writer alive until every such producer has returned.
 			cancelForeground()
-			cancelBackground()
 		}
 	}
 	for remaining[foregroundRuntime] > 0 {
@@ -103,7 +104,10 @@ func (g *CaptureGroup) Run(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-func (g *CaptureGroup) Snapshot() CaptureSnapshot { return g.snapshotWithReadiness(&readinessBudget{}) }
+func (g *CaptureGroup) Snapshot() CaptureSnapshot { return g.snapshotAfter(CaptureCompletion{}) }
+func (g *CaptureGroup) snapshotAfter(after CaptureCompletion) CaptureSnapshot {
+	return completionPage(g.snapshotWithReadiness(&readinessBudget{}), after)
+}
 func (g *CaptureGroup) snapshotWithReadiness(budget *readinessBudget) CaptureSnapshot {
 	g.mu.RLock()
 	life := g.lifetime

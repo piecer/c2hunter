@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
+from collections import OrderedDict
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
@@ -37,6 +38,7 @@ from ._capture_policy import (
     _pcap_export_admission_matches,
     _pcap_export_snapshot,
 )
+from ._job_lifecycle import terminal_metadata
 from .capture_source import CaptureSource
 from .pcap_attack_guidance_schema import project_job_guidance, validate_job_guidance
 from .pcap_export_store import RepositoryQueueStore
@@ -74,6 +76,7 @@ from .pcap_posting_index_queue import (
     PostingSourceKind,
     is_posting_source_kind,
 )
+from .snapshot_dispatch import index_memory
 
 
 class MemoryJobStorage:
@@ -89,6 +92,8 @@ class MemoryJobStorage:
         self._baseline_scopes = {}
         self._baseline_operations = {}
         self.jobs: dict[str, dict[str, Any]] = {}
+        self._pending_dispatch: OrderedDict[str, None] = OrderedDict()
+        self._capture_delivery: dict[str, dict[str, dict[str, Any]]] = {}
         self.idempotency_keys: dict[str, str] = {}
         self.candidates: dict[str, list[dict[str, Any]]] = {}
         self.ai_runs: dict[str, dict[str, Any]] = {}
@@ -367,9 +372,11 @@ class MemoryJobStorage:
                 return deepcopy(self.jobs[existing_id]), False
             if before_create is not None:
                 before_create()
-            self.jobs[job["id"]] = deepcopy(job)
+            stored, result = deepcopy(job), deepcopy(job)
+            index_memory(self._pending_dispatch, stored)
+            self.jobs[job["id"]] = stored
             self.idempotency_keys[job["idempotency_key"]] = job["id"]
-            return deepcopy(job), True
+            return result, True
 
     def save_job(self, job: dict[str, Any]) -> dict[str, Any]:
         validate_job_guidance(job)
@@ -380,8 +387,11 @@ class MemoryJobStorage:
                 stored["flow_records"] = deepcopy(existing.get("flow_records", []))
             if "payload_signatures" not in stored and existing is not None:
                 stored["payload_signatures"] = deepcopy(existing.get("payload_signatures", []))
+            # Finish both copies before making the replacement visible to the caller's ledger.
+            result = deepcopy(job)
+            index_memory(self._pending_dispatch, stored)
             self.jobs[job["id"]] = stored
-            return deepcopy(job)
+            return result
 
     def save_job_metadata(self, job: dict[str, Any]) -> dict[str, Any]:
         validate_job_guidance(job)
@@ -400,7 +410,7 @@ class MemoryJobStorage:
             current = self.jobs.get(str(job["id"]))
             if current is None or current.get("status") in _JOB_TERMINAL_STATUSES:
                 return False
-            stored = deepcopy(job)
+            stored = deepcopy(terminal_metadata(job, current))
             stored["flow_records"] = deepcopy(current.get("flow_records", []))
             stored["payload_signatures"] = deepcopy(current.get("payload_signatures", []))
             self.jobs[str(job["id"])] = stored
@@ -692,19 +702,23 @@ class MemoryJobStorage:
                 if export.get("job_id") == job_id
             ]:
                 lifecycle_jobs.pop(export_id, None)
-            live_segment_ids = [
-                segment_id
-                for segment_id, segment in self.sensor_pcaps.items()
-                if segment.get("analysis_job_id") == job_id
-            ]
-            for segment_id in live_segment_ids:
-                self.sensor_pcaps.pop(segment_id, None)
-                self.sensor_pcap_content.pop(segment_id, None)
-                self.live_segment_index_tasks.pop(segment_id, None)
-                self.capture_source_versions.pop(f"LIVE_SEGMENT:{segment_id}", None)
-                self._delete_posting_indexes_for_source("LIVE_SEGMENT", segment_id)
-                self.delete_structural_indexes_for_source(segment_id, source_kind="LIVE_SEGMENT")
+            self._delete_live_sources_locked(job_id)
             return True
+
+    def _delete_live_sources_locked(self, job_id: str) -> None:
+        self._capture_delivery.pop(job_id, None)
+        live_segment_ids = [
+            segment_id
+            for segment_id, segment in self.sensor_pcaps.items()
+            if segment.get("analysis_job_id") == job_id
+        ]
+        for segment_id in live_segment_ids:
+            self.sensor_pcaps.pop(segment_id, None)
+            self.sensor_pcap_content.pop(segment_id, None)
+            self.live_segment_index_tasks.pop(segment_id, None)
+            self.capture_source_versions.pop(f"LIVE_SEGMENT:{segment_id}", None)
+            self._delete_posting_indexes_for_source("LIVE_SEGMENT", segment_id)
+            self.delete_structural_indexes_for_source(segment_id, source_kind="LIVE_SEGMENT")
 
     def delete_retained_source(self, job_id: str) -> bool:
         """Retention seam: metadata/index deletion shares the canonical job transaction."""

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
+from ._capture_delivery_rows import delivery_kind
 from ._postgres_posting_rows import PostgresPostingRows
 from ._postgres_session import _AI_TERMINAL_STATUSES, PostgresBlobKeys, PostgresSession, logger
 
@@ -58,7 +59,6 @@ class PostgresJobDeletion(PostgresSession, PostgresBlobKeys, PostgresPostingRows
                 live_segment_rows = [
                     (str(item[0]), str(item[1]) if item[1] else None) for item in cursor.fetchall()
                 ]
-            if job_data.get("mode") == "LIVE":
                 cleanup_objects = [
                     (f"job-delete:{job_id}:sensor-pcap:{segment_id}", object_key)
                     for segment_id, object_key in live_segment_rows
@@ -196,6 +196,7 @@ class PostgresJobDeletion(PostgresSession, PostgresBlobKeys, PostgresPostingRows
                     (segment_ids,),
                 )
             cursor.execute("DELETE FROM job_idempotency WHERE job_id=%s", (job_id,))
+            cursor.execute("DELETE FROM controller_objects WHERE kind=%s", (delivery_kind(job_id),))
             cursor.execute("DELETE FROM controller_objects WHERE kind='job' AND id=%s", (job_id,))
             self._audit("job-delete", job_id, {"id": job_id})
             self.connection.commit()

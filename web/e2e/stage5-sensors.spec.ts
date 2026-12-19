@@ -190,6 +190,30 @@ for (const width of [1280, 390]) {
     await info.attach('owner-pending-conflict-recovery', { body: JSON.stringify({ puts, expectedHTTPConsole: errors }), contentType: 'application/json' });
   });
 
+  test(`LIVE direction selection sends only the chosen label ${width}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const { writes, errors } = await install(page);
+    await page.goto('/analyses/new');
+    await page.getByLabel('Analysis name', { exact: true }).fill('Direction selection');
+    await page.getByRole('button', { name: 'Choose sensors', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Choose sensors', exact: true });
+    await dialog.getByRole('checkbox').first().check();
+    await dialog.getByRole('button', { name: 'Done choosing sensors', exact: true }).click();
+    await page.locator('summary').filter({ hasText: 'Advanced options' }).click();
+    const group = page.getByRole('group', { name: 'Directions', exact: true });
+    await expect(group.getByRole('checkbox', { checked: true })).toHaveCount(4);
+    for (const name of ['INBOUND', 'OUTBOUND', 'UNKNOWN']) {
+      await group.getByRole('checkbox', { name, exact: true }).uncheck();
+    }
+    await expect(group.getByRole('checkbox', { name: 'BIDIRECTIONAL', exact: true })).toBeChecked();
+    await measure(page, width);
+    await page.getByRole('button', { name: 'Start analysis', exact: true }).click();
+    await expect(page.getByText('Synthetic stop', { exact: true })).toBeVisible();
+    expect(writes).toHaveLength(1);
+    expect(writes[0].body).toMatchObject({ mode: 'LIVE', capture: { directions: ['BIDIRECTIONAL'] } });
+    expect(errors).toEqual(['Failed to load resource: the server responded with a status of 422 (Unprocessable Entity)']);
+  });
+
   for (const module of ['network_anomaly', 'ddos_attack']) test(`Cross-page selection retains first-fold warnings ${module} ${width}`, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 900 });
     const { writes, errors } = await install(page);
@@ -222,6 +246,10 @@ for (const width of [1280, 390]) {
     await page.getByRole('button', { name: 'Start analysis', exact: true }).click();
     await expect(page.getByText('Synthetic stop', { exact: true })).toBeVisible();
     expect(writes[0].body.sensor_ids).toEqual(selected);
+    expect(writes[0].body).toMatchObject({
+      mode: 'LIVE',
+      capture: { directions: expect.arrayContaining(['INBOUND', 'OUTBOUND', 'BIDIRECTIONAL', 'UNKNOWN']) },
+    });
     expect(errors).toEqual(['Failed to load resource: the server responded with a status of 422 (Unprocessable Entity)']);
     await info.attach('selection-payload-first-fold', { body: JSON.stringify({ samples, bounds, selected, writes, expectedHTTPConsole: errors, provenance: sensorProducer.provenance }), contentType: 'application/json' });
   });

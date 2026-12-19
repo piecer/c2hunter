@@ -35,36 +35,48 @@ def test_memory_copy_and_audit_errors_do_not_publish(stage, monkeypatch):
     candidates = [{"id": "new", "score": 90}]
     audits = copy.deepcopy(repository.audit_events)
     fault = RuntimeError("memory staged copy failure: " + stage)
-    real = copy.deepcopy
+    module = importlib.import_module("c2hunter_controller.repositories")
+    merge = module.terminal_metadata
+    merged = None
+    saved_candidates = None
+    stages = ["job", "candidates", "audit_job", "audit_candidates"]
+    observed = []
     fired = []
 
-    def injected(value):
-        is_job = value is target
-        is_candidates = value is candidates
-        is_audit_job = (
-            isinstance(value, dict)
-            and value.get("status") == "COMPLETED"
-            and "flow_records" not in value
-        )
-        is_audit_candidates = (
-            isinstance(value, list) and value == candidates and value is not candidates
-        )
-        if dict(
-            job=is_job,
-            candidates=is_candidates,
-            audit_job=is_audit_job,
-            audit_candidates=is_audit_candidates,
-        )[stage]:
-            fired.append(stage)
-            raise fault
-        return real(value)
+    def track_metadata(job, current):
+        nonlocal merged
+        merged = merge(job, current)
+        return merged
 
-    module = importlib.import_module("c2hunter_controller.repositories")
+    def injected(value):
+        nonlocal saved_candidates
+        # The initial merge and its audit have equal data but distinct identities.
+        if merged is not None and value is merged:
+            site = "job"
+        elif value is candidates:
+            site = "candidates"
+        elif merged is not None and value == merged:
+            site = "audit_job"
+        elif saved_candidates is not None and value is saved_candidates:
+            site = "audit_candidates"
+        else:
+            return copy.deepcopy(value)
+        observed.append(site)
+        if site == stage:
+            fired.append(site)
+            raise fault
+        result = copy.deepcopy(value)
+        if site == "candidates":
+            saved_candidates = result
+        return result
+
     with monkeypatch.context() as scoped:
+        scoped.setattr(module, "terminal_metadata", track_metadata)
         scoped.setattr(module, "deepcopy", injected)
         with pytest.raises(RuntimeError) as caught:
             repository.complete_job_with_candidates(target, candidates)
     assert caught.value is fault
+    assert observed == stages[: stages.index(stage) + 1]
     assert fired == [stage]
     assert repository.get_job("job") == original
     assert repository.get_candidates("job") == [{"id": "old", "score": 40}]
@@ -74,6 +86,12 @@ def test_memory_copy_and_audit_errors_do_not_publish(stage, monkeypatch):
             pool.submit(repository.complete_job_with_candidates, target, candidates).result(3)
             is True
         )
+    assert repository.get_job("job") == target
+    assert repository.get_candidates("job") == candidates
+    assert [event["data"] for event in repository.audit_events[len(audits) :]] == [
+        merged,
+        candidates,
+    ]
 
 
 def snapshot(path):

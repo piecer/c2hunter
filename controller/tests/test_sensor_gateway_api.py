@@ -558,7 +558,17 @@ def test_sensor_configuration_exposes_active_analysis_pcap_jobs() -> None:
     ]
 
 
-def test_capture_limit_completion_moves_live_job_to_uploading() -> None:
+@pytest.mark.parametrize(
+    ("received", "expected_end"),
+    [
+        ("2026-08-07T12:00:00+00:00", "2026-08-07T12:00:00+00:00"),
+        ("2026-08-08T00:00:01+00:00", "2026-08-08T00:00:00+00:00"),
+    ],
+)
+def test_capture_limit_completion_moves_live_job_to_uploading(
+    monkeypatch: pytest.MonkeyPatch, received: str, expected_end: str
+) -> None:
+    monkeypatch.setattr("c2hunter_controller.app._now", lambda: datetime.fromisoformat(received))
     api, repo = api_and_repo()
     sensor_id, token = enroll_and_claim(api)
     requested_end = "2026-08-08T00:00:00+00:00"
@@ -578,7 +588,7 @@ def test_capture_limit_completion_moves_live_job_to_uploading() -> None:
         f"/api/v1/sensors/{sensor_id}/heartbeat",
         headers={"X-Sensor-Token": token},
         json={
-            "reported_at": datetime.now(UTC).isoformat(),
+            "reported_at": "2026-08-07T11:59:59+00:00",
             "status": "ONLINE",
             "cpu_percent": 0,
             "memory_percent": 0,
@@ -599,7 +609,7 @@ def test_capture_limit_completion_moves_live_job_to_uploading() -> None:
     assert job["status"] == "UPLOADING"
     assert job["capture"]["requested_end_time"] == requested_end
     assert job["capture_completions"][sensor_id]["stop_reason"] == "MAX_PACKETS"
-    assert job["end_time"] != requested_end
+    assert job["end_time"] == job["capture_stopped_at"] == expected_end
 
 
 def test_sensor_pcap_upload_is_linked_to_assigned_analysis_job() -> None:

@@ -5,8 +5,9 @@ import json
 from collections.abc import Iterator
 from datetime import datetime
 from ipaddress import ip_address, ip_network
-from operator import itemgetter
 from typing import Any, NamedTuple, TypedDict, Unpack
+
+from ._capture_time import flow_timestamp_key, instant
 
 _FLOW_ID_FIELDS = (
     "sensor_id",
@@ -217,6 +218,18 @@ def _matching_flows(
         yield stamp, identifier, record, roles
 
 
+def _time_order(stamp: str) -> tuple[int, datetime, int, str]:
+    # Never compare a naive legacy timestamp to an aware instant. Keep missing
+    # and malformed values displayable without fabricating their time zone.
+    if not stamp:
+        return 0, datetime.min, 0, ""
+    try:
+        at, tail = instant(stamp)
+    except ValueError:
+        return 3, datetime.min, 0, stamp
+    return (1 if at.tzinfo is not None else 2), at, tail, ""
+
+
 def _review_rows(
     job: dict[str, Any],
     labels: list[dict[str, Any]] | None,
@@ -230,7 +243,7 @@ def _review_rows(
     matches = _matching_flows(job, includes, excludes)
     total = None
     if window is not None:
-        ordered = sorted(matches, key=itemgetter(0, 1))
+        ordered = sorted(matches, key=lambda row: (_time_order(row[0]), row[1]))
         total = len(ordered)
         matches = iter(ordered[window])
     items = [
@@ -240,7 +253,7 @@ def _review_rows(
     if total is None:
         # Label and guidance callers need every row. Sort the final list itself
         # rather than retaining a second list of all the intermediate matches.
-        items.sort(key=lambda item: (str(item.get("timestamp", "")), item["flow_id"]))
+        items.sort(key=lambda item: (_time_order(str(item.get("timestamp", ""))), item["flow_id"]))
         total = len(items)
     return items, total
 
@@ -460,7 +473,7 @@ def _canonical_timestamp(value: Any) -> Any:
         return value.isoformat()
     if isinstance(value, str):
         try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00")).isoformat()
+            return flow_timestamp_key(value.replace("Z", "+00:00"))
         except ValueError:
             return value
     return value

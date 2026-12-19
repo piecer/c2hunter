@@ -9,6 +9,50 @@ from .api_errors import ApiError
 from .capture_limits import allocate_sensor_limit
 from .schemas import AnalysisJobCreate
 
+LIVE_CAPTURE_DELIVERY_WARNING = (
+    "LIVE_CAPTURE_DELIVERY_UNCONFIRMED: "
+    "Sensor 전달 완료 증거가 없어 수집 완결성을 확인할 수 없습니다."
+)
+LIVE_CAPTURE_PARTIAL_WARNING = (
+    "LIVE_CAPTURE_DELIVERY_PARTIAL: 수집 범위 일부가 빠졌거나 전달 검증을 완료하지 못했습니다."
+)
+
+
+def attach_live_capture_delivery(
+    job: dict[str, Any], delivery: dict[str, Any] | None = None
+) -> None:
+    """Qualify a fresh LIVE snapshot without inventing legacy delivery evidence."""
+    if job.get("mode") != "LIVE":
+        return
+    if delivery is not None and delivery.get("revision") is not None:
+        job["capture_delivery"] = delivery
+        if delivery["status"] != "COMPLETE":
+            job["capture_incomplete"] = True
+            attach_delivery_warning(job)
+        return
+    if delivery is not None:
+        job["capture_sensor_coverage"] = delivery["sensors"]
+    job["capture_delivery"] = {
+        "version": "capture-delivery-v1",
+        "scope": "FLOW_DATASET",
+        "status": "UNCONFIRMED",
+        "reason": "TERMINAL_RECEIPT_UNAVAILABLE",
+        "dataset_id": delivery["dataset_id"] if delivery is not None else job["dataset_id"],
+    }
+    job["capture_incomplete"] = True
+    attach_delivery_warning(job)
+
+
+def attach_delivery_warning(job: dict[str, Any]) -> None:
+    """Retain this dataset warning without copying unrelated attempt warnings."""
+    status = job.get("capture_delivery", {}).get("status")
+    if status not in {"PARTIAL", "UNCONFIRMED"}:
+        return
+    warning = LIVE_CAPTURE_PARTIAL_WARNING if status == "PARTIAL" else LIVE_CAPTURE_DELIVERY_WARNING
+    warnings = job.setdefault("warnings", [])
+    if warning not in warnings:
+        warnings.append(warning)
+
 
 def capture_participant_sensor_ids(job: dict[str, Any]) -> set[str]:
     capture = job.get("capture", {})

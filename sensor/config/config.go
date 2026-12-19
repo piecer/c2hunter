@@ -34,6 +34,7 @@ type Config struct {
 	} `yaml:"controller"`
 	CaptureSources    []CaptureSource `yaml:"capture_sources"`
 	CaptureJobs       []CaptureJob    `yaml:"-"`
+	DesiredVersion    int64           `yaml:"-"`
 	InternalNetworks  []string        `yaml:"internal_networks"`
 	HeartbeatInterval time.Duration   `yaml:"-"`
 	FlowIdleTimeout   time.Duration   `yaml:"-"`
@@ -54,15 +55,27 @@ type CaptureSource struct {
 
 func (s CaptureSource) IsEnabled() bool { return s.Enabled == nil || *s.Enabled }
 
+// CaptureScope is a pair of allowlists indexed by direction.Direction and
+// packet.Protocol. Fixed values keep job comparison independent of wire order.
+// An absent scope (older controller) is distinct from an empty intersection.
+type CaptureScope struct {
+	Present    bool
+	Directions [4]bool
+	Protocols  [4]bool
+}
+
 type CaptureJob struct {
-	JobID       string
-	StartTime   time.Time
-	EndTime     time.Time
-	StorePCAP   bool
-	PacketQueue int
-	MaxPackets  int64
-	MaxBytes    int64
-	BPFFilter   string
+	CaptureID       string
+	DeliveryVersion string
+	Scope           CaptureScope
+	JobID           string
+	StartTime       time.Time
+	EndTime         time.Time
+	StorePCAP       bool
+	PacketQueue     int
+	MaxPackets      int64
+	MaxBytes        int64
+	BPFFilter       string
 }
 
 type AgentConfig struct {

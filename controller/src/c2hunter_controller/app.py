@@ -951,7 +951,7 @@ def create_app(
     )
     job_creation, job_reanalysis = analysis_jobs_routers(
         allowlist_snapshot=dispatch.allowlist,
-        begin_live_capture=dispatch.begin_capture,
+        begin_live_capture=dispatch.admitted_capture,
         config=config,
         default_detector_weights=dispatch.default_weights,
         enqueue_analysis=dispatch.enqueue,
@@ -963,7 +963,7 @@ def create_app(
         machine=machine,
         payload_signature_snapshot=dispatch.signatures,
         repo=repo,
-        reserve_analysis=publication.reserve,
+        reserve_analysis=lambda job: publication.reserve(dispatch.prepare_admission(job)),
         work_queue=work_queue,
         job_projector=_job_projector,
         clock=_now,

@@ -112,11 +112,51 @@ polling하고 heartbeat 및 batch/segment 업로드로 관측 상태와 결과�
 
 ### 3.3 Ingestion (`controller/.../storage.py`)
 
-- Sensor 인증과 Flow batch 요청 validation 뒤 `FlowStore.ingest_batch()`로 전달한다.
+- Sensor 인증 후 구형 Flow batch는 기존 검증을 거쳐 `FlowStore.ingest_batch()`로 전달한다.
 - ClickHouse 경로는 `(sensor_id,batch_id)`를 `flow_batch_ledger`에서 조회하고,
   새 batch의 `flow_records`를 JSONEachRow로 insert한 뒤 ledger를 기록한다.
   PostgreSQL의 원자적 ingest claim이나 두 ClickHouse insert의 단일 transaction은 아니다.
 - 성공 응답으로 ACK하며 sensor 재전송 시 기존 ledger의 record count를 반환한다.
+- records insert 뒤 ledger 저장/응답이 실패해 같은 batch를 재전송하면 물리 row가
+  중복될 수 있다. snapshot은 `(sensor_id,timestamp,batch_id,record_index,data)`의
+  정확한 중복만 제거하여 background merge 전후에도 동일한 재전송을 한 번 반영한다.
+  서로 다른 batch/index의 같은 내용은 별도 관측으로 보존한다. DISTINCT 한도 초과는
+  부분 성공 대신 오류로 종료한다. 이 처리는 누락 batch 검출이나 conflicting retry의
+  영구 증거 보존, terminal receipt 또는 capture completeness를 보장하지 않는다.
+- 시간창 조회는 시작과 끝을 모두 포함한다. ClickHouse에서 두 경계는 저장 컬럼과 같은
+  `DateTime64(6, 'UTC')` 정밀도로 해석해 밀리초 단위 절삭으로 인한 누락을 피한다.
+- 별도 내부 `put_delivery`/`read_delivery`는 센서와 `delivery/v1/` 물리 키로 배치를
+  구분한다. Memory는 불변 행을 분리 보관하고 ClickHouse는 기존 `flow_records`에
+  저장하되 일반 시간창에서 이 키를 제외한다. ledger의 건수만으로 일치를 판정하지 않는다.
+  중간에 일부만 저장된 경우 기존 인덱스의 내용이 원본과 모두 같을 때만 빠진 행을 보충한다.
+  조회는 순서·건수·바이트 수·해시·센서를 확인하며, 부재와 불일치 및 조회 오류를 구분한다.
+  응답이 선언된 길이보다 일찍 끊긴 경우는 전송 오류로, 끝까지 받은 잘못된 행이나
+  읽기 한도까지 개행이 없는 행은 무결성 오류로 처리한다. 어느 쪽도 복구 쓰기를 시작하지 않는다.
+- 내부 `CaptureDeliveryStore`는 작업과 센서 설정에 연결한 스트림별로 배치 순번을
+  예약한다. 원본 레코드는 FlowStore에만 쓰고, 작업 저장소에는 원문·정규화 해시와
+  저장 키, 건수, 크기, 상태를 비공개로 둔다. FlowStore 입출력은 작업 저장소의 잠금 밖에서
+  수행한다. 정확한 재조회 뒤 작업 상태와 예약 버전을 다시 확인하며, 새 `VERIFIED` 상태는
+  커밋 뒤 다시 읽는다. 같은 순번으로 다른 내용이 오면 최초 예약을 보존하고 충돌을 기록한다.
+  두 저장소는 하나의 트랜잭션이 아니다. 응답이 유실되면 같은 원문으로 재시도한다.
+- `declare_end`는 발신자가 선언한 마지막 순번을 저장한다. 이미 예약된 순번을 배제하는 선언,
+  다른 종료 순번의 재선언, 선언 범위를 벗어난 배치는 충돌로 기록하며 최초 할당을 바꾸지 않는다.
+  `census`는 한 번에 최대 128개씩 읽고 각 페이지와 반환 전에 작업 상태·종료 시각·버전을
+  확인한다. `RESERVED`는 도착했지만 아직 검증되지 않은 배치다. 선언이 없으면 미도착 건수는
+  알 수 없다. 선언 범위의 검증은 전체 캡처의 완결성이나 현재 FlowStore 데이터의 재검증이
+  아니다. 협상한 센서는 같은 인증 경로에서 `open`으로 시작한 스트림에만 배치를 보낸다.
+  `end`가 배치보다 먼저 도착할 수 있으며 `end`에 대한 응답은 종료 선언의 수신 확인일 뿐이다.
+- 센서는 같은 프로세스에서 동일한 센서·캡처 ID와 한도를 유지하는 동안 인터페이스 교체나 설정
+  재적용 후에도 사용한 패킷·바이트를 이어서 센다. 마지막 배치 생성 실패도 사용량을 돌려주지
+  않으며, `ERROR`를 정상 한도 도달로 통지하지 않는다. 할당 제거가 확정되면 사용량을 해제한다.
+  로컬 `capture.duration_seconds`는 리더별로 필터 적용 전 첫 수집 구간 내 패킷부터 적용한다.
+  이 제한이 요청 종료보다 빠르면 센서의 `DURATION`을 v1에서는 `CANCELLED`로 보내며, 요청 구간
+  전체가 관측됐다고 간주하지 않는다. 한 인터페이스가 먼저 종료되면 남은 리더만으로 전체 설정
+  갱신을 확정하지 않고, 기존 사용량을 보존하는 교체 경로를 사용한다.
+- 빈 작업 목록을 받은 시점에 이미 만료된 작업은 읽기 완료를 별도로 확인한다. 아직 만료되지
+  않은 작업은 등록 응답이 늦어져도 취소로 처리한다. 취소 전에 큐로 인계된 패킷은 보존하고,
+  그 이후에 인계된 패킷은 시각이 과거라도 취소 작업에 넣지 않는다. 취소 전에 이미 인계된
+  리더의 입출력 오류와 최종 저장 실패는 `ERROR`로 보고한다. 취소 이후의 읽기 오류는 이미
+  취소된 작업의 종료 사유를 바꾸지 않는다.
 - 일반 C2 분석은 저장된 Flow snapshot을 사용한다. 별도 packet dedup helper가 있지만
   이 ingestion/Controller/worker 경로에서 packet-level canonical dedup을 수행하지 않는다.
 
@@ -174,16 +214,24 @@ Redis는 시스템 기록의 권위 저장소가 아니다. 작업 상태는 Pos
 3. 상태: `CREATED → WAITING_FOR_SENSOR → CAPTURING`.
 4. 선택 센서의 agent-config polling 응답에 해당 작업의 `capture_jobs`를 제공한다.
 5. 센서는 종료 조건 중 최초 충족까지 캡처하고 Flow batch/선택적 PCAP을 업로드한다.
-6. 상태: `UPLOADING → INGESTING`; ingestion watermark가 완료되면 `ANALYZING`.
-7. Controller는 payload가 아닌 job ID만 queue에 넣고, Worker가 PostgreSQL에서 해당 job의 immutable flow payload와 versioned signature snapshot을 한 번 로드해 detector와 scoring을 실행하고 후보/evidence를 저장한다.
-8. 전 센서 성공은 `COMPLETED`, 일부 실패지만 분석 가능하면 `PARTIALLY_COMPLETED`, 분석 불능은 `FAILED`.
+6. 종료 시 `UPLOADING`으로 전환한다. `end_time + flow_ingestion_grace_seconds`부터 배치 검증과 종료 선언을 확인한다. 협상했지만 아직 덜 받은 경우에만 최대 10초의 추가 전달 시간을 준다. 기한은 재시도 때 연장하지 않는다. 이후 첫 처리 주기에 수신 범위를 닫고 FlowStore를 다시 읽어 `INGESTING → ANALYZING`으로 진행한다. 이 기한은 DB 작업과 분석까지 포함한 응답시간 보장이 아니다.
+7. Controller는 LIVE 스냅샷 확정 또는 비동기 재분석 접수와 같은 트랜잭션에 전송 대기 상태를 기록한다. 커밋 후 Redis에는 job ID와 중복 방지·시도 확인용 식별자만 보낸다. 전송을 확인하지 못하면 다음 처리 주기나 같은 요청의 재시도 때 저장된 작업을 같은 메시지 ID로 다시 보낸다. Worker는 PostgreSQL에서 불변 flow와 signature 스냅샷을 로드해 분석한다. 로컬 메모리 큐는 작업 본문도 전달한다.
+8. Worker 분석 성공은 `COMPLETED`, 분석 실패는 `FAILED`로 저장한다. 분석 성공은 전 센서의 수집·전달 완료를 뜻하지 않는다.
 9. 모든 전환 시각·행위자·이유를 audit/state transition에 기록한다.
 
-취소는 terminal state에 대한 멱등 명령이다. Controller는 pending/capturing 센서에 cancel을 전달하고 worker cooperative cancellation 후 `CANCELLED`로 수렴시킨다.
+새 LIVE FlowStore snapshot은 `capture_delivery`(version `capture-delivery-v1`, scope `FLOW_DATASET`, 실제 `dataset_id`)를 고정한다. 구형 센서만 있는 경우 `UNCONFIRMED`와 `TERMINAL_RECEIPT_UNAVAILABLE`을 유지하고 센서별 불확실성은 `capture_sensor_coverage`에서 확인한다. 협상한 경우 `capture_delivery.sensors`에 센서·인터페이스·부팅·스트림별 선언과 검증 집계를 기록한다. 확인된 누락·충돌·유실·시간창 부족은 `PARTIAL`, 계측 공백이나 누락된 종료 선언은 `UNCONFIRMED`다. 모든 참여자의 설정된 인터페이스, 관측 구간, 종료 선언, 순번별 저장 및 재조회, 손실 계측이 일치할 때만 `COMPLETE`가 가능하다. 불완전한 캡처는 `capture_incomplete=true`와 경고를 함께 제공하며 network/DDoS 보고서에 `PARTIAL_CAPTURE`를 적용한다. inline/PCAP/HISTORICAL은 LIVE 수집 판정 대상이 아니며 PCAP 파일의 전달 완료도 이 판정에 포함되지 않는다.
+
+일반 재분석은 저장된 원본과 불확실성을 그대로 사용한다. 원본 데이터셋 확정 후 같은 스트림에서 추가 검증된 레코드는 별도 집계한다. `refresh_live_delivery`를 명시한 재분석만 새 데이터셋을 만들며 구형 센서의 기존 기여분은 다시 조회하지 않는다. 원본을 소급 변경하지 않는다. 창을 걸치는 구형 집계는 중첩 사실을 표시하고 창 안의 정확한 수치로 계산하거나 시간 비율로 배분하지 않는다.
+
+시간 경계는 두 단계에서 다르게 적용한다. Go 센서는 패킷 시각이 시작 이상, 종료 미만인 경우에만 그 작업에 포함한다. 종료 시각과 같은 패킷은 다음 창에 속할 수 있다. Controller는 이미 저장된 집계의 시작과 마지막 관측(`timestamp + duration_seconds`)이 각각 요청 창의 양 끝과 같아도 허용한다. 이 저장 행 판정은 구형 생산자와 호환하기 위한 것이며 센서에 종료 시각의 패킷을 추가로 수집하라고 지시하지 않는다.
+
+취소된 작업의 재취소는 멱등이며, 이미 완료되거나 실패한 작업에 대한 취소는 409다. 센서는 다음 설정 조회에서 더 이상 할당되지 않은 작업을 제외한다. `CANCELLED`는 작업 저장소의 판정이며 모든 센서와 worker가 즉시 종료됐다는 확인은 아니다.
 
 ### 4.3 과거 데이터 재분석
 
-기존 capture dataset/time range를 참조해 새 analysis run을 만든다. 원 Flow/PCAP은 복제하지 않고 profile/threshold/allowlist snapshot은 새로 고정한다. 원본 보관 만료로 불완전하면 요청 검증 또는 결과 warning으로 명시한다.
+`HISTORICAL`은 센서와 시간창을 기준으로 일반 FlowStore 레코드를 선택한다. 협상된 LIVE 배치는 작업마다 다른 필터와 집계 경계를 가질 수 있어 이 조회에서 제외한다. 같은 패킷이 여러 작업에 포함될 수 있으므로 이들을 합쳐 과거 트래픽으로 세지 않는다. 해당 시간창에 협상된 배치만 있으면 `HISTORICAL` 결과는 비어 있을 수 있다.
+
+특정 LIVE 작업의 데이터를 다시 분석하려면 해당 작업의 `reanalyze`를 사용한다. 기본 요청은 확정된 `dataset_id`와 당시 수집 근거를 재사용하고, 새 작업에 분석 조건과 분석할 행을 저장한다. 지연 배치를 반영하려면 4.2절의 명시적 갱신을 사용한다.
 
 ### 4.4 필터 기반 PCAP export
 

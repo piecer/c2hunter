@@ -2074,6 +2074,7 @@ class ReanalysisTrafficSelection(BaseModel):
 
 class ReanalysisRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    refresh_live_delivery: bool = Field(default=False, strict=True)
     # Omission inherits; explicit null clears the selected endpoint scope.
     target_ip: str | None = Field(default=None, min_length=1, max_length=45, strict=True)
 

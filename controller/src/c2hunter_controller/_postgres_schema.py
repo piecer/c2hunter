@@ -481,6 +481,10 @@ class PostgresSchemaMixin:
                 CREATE INDEX IF NOT EXISTS controller_objects_active_live_jobs
                   ON controller_objects ((data->>'status'))
                   WHERE kind='job' AND data->>'mode'='LIVE';
+                CREATE INDEX IF NOT EXISTS controller_objects_pending_dispatch
+                  ON controller_objects(id) WHERE kind='job' AND data->>'status'='ANALYZING'
+                  AND data->>'mode' IN ('LIVE','REANALYSIS')
+                  AND data->'processing'->>'phase'='ANALYSIS_ENQUEUE_PENDING';
                 CREATE INDEX IF NOT EXISTS controller_objects_sensor_pcap_job_uploaded_id
                   ON controller_objects (
                     (data->>'analysis_job_id'),(data->>'uploaded_at'),id

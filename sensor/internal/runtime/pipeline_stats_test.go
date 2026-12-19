@@ -2,12 +2,14 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"c2hunter/sensor/internal/capture"
+	"c2hunter/sensor/internal/flowbatch"
 	"c2hunter/sensor/internal/packet"
 )
 
@@ -72,3 +74,57 @@ func (s *countingDropSource) Next(ctx context.Context) (packet.Packet, error) {
 
 func (s *countingDropSource) Close() error           { return nil }
 func (s *countingDropSource) DroppedPackets() uint64 { return 3 }
+
+func TestPipelineReportsDecodeLossBeforeFirstFlush(t *testing.T) {
+	source := &recoverableReadinessReader{entered: make(chan struct{})}
+	p := readinessPipeline(t, func() (capture.Reader, error) { return source, nil })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := p.Run(ctx); err != nil {
+			t.Errorf("capture: %v", err)
+		}
+	}()
+	defer func() { cancel(); awaitReadiness(t, done) }()
+	awaitReadiness(t, source.entered)
+	for range 2 {
+		snap := p.Snapshot()
+		if snap.ReceivedPackets != 0 || snap.DecodeErrors != 1 || snap.DroppedPackets != 1 ||
+			len(snap.Interfaces) != 1 || snap.Interfaces[0].DroppedPackets != 1 {
+			t.Fatalf("loss before first flush: %+v", snap)
+		}
+	}
+}
+
+func TestPipelineReportsFinalSourceLossAfterEncodingFailure(t *testing.T) {
+	source := &countingDropSource{}
+	p := readinessPipeline(t, func() (capture.Reader, error) { return source, nil })
+	p.cfg.IdleTimeout = time.Minute
+	failure := errors.New("final batch encoding failed")
+	p.encodeBatch = func(flowbatch.Batch) ([]byte, error) { return nil, failure }
+	if err := p.Run(context.Background()); !errors.Is(err, failure) {
+		t.Fatalf("expected encoding failure, got %v", err)
+	}
+	snap := p.Snapshot()
+	if snap.StopReason != capture.StopEndOfInput || snap.DroppedPackets != 3 ||
+		len(snap.Interfaces) != 1 || snap.Interfaces[0].DroppedPackets != 3 {
+		t.Fatalf("final source loss after encoding failure: %+v", snap)
+	}
+}
+
+func TestPipelineIncludesInvalidWireLengthInInterfaceDecodeLoss(t *testing.T) {
+	pkt := testPacket(time.Unix(100, 0).UTC(), "x")
+	pkt.WireLength = -1
+	p := readinessPipeline(t, func() (capture.Reader, error) {
+		return &packetSourceStub{packets: []packet.Packet{pkt}}, nil
+	})
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	snap := p.Snapshot()
+	if snap.ReceivedPackets != 0 || snap.DecodeErrors != 1 || snap.DroppedPackets != 1 ||
+		len(snap.Interfaces) != 1 || snap.Interfaces[0].DecodeErrors != 1 || snap.Interfaces[0].DroppedPackets != 1 {
+		t.Fatalf("invalid wire length: %+v", snap)
+	}
+}

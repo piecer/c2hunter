@@ -238,6 +238,30 @@ Flow batch의 `tcp_flags`는 FIN/SYN/RST/ACK 등의 uint64 count와 `rst_ratio`,
 `syn_ack_ratio`의 finite non-negative floating-point 값을 구분해 보존한다. Count field의 fractional
 값은 validation error로 거부한다.
 
+#### LIVE 전송 확인 (선택 협상)
+
+센서는 `agent-config`에서 `X-C2Hunter-Delivery: flow-batch-custody-v1`을 보낸다.
+서버가 작업별 `capture_id`와 `delivery_version`을 돌려준 경우에만 이 규약을 사용한다.
+협상 응답의 `capture_scopes`는 `capture_id`별로 `directions`와 `protocols` 허용 목록을 제공한다.
+작업 요청의 빈 선택은 전체를 의미하지만, 센서에 전달된 목록이 비어 있으면 해당 조건에 맞는 패킷이 없다.
+센서는 집계 전에 두 조건을 모두 확인하고 서버는 분석 범위를 확정할 때 다시 검사한다.
+협상 후 `open`이 오지 않아도 일반 시간창 데이터로 대신 채우지 않는다.
+모든 전송은 기존 인증을 거치는 `flow-batches` POST이며 제어 헤더와 배치 해시 헤더는 함께 보낼 수 없다.
+
+- `X-C2Hunter-Flow-Control: open`: `version`, `capture_id`, `boot_id`, `stream_epoch`, `interface`,
+  `config_version`, `started_at`을 보낸다. 세 ID는 소문자 UUID이며 시각은 UTC로 기록한다.
+- `X-C2Hunter-Flow-Wire-SHA256`: 전송한 JSON 원문 전체의 SHA-256 소문자 hex다.
+  `batch_id`와 `records` 외에 `delivery`에 버전, 세 ID와 1부터 시작하는 `sequence`를 보낸다.
+  202 응답은 `accepted` 또는 `duplicate` 하나만 참이며 `batch_id`, `record_count`,
+  `custody.version`, `custody.wire_sha256`이 모두 일치해야 한다. 응답이 없으면 동일한 원문으로 재전송한다.
+  서버의 정상 응답은 202다. Go 센서는 배치의 경우 다른 2xx라도 위 검증을 모두 통과한 ACK만
+  인정하며, `open`과 `end` 제어 응답은 202만 인정한다. 503 `DELIVERY_PENDING`은 저장 여부를
+  확인하지 못했다는 뜻이다. 409 `DELIVERY_CONFLICT`는 ACK가 아니며 작업 상태 변경도 포함한다.
+- `X-C2Hunter-Flow-Control: end`: 버전, 세 ID 외에 `final_sequence`(빈 스트림은 0), `ended_at`,
+  `stop_reason`, `kernel_drops`, `pcap_drops`, `queue_losses`, `spool_losses`를 보낸다.
+  확인할 수 없는 카운터는 `null`이다. 제어 본문은 4 KiB 이하이고 202는 선언 수신만 뜻한다.
+  충돌은 409, 형식·원문 해시 오류는 422, 본문 한도 초과는 413이다. 구형 요청에는 기존 ACK를 반환한다.
+
 #### Enrollment 토큰 생성 (예시)
 
 ```http
@@ -349,6 +373,12 @@ Content-Type: application/json
 
 시각은 실제 조사 구간으로 바꾸고 `end_time > start_time`을 유지한다.
 `capture`와 `analysis`는 별도 객체이며 알 수 없는 필드는 거부한다.
+LIVE의 `capture.directions`는 센서가 붙인 방향 이름을 그대로 비교한다. 예를 들어 인터페이스가
+`BIDIRECTIONAL`로 설정되면 위의 `OUTBOUND` 조건에는 맞지 않는다. `INBOUND`와 `OUTBOUND`를
+함께 골라도 `BIDIRECTIONAL`이나 `UNKNOWN`을 포함하지 않는다. 모든 방향을 허용하려면 네 값을
+모두 지정하거나 요청에서 `directions`를 생략한다. 방향과 프로토콜 조건은 동시에 적용된다.
+API에서 빈 방향 배열도 전체를 의미한다. Web의 LIVE 양식은 기본으로 네 방향을 모두 선택하고,
+사용자가 모두 해제하면 의도하지 않은 전체 수집을 막기 위해 제출을 차단한다.
 **응답**: `201`과 작업 객체를 반환한다. 일반 배포의 LIVE는 센서 capture를 시작하고,
 그 밖의 분석은 queue에 제출한다. `flow_records` 직접 입력은 기본적으로 test 환경에서만
 허용되며 비활성화 상태에서는 `409 INLINE_FLOWS_DISABLED`다.
@@ -462,6 +492,21 @@ worker 결과 게시 실패는 `INVALID_DDOS_RESULT`와 FAILED 상태이며 해�
 | `POST` | `/api/v1/analysis-jobs/{job_id}/cancel` | 200 | 작업 취소 |
 | `DELETE` | `/api/v1/analysis-jobs/{job_id}` | 204 | terminal 작업 삭제 |
 | `POST` | `/api/v1/analysis-jobs/{job_id}/reanalyze` | 201 | 재분석 (새 job 생성) |
+
+완료된 LIVE 작업 상세의 `capture_delivery`는 분석에 사용한 시점에 고정된다. `status`는
+`COMPLETE`, `PARTIAL`, `UNCONFIRMED` 중 하나로 분석 작업의 `status`와 구분한다.
+협상된 작업의 `late_delivery.refresh_available`이 참이면 `reanalyze`에 새 `idempotency_key`와
+`refresh_live_delivery: true`를 보내 새 데이터셋으로 재분석할 수 있다. 기존 데이터셋을 재사용하는
+기본 재분석과 달리 늦은 검증 배치를 다시 읽으며 원본은 바꾸지 않는다. 새 증거가 없거나 확인할 수
+없으면 409 `LIVE_REFRESH_UNAVAILABLE`이다. 구형 센서가 섞인 과거 작업에서 이미 버려진 패킷 수를
+센서 유형별로 구분할 수 없는 경우에도 갱신을 거부한다. `traffic_selection`은 갱신과 동시에
+사용하지 않고 갱신된 작업에 적용한다.
+일반 재분석도 LIVE 원본이 아직 확정되지 않았거나 저장된 수집 요약과 레코드 수가 맞지 않으면
+409 `REANALYSIS_SOURCE_NOT_READY`를 반환한다. 201은 작업 접수 응답이며 분석 완료를 뜻하지 않는다.
+
+`late_delivery`는 작업 상세를 읽을 때 확인한다. 목록에 이 값이 없다고 해서 늦게 도착한 배치가
+없다는 뜻은 아니다. `HISTORICAL`의 일반 시간창 조회는 협상된 LIVE 작업별 배치를 합산하지 않는다.
+같은 센서와 시간대를 지정해도 결과가 비어 있을 수 있으므로 특정 작업에는 `reanalyze`를 사용한다.
 
 **Query**: `GET /api/v1/analysis-jobs?status=COMPLETED&source_type=PCAP_UPLOAD&page=1&page_size=50&view=history`
 

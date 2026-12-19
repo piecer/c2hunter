@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"c2hunter/sensor/config"
 	"c2hunter/sensor/internal/flowbatch"
 	"c2hunter/sensor/internal/telemetry"
 )
@@ -29,12 +30,14 @@ func limitControllerInterfaces[T any](interfaces []T) []T {
 }
 
 type HTTP struct {
-	baseURL    string
-	client     *http.Client
-	pcapClient *http.Client
-	mu         sync.RWMutex
-	sensorID   string
-	token      string
+	baseURL          string
+	client           *http.Client
+	pcapClient       *http.Client
+	mu               sync.RWMutex
+	sensorID         string
+	token            string
+	deliveryRequired bool
+	scopeRequired    bool
 }
 
 type DiscoveredInterface struct {
@@ -57,13 +60,18 @@ type DesiredCaptureSource struct {
 	StorePCAP bool   `json:"store_pcap"`
 }
 type DesiredCaptureJob struct {
-	JobID      string    `json:"job_id"`
-	StartTime  time.Time `json:"start_time"`
-	EndTime    time.Time `json:"end_time"`
-	StorePCAP  bool      `json:"store_pcap"`
-	MaxPackets *int64    `json:"max_packets"`
-	MaxBytes   *int64    `json:"max_bytes"`
-	BPFFilter  string    `json:"bpf_filter"`
+	CaptureID       string    `json:"capture_id,omitempty"`
+	DeliveryVersion string    `json:"delivery_version,omitempty"`
+	JobID           string    `json:"job_id"`
+	StartTime       time.Time `json:"start_time"`
+	EndTime         time.Time `json:"end_time"`
+	StorePCAP       bool      `json:"store_pcap"`
+	MaxPackets      *int64    `json:"max_packets"`
+	MaxBytes        *int64    `json:"max_bytes"`
+	BPFFilter       string    `json:"bpf_filter"`
+
+	// Bound by capture ID from the negotiated response, not the legacy job.
+	Scope config.CaptureScope `json:"-"`
 }
 
 type controllerResponseError struct {
@@ -156,9 +164,26 @@ func (h *HTTP) Claim(ctx context.Context, token string, request EnrollmentReques
 }
 
 func (h *HTTP) AgentConfig(ctx context.Context, sensorID string) (DesiredConfig, error) {
-	var response DesiredConfig
+	// Preserve legacy defaults, but never invent a negotiated revision.
+	var response struct {
+		DesiredConfig
+		Revision *int64          `json:"config_version"`
+		Scopes   json.RawMessage `json:"capture_scopes"`
+	}
 	err := h.doJSON(ctx, http.MethodGet, "/api/v1/sensors/"+url.PathEscape(sensorID)+"/agent-config", nil, &response, h.authToken())
-	return response, err
+	if err != nil {
+		return DesiredConfig{}, err
+	}
+	if response.Revision != nil {
+		response.ConfigVersion = *response.Revision
+	}
+	if err := bindCaptureScopes(response.CaptureJobs, response.Scopes); err != nil {
+		return DesiredConfig{}, err
+	}
+	if err := h.admitDelivery(response.DesiredConfig, response.Revision != nil, response.Scopes != nil); err != nil {
+		return DesiredConfig{}, err
+	}
+	return response.DesiredConfig, nil
 }
 
 func (h *HTTP) Register(ctx context.Context, registration telemetry.Registration) error {
@@ -223,24 +248,38 @@ func (h *HTTP) Heartbeat(ctx context.Context, heartbeat telemetry.Heartbeat) err
 	return h.post(ctx, "/api/v1/sensors/"+url.PathEscape(heartbeat.SensorID)+"/heartbeat", payload)
 }
 
-func (h *HTTP) UploadFlowBatch(ctx context.Context, batch flowbatch.Batch) (flowbatch.ACK, error) {
+func flowBatchRequest(batch flowbatch.Batch) ([]byte, string, string, error) {
+	if batch.HasDelivery() {
+		return batch.DeliveryRequest()
+	}
 	payload := struct {
 		BatchID string                 `json:"batch_id"`
 		Records []flowbatch.FlowRecord `json:"records"`
 	}{BatchID: batch.BatchID, Records: batch.Flows}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return flowbatch.ACK{}, fmt.Errorf("encode flow batch: %w", err)
+		return nil, "", "", fmt.Errorf("encode flow batch: %w", err)
 	}
 	if len(batch.Flows) == 0 || batch.Flows[0].SensorID == "" {
-		return flowbatch.ACK{}, fmt.Errorf("flow batch sensor ID is required")
+		return nil, "", "", fmt.Errorf("flow batch sensor ID is required")
 	}
-	path := "/api/v1/sensors/" + url.PathEscape(batch.Flows[0].SensorID) + "/flow-batches"
+	return body, batch.Flows[0].SensorID, "", nil
+}
+
+func (h *HTTP) UploadFlowBatch(ctx context.Context, batch flowbatch.Batch) (flowbatch.ACK, error) {
+	body, sensorID, digest, err := flowBatchRequest(batch)
+	if err != nil {
+		return flowbatch.ACK{}, err
+	}
+	path := "/api/v1/sensors/" + url.PathEscape(sensorID) + "/flow-batches"
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, h.baseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return flowbatch.ACK{}, fmt.Errorf("create flow batch request: %w", err)
 	}
 	request.Header.Set("Content-Type", "application/json")
+	if digest != "" {
+		request.Header.Set("X-C2Hunter-Flow-Wire-SHA256", digest)
+	}
 	if token := h.authToken(); token != "" {
 		request.Header.Set("X-Sensor-Token", token)
 	}
@@ -253,14 +292,30 @@ func (h *HTTP) UploadFlowBatch(ctx context.Context, batch flowbatch.Batch) (flow
 		message, _ := io.ReadAll(io.LimitReader(response.Body, 2048))
 		return flowbatch.ACK{}, fmt.Errorf("controller returned %s: %s", response.Status, strings.TrimSpace(string(message)))
 	}
-	var ack flowbatch.ACK
-	if err := json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&ack); err != nil {
+	return readFlowBatchACK(response.Body, batch)
+}
+
+func readFlowBatchACK(body io.Reader, batch flowbatch.Batch) (flowbatch.ACK, error) {
+	if batch.HasDelivery() {
+		data, err := io.ReadAll(io.LimitReader(body, (64<<10)+1))
+		if err != nil {
+			return flowbatch.ACK{}, fmt.Errorf("read flow batch ACK: %w", err)
+		}
+		return batch.DecodeDeliveryACK(data)
+	}
+	// Keep legacy admission unchanged: newly modeled fields remain ignored.
+	var ack struct {
+		BatchID   string `json:"batch_id"`
+		Accepted  bool   `json:"accepted"`
+		Duplicate bool   `json:"duplicate"`
+	}
+	if err := json.NewDecoder(io.LimitReader(body, 64<<10)).Decode(&ack); err != nil {
 		return flowbatch.ACK{}, fmt.Errorf("decode flow batch ACK: %w", err)
 	}
 	if ack.BatchID != batch.BatchID {
 		return flowbatch.ACK{}, fmt.Errorf("flow batch ACK ID %q does not match %q", ack.BatchID, batch.BatchID)
 	}
-	return ack, nil
+	return flowbatch.ACK{BatchID: ack.BatchID, Accepted: ack.Accepted, Duplicate: ack.Duplicate}, nil
 }
 
 func (h *HTTP) UploadPCAPSegment(
@@ -330,6 +385,9 @@ func (h *HTTP) doJSON(ctx context.Context, method, path string, input, output an
 	request, err := http.NewRequestWithContext(ctx, method, h.baseURL+path, body)
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
+	}
+	if method == http.MethodGet && strings.HasSuffix(path, "/agent-config") {
+		request.Header.Set("X-C2Hunter-Delivery", flowbatch.DeliveryVersion)
 	}
 	if input != nil {
 		request.Header.Set("Content-Type", "application/json")

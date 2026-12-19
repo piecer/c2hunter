@@ -1993,31 +1993,6 @@
         "title": "FactRef",
         "type": "object"
       },
-      "FlowBatchCreate": {
-        "additionalProperties": false,
-        "properties": {
-          "batch_id": {
-            "pattern": "^[A-Za-z0-9_.:-]{1,200}$",
-            "title": "Batch Id",
-            "type": "string"
-          },
-          "records": {
-            "items": {
-              "$ref": "#/components/schemas/FlowRecord"
-            },
-            "maxItems": 100000,
-            "minItems": 1,
-            "title": "Records",
-            "type": "array"
-          }
-        },
-        "required": [
-          "batch_id",
-          "records"
-        ],
-        "title": "FlowBatchCreate",
-        "type": "object"
-      },
       "FlowLabelCreate": {
         "additionalProperties": false,
         "properties": {
@@ -5142,6 +5117,11 @@
               }
             ],
             "title": "Minimum Distinct Clients"
+          },
+          "refresh_live_delivery": {
+            "default": false,
+            "title": "Refresh Live Delivery",
+            "type": "boolean"
           },
           "single_host_detection_enabled": {
             "title": "Single Host Detection Enabled",
@@ -11735,6 +11715,22 @@
               ],
               "title": "X-Sensor-Token"
             }
+          },
+          {
+            "in": "header",
+            "name": "X-C2Hunter-Delivery",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-C2Hunter-Delivery"
+            }
           }
         ],
         "responses": {
@@ -11919,13 +11915,292 @@
               ],
               "title": "X-Sensor-Token"
             }
+          },
+          {
+            "in": "header",
+            "name": "X-C2Hunter-Flow-Control",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-C2Hunter-Flow-Control"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-C2Hunter-Flow-Wire-SHA256",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-C2Hunter-Flow-Wire-Sha256"
+            }
           }
         ],
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/FlowBatchCreate"
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "batch_id": {
+                        "pattern": "^[A-Za-z0-9_.:-]{1,200}$",
+                        "title": "Batch Id",
+                        "type": "string"
+                      },
+                      "records": {
+                        "items": {
+                          "$ref": "#/components/schemas/FlowRecord"
+                        },
+                        "maxItems": 100000,
+                        "minItems": 1,
+                        "title": "Records",
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "batch_id",
+                      "records"
+                    ],
+                    "title": "FlowBatchCreate",
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "batch_id": {
+                        "pattern": "^[a-f0-9]{64}$",
+                        "type": "string"
+                      },
+                      "delivery": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "boot_id": {
+                            "title": "Boot Id",
+                            "type": "string"
+                          },
+                          "capture_id": {
+                            "title": "Capture Id",
+                            "type": "string"
+                          },
+                          "sequence": {
+                            "maximum": 9007199254740991,
+                            "minimum": 1,
+                            "type": "integer"
+                          },
+                          "stream_epoch": {
+                            "title": "Stream Epoch",
+                            "type": "string"
+                          },
+                          "version": {
+                            "const": "flow-batch-custody-v1",
+                            "title": "Version",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "version",
+                          "capture_id",
+                          "boot_id",
+                          "stream_epoch",
+                          "sequence"
+                        ],
+                        "title": "StreamControl",
+                        "type": "object"
+                      },
+                      "records": {
+                        "items": {
+                          "$ref": "#/components/schemas/FlowRecord"
+                        },
+                        "maxItems": 100000,
+                        "minItems": 1,
+                        "title": "Records",
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "batch_id",
+                      "records",
+                      "delivery"
+                    ],
+                    "title": "DeliveryBatch",
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "boot_id": {
+                        "title": "Boot Id",
+                        "type": "string"
+                      },
+                      "capture_id": {
+                        "title": "Capture Id",
+                        "type": "string"
+                      },
+                      "config_version": {
+                        "exclusiveMinimum": 0,
+                        "title": "Config Version",
+                        "type": "integer"
+                      },
+                      "interface": {
+                        "maxLength": 15,
+                        "minLength": 1,
+                        "title": "Interface",
+                        "type": "string"
+                      },
+                      "started_at": {
+                        "maxLength": 48,
+                        "title": "Started At",
+                        "type": "string"
+                      },
+                      "stream_epoch": {
+                        "title": "Stream Epoch",
+                        "type": "string"
+                      },
+                      "version": {
+                        "const": "flow-batch-custody-v1",
+                        "title": "Version",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "version",
+                      "capture_id",
+                      "boot_id",
+                      "stream_epoch",
+                      "interface",
+                      "config_version",
+                      "started_at"
+                    ],
+                    "title": "StreamOpen",
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "boot_id": {
+                        "title": "Boot Id",
+                        "type": "string"
+                      },
+                      "capture_id": {
+                        "title": "Capture Id",
+                        "type": "string"
+                      },
+                      "ended_at": {
+                        "maxLength": 48,
+                        "title": "Ended At",
+                        "type": "string"
+                      },
+                      "final_sequence": {
+                        "maximum": 9007199254740991,
+                        "minimum": 0,
+                        "title": "Final Sequence",
+                        "type": "integer"
+                      },
+                      "kernel_drops": {
+                        "anyOf": [
+                          {
+                            "maximum": 9007199254740991,
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Kernel Drops"
+                      },
+                      "pcap_drops": {
+                        "anyOf": [
+                          {
+                            "maximum": 9007199254740991,
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Pcap Drops"
+                      },
+                      "queue_losses": {
+                        "anyOf": [
+                          {
+                            "maximum": 9007199254740991,
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Queue Losses"
+                      },
+                      "spool_losses": {
+                        "anyOf": [
+                          {
+                            "maximum": 9007199254740991,
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Spool Losses"
+                      },
+                      "stop_reason": {
+                        "enum": [
+                          "END_TIME",
+                          "MAX_PACKETS",
+                          "MAX_BYTES",
+                          "CANCELLED",
+                          "ERROR"
+                        ],
+                        "title": "Stop Reason",
+                        "type": "string"
+                      },
+                      "stream_epoch": {
+                        "title": "Stream Epoch",
+                        "type": "string"
+                      },
+                      "version": {
+                        "const": "flow-batch-custody-v1",
+                        "title": "Version",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "version",
+                      "capture_id",
+                      "boot_id",
+                      "stream_epoch",
+                      "final_sequence",
+                      "ended_at",
+                      "stop_reason",
+                      "kernel_drops",
+                      "pcap_drops",
+                      "queue_losses",
+                      "spool_losses"
+                    ],
+                    "title": "StreamEnd",
+                    "type": "object"
+                  }
+                ]
               }
             }
           },

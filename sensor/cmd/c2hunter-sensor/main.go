@@ -105,15 +105,15 @@ func run(ctx context.Context) error {
 		if err := agent.Save(cfg.Agent.StateFile, state); err != nil {
 			return fmt.Errorf("persist agent credentials: %w", err)
 		}
-	} else if state.AgentToken != "" {
+	}
+	// Claim never negotiates delivery. Fetch the authenticated configuration
+	// before the first source can be acquired, including on first enrollment.
+	if state.AgentToken != "" {
 		httpTransport.SetIdentity(state.SensorID, state.AgentToken)
 		desired, err = httpTransport.AgentConfig(ctx, state.SensorID)
 		if err != nil {
 			return fmt.Errorf("fetch desired config: %w", err)
 		}
-	}
-	if state.AgentToken != "" {
-		httpTransport.SetIdentity(state.SensorID, state.AgentToken)
 		cfg.Sensor.ID = state.SensorID
 		applyDesired(&cfg, desired)
 		if desired.ConfigVersion > state.ConfigVersion {
@@ -135,7 +135,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	supervisor := sensorruntime.NewSupervisor()
-	if err := applyPipelines(supervisor, cfg, httpTransport, state.ConfigVersion); err != nil {
+	if err := applyPipelines(supervisor, cfg, httpTransport, desired.ConfigVersion); err != nil {
 		return err
 	}
 
@@ -180,6 +180,7 @@ func run(ctx context.Context) error {
 	case err := <-serverErrors:
 		result = fmt.Errorf("health server: %w", err)
 	case err := <-runErrors:
+		runErrors = nil
 		result = err
 	}
 	cancelRuntime()
@@ -187,6 +188,12 @@ func run(ctx context.Context) error {
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil && result == nil {
 		result = fmt.Errorf("shutdown health server: %w", err)
+	}
+	// Runner owns capture cancellation, stream ends and final spool drain.
+	if runErrors != nil {
+		if err := <-runErrors; result == nil {
+			result = err
+		}
 	}
 	return result
 }
@@ -248,7 +255,7 @@ func controlLoop(ctx context.Context, hup <-chan os.Signal, supervisor *sensorru
 		}
 		next := cfg
 		applyDesired(&next, desired)
-		if err := applyPipelines(supervisor, next, client, desired.ConfigVersion); err != nil {
+		if err := applyPoll(supervisor, cfg, next, client, force); err != nil {
 			log.Printf("desired config version %d rejected; keeping version %d: %v", desired.ConfigVersion, state.ConfigVersion, err)
 			continue
 		}
@@ -305,14 +312,8 @@ func applyDesired(cfg *config.Config, desired transport.DesiredConfig) {
 		enabled := source.Enabled
 		cfg.CaptureSources = append(cfg.CaptureSources, config.CaptureSource{Interface: source.Interface, Direction: source.Direction, BPFFilter: source.BPFFilter, Enabled: &enabled})
 	}
-	cfg.CaptureJobs = nil
-	for _, job := range desired.CaptureJobs {
-		cfg.CaptureJobs = append(cfg.CaptureJobs, config.CaptureJob{
-			JobID: job.JobID, StartTime: job.StartTime, EndTime: job.EndTime,
-			StorePCAP: job.StorePCAP, MaxPackets: parseOptionalInt64(job.MaxPackets, 0), MaxBytes: parseOptionalInt64(job.MaxBytes, 0),
-			BPFFilter: job.BPFFilter,
-		})
-	}
+	cfg.DesiredVersion = desired.ConfigVersion
+	cfg.CaptureJobs = desiredJobs(desired.CaptureJobs)
 	if desired.HeartbeatIntervalSeconds > 0 {
 		cfg.HeartbeatInterval = time.Duration(desired.HeartbeatIntervalSeconds) * time.Second
 	}
@@ -331,15 +332,19 @@ func applyPipelines(supervisor *sensorruntime.Supervisor, cfg config.Config, upl
 }
 
 func captureJobsEqual(current []config.CaptureJob, desired []transport.DesiredCaptureJob) bool {
+	return reflect.DeepEqual(current, desiredJobs(desired))
+}
+
+func desiredJobs(desired []transport.DesiredCaptureJob) []config.CaptureJob {
 	next := make([]config.CaptureJob, 0, len(desired))
 	for _, job := range desired {
 		next = append(next, config.CaptureJob{
-			JobID: job.JobID, StartTime: job.StartTime, EndTime: job.EndTime,
+			JobID: job.JobID, CaptureID: job.CaptureID, DeliveryVersion: job.DeliveryVersion, StartTime: job.StartTime, EndTime: job.EndTime,
 			StorePCAP: job.StorePCAP, MaxPackets: parseOptionalInt64(job.MaxPackets, 0), MaxBytes: parseOptionalInt64(job.MaxBytes, 0),
-			BPFFilter: job.BPFFilter,
+			BPFFilter: job.BPFFilter, Scope: job.Scope,
 		})
 	}
-	return reflect.DeepEqual(current, next)
+	return next
 }
 
 func parseOptionalInt64(raw *int64, fallback int64) int64 {
@@ -484,6 +489,10 @@ func (s captureWindowPCAPSink) Enqueue(pkt packet.Packet) bool {
 }
 
 func buildPipelines(cfg config.Config, uploader sensorruntime.FlowUploader) ([]sensorruntime.CaptureRuntime, error) {
+	return buildWithOpener(cfg, uploader, capture.AFPacketOpener{})
+}
+
+func buildWithOpener(cfg config.Config, uploader sensorruntime.FlowUploader, opener capture.LiveOpener) ([]sensorruntime.CaptureRuntime, error) {
 	store, err := spool.Open(cfg.Spool.Directory, spool.Limits{MaxBytes: cfg.Spool.MaxBytes, MaxAge: cfg.Spool.MaxAge}, time.Now)
 	if err != nil {
 		return nil, fmt.Errorf("open spool: %w", err)
@@ -495,28 +504,9 @@ func buildPipelines(cfg config.Config, uploader sensorruntime.FlowUploader) ([]s
 	if err != nil {
 		return nil, fmt.Errorf("build batch manager: %w", err)
 	}
-	storeAnyPCAP := false
-	for _, job := range cfg.CaptureJobs {
-		storeAnyPCAP = storeAnyPCAP || job.StorePCAP
-	}
-	pcapUploader, canUploadPCAP := uploader.(sensorruntime.PCAPSegmentUploader)
-	if storeAnyPCAP && !canUploadPCAP {
-		return nil, fmt.Errorf("PCAP segment uploader is required when PCAP storage is enabled")
-	}
-	var pcapStartup *sensorruntime.PCAPStartup
-	if storeAnyPCAP || canUploadPCAP {
-		pcapStartup = sensorruntime.NewPCAPStartup(cfg.PCAP.Directory)
-	}
-	pipelines := []sensorruntime.CaptureRuntime{manager}
-	if canUploadPCAP {
-		archive, err := sensorruntime.NewPCAPArchiveManager(sensorruntime.PCAPArchiveManagerConfig{
-			Directory: cfg.PCAP.Directory, SensorID: cfg.Sensor.ID, Uploader: pcapUploader,
-			ScanInterval: time.Second, Startup: pcapStartup,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("build PCAP archive manager: %w", err)
-		}
-		pipelines = append(pipelines, archive)
+	pipelines, pcapStartup, err := archiveMembers(cfg, uploader, manager)
+	if err != nil {
+		return nil, err
 	}
 	if cfg.Agent.CaptureMode == config.CaptureModeOnDemand && len(cfg.CaptureJobs) == 0 {
 		pipelines = append(pipelines, idleCaptureRuntime{})
@@ -543,6 +533,13 @@ func buildPipelines(cfg config.Config, uploader sensorruntime.FlowUploader) ([]s
 		return nil, err
 	}
 
+	if usesDelivery(cfg.CaptureJobs) {
+		return deliveryPipelines(cfg, sources, classifier, manager, opener, pcapStartup, pipelines)
+	}
+	return legacyPipelines(cfg, sources, classifier, manager, opener, pcapStartup, pipelines)
+}
+
+func legacyPipelines(cfg config.Config, sources []config.CaptureSource, classifier *direction.Classifier, manager *sensorruntime.BatchManager, opener capture.LiveOpener, pcapStartup *sensorruntime.PCAPStartup, pipelines []sensorruntime.CaptureRuntime) ([]sensorruntime.CaptureRuntime, error) {
 	captureStart := cfg.Capture.StartTime
 	captureEnd := cfg.Capture.EndTime
 	activeJobIDs := []string{cfg.Capture.JobID}
@@ -584,20 +581,9 @@ func buildPipelines(cfg config.Config, uploader sensorruntime.FlowUploader) ([]s
 			if !job.StorePCAP {
 				continue
 			}
-			rotator, err := pcapstore.NewRotator(
-				pcapstore.FileFactory{Directory: cfg.PCAP.Directory, Prefix: pcapFilePrefix(job.JobID+"--"+source.Interface, source.Direction)},
-				pcapstore.Limits{MaxBytes: cfg.PCAP.MaxSegmentBytes, MaxDuration: cfg.PCAP.MaxSegmentDuration},
-			)
+			writer, err := captureWriter(cfg, job, source, pcapStartup, pcapBudgets[job.JobID])
 			if err != nil {
-				return nil, fmt.Errorf("build PCAP rotator for %s: %w", source.Interface, err)
-			}
-			writer, err := sensorruntime.NewPCAPWriter(sensorruntime.PCAPWriterConfig{
-				JobID:   job.JobID,
-				Rotator: rotator, QueueSize: cfg.PCAP.QueueSize,
-				Directory: cfg.PCAP.Directory, MaxDiskBytes: cfg.PCAP.MaxDiskBytes, Startup: pcapStartup, Budget: pcapBudgets[job.JobID],
-			})
-			if err != nil {
-				return nil, fmt.Errorf("build PCAP writer for %s: %w", source.Interface, err)
+				return nil, err
 			}
 			pcapSinks = append(pcapSinks, captureWindowPCAPSink{sink: writer, start: job.StartTime, end: job.EndTime})
 			pipelines = append(pipelines, writer)
@@ -610,7 +596,7 @@ func buildPipelines(cfg config.Config, uploader sensorruntime.FlowUploader) ([]s
 			PayloadPreviewBytes: cfg.Capture.PayloadPreviewBytes,
 			BatchMaxItems:       cfg.Batch.MaxItems, BatchMaxBytes: cfg.Batch.MaxBytes, PacketQueueSize: cfg.Capture.PacketQueueSize,
 			Source: func() (capture.Reader, error) {
-				return capture.NewLiveReader(source.Interface, capture.AFPacketOpener{}, classifier)
+				return capture.NewLiveReader(source.Interface, opener, classifier)
 			},
 			Filter: filter, Limits: capture.Limits{StartTime: captureStart, EndTime: captureEnd, Duration: cfg.Capture.Duration, MaxPackets: pipelineMaxPackets, MaxBytes: pipelineMaxBytes},
 			BatchManager: manager, PCAPSinks: pcapSinks,
@@ -767,4 +753,50 @@ func combineBPFExpressions(expressions ...string) string {
 		}
 	}
 	return strings.Join(grouped, " and ")
+}
+
+func captureWriter(cfg config.Config, job config.CaptureJob, source config.CaptureSource, pcapStartup *sensorruntime.PCAPStartup, budget *sensorruntime.PCAPBudget) (*sensorruntime.PCAPWriter, error) {
+	rotator, err := pcapstore.NewRotator(
+		pcapstore.FileFactory{Directory: cfg.PCAP.Directory, Prefix: pcapFilePrefix(job.JobID+"--"+source.Interface, source.Direction)},
+		pcapstore.Limits{MaxBytes: cfg.PCAP.MaxSegmentBytes, MaxDuration: cfg.PCAP.MaxSegmentDuration},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("build PCAP rotator for %s: %w", source.Interface, err)
+	}
+	writer, err := sensorruntime.NewPCAPWriter(sensorruntime.PCAPWriterConfig{
+		JobID:   job.JobID,
+		Rotator: rotator, QueueSize: cfg.PCAP.QueueSize,
+		Directory: cfg.PCAP.Directory, MaxDiskBytes: cfg.PCAP.MaxDiskBytes, Startup: pcapStartup, Budget: budget,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build PCAP writer for %s: %w", source.Interface, err)
+	}
+	return writer, nil
+}
+
+func archiveMembers(cfg config.Config, uploader sensorruntime.FlowUploader, manager *sensorruntime.BatchManager) ([]sensorruntime.CaptureRuntime, *sensorruntime.PCAPStartup, error) {
+	storeAnyPCAP := false
+	for _, job := range cfg.CaptureJobs {
+		storeAnyPCAP = storeAnyPCAP || job.StorePCAP
+	}
+	pcapUploader, canUploadPCAP := uploader.(sensorruntime.PCAPSegmentUploader)
+	if storeAnyPCAP && !canUploadPCAP {
+		return nil, nil, fmt.Errorf("PCAP segment uploader is required when PCAP storage is enabled")
+	}
+	var pcapStartup *sensorruntime.PCAPStartup
+	if storeAnyPCAP || canUploadPCAP {
+		pcapStartup = sensorruntime.NewPCAPStartup(cfg.PCAP.Directory)
+	}
+	pipelines := []sensorruntime.CaptureRuntime{manager}
+	if canUploadPCAP {
+		archive, err := sensorruntime.NewPCAPArchiveManager(sensorruntime.PCAPArchiveManagerConfig{
+			Directory: cfg.PCAP.Directory, SensorID: cfg.Sensor.ID, Uploader: pcapUploader,
+			ScanInterval: time.Second, Startup: pcapStartup,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("build PCAP archive manager: %w", err)
+		}
+		pipelines = append(pipelines, archive)
+	}
+	return pipelines, pcapStartup, nil
 }

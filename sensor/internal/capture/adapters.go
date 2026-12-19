@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"sync/atomic"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -57,15 +58,29 @@ type RawFrameRetainer interface{ SetRetainRawFrame(bool) }
 // BPFSetter is implemented by raw sources that allow kernel-level BPF pushdown.
 type BPFSetter interface{ SetBPF([]bpf.Instruction) error }
 type DropCounter interface{ DroppedPackets() uint64 }
-type rawDropCounter interface{ DroppedPackets() uint64 }
+
+// DropSampler distinguishes an observed zero from an unavailable counter.
+type DropSampler interface{ SampleDrops() (uint64, bool) }
+
+func SampleDrops(source any) (uint64, bool) {
+	if s, ok := source.(DropSampler); ok {
+		return s.SampleDrops()
+	}
+	if s, ok := source.(DropCounter); ok {
+		return s.DroppedPackets(), true
+	}
+	return 0, false
+}
+
 type LiveOpener interface {
 	Open(interfaceName string, tpacketVersion int) (RawSource, error)
 }
 type LiveReader struct {
-	source     RawSource
-	iface      string
-	classifier directionClassifier
-	decoder    *packetDecoder
+	retainRawFrame atomic.Bool
+	source         RawSource
+	iface          string
+	classifier     directionClassifier
+	decoder        *packetDecoder
 }
 
 func NewLiveReader(iface string, opener LiveOpener, classifier directionClassifier) (*LiveReader, error) {
@@ -106,18 +121,20 @@ func (r *LiveReader) Next(ctx context.Context) (packet.Packet, error) {
 	if err != nil {
 		return packet.Packet{}, err
 	}
+	r.decoder.retainRawFrame = r.retainRawFrame.Load()
 	return r.decoder.Decode(data, info, r.iface, r.classifier)
 }
 func (r *LiveReader) Close() error { return r.source.Close() }
+
+// A negotiated PCAP job can join or leave an already running source.
 func (r *LiveReader) SetRetainRawFrame(enabled bool) {
-	r.decoder.retainRawFrame = enabled
+	r.retainRawFrame.Store(enabled)
 }
 func (r *LiveReader) DroppedPackets() uint64 {
-	if source, ok := r.source.(rawDropCounter); ok {
-		return source.DroppedPackets()
-	}
-	return 0
+	n, _ := r.SampleDrops()
+	return n
 }
+func (r *LiveReader) SampleDrops() (uint64, bool) { return SampleDrops(r.source) }
 
 type packetDecoder struct {
 	ethernet       layers.Ethernet
