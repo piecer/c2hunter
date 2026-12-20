@@ -159,6 +159,13 @@ Payload 원문은 라벨/signature snapshot과 감사 로그에 저장하지 않
 
 `allowlist_entries`: id, type(`IP/CIDR/DOMAIN_SUFFIX/TLS_FINGERPRINT/CERT_FINGERPRINT/TRUSTED_DNS/TRUSTED_NTP`), normalized value, description, expires_at, enabled, creator, created/updated time. `expires_at`은 nullable이지만 지정 시 timezone을 포함한 미래 ISO 8601 시각만 허용하고 UTC로 정규화한다. IP/CIDR 명시 match는 후보 제외, 다른 공용/업무 인프라 정책은 score adjustment로 처리한다. `allowlist_suppression_stats`에 run, entry, match count, candidate IP hash/reference, timestamp를 남겨 제외 결과도 감사 가능하게 한다.
 
+`DOMAIN_SUFFIX`의 저장값은 정규화하지 않고 유효한 요청 문자열을 그대로 보존한다. 비교할 때만
+대소문자와 레이블 경계를 처리한다. `service-v1` 작업에서는 생성 당시의 정책과 시각을 사용한다.
+작업 metadata의 비공개 `c2_policy_trace`는 최초 게시 시 IP별 근거 유무, 채점 결과 및 선택 여부를
+보존한다. 개별 페이로드나 원시 지문은 추가 저장하지 않는다. `candidate_selection`과 선정 결과를
+같이 게시하며 이후 후보 제외·삭제와 구분한다. 상한 초과 시 IP별 부분 목록은 남기지 않는다.
+선정 기록의 결합값은 서로 다른 작업·정책을 섞지 않기 위한 것으로 Worker 인증이나 시도별 잠금이 아니다.
+
 ### 2.7 PCAP/object
 
 | 엔터티 | 핵심 필드/제약 |

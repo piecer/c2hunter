@@ -17,7 +17,7 @@ from threading import Lock
 from types import ModuleType
 from typing import Final, cast
 
-from .domain import AnalysisContext, Detector, Evidence
+from .domain import AnalysisContext, Detector, Evidence, ServiceAddressPool
 from .scoring import CAPS
 
 Analyzer = Callable[[AnalysisContext], list[Evidence]]
@@ -123,16 +123,28 @@ def _validate_reserved_metrics(metrics: dict[str, object], detector_name: str) -
         )
 
 
-def _validate_evidence(item: Evidence, detector_name: str, index: int) -> None:
+def _validated_peer(
+    item: Evidence, detector_name: str, index: int, addresses: ServiceAddressPool | None
+) -> str:
     if not isinstance(item.candidate_ip, str):
         raise CustomDetectorError(f"custom detector {detector_name} candidate_ip must be a string")
     try:
+        if addresses is not None:
+            return addresses.admit(item.candidate_ip)
         ip_address(item.candidate_ip)
+        return item.candidate_ip
     except ValueError as exc:
+        if addresses is not None:
+            raise CustomDetectorError(
+                f"custom detector {detector_name}: unsupported candidate IP at index {index}"
+            ) from exc
         raise CustomDetectorError(
             f"custom detector {detector_name} returned invalid candidate IP "
             f"at index {index}: {item.candidate_ip!r}"
         ) from exc
+
+
+def _validate_evidence(item: Evidence, detector_name: str) -> None:
     if not isinstance(item.type, str) or not item.type.strip():
         raise CustomDetectorError(
             f"custom detector {detector_name} type must be a non-empty string"
@@ -288,6 +300,11 @@ class CustomDetector:
                 f"maximum is {MAX_CUSTOM_EVIDENCE}"
             )
 
+        from .service_scoring import evidence_addresses
+
+        # Normalize at the existing provenance copy, before gate, replay or trace.
+        # The plugin's own frozen evidence and legacy spelling stay untouched.
+        addresses = evidence_addresses(context)
         validated: list[Evidence] = []
         for index, item in enumerate(produced):
             if not isinstance(item, Evidence):
@@ -295,8 +312,11 @@ class CustomDetector:
                     f"custom detector {self.name} item {index} is {type(item).__name__}, "
                     "expected Evidence"
                 )
-            _validate_evidence(item, self.name, index)
-            validated.append(replace(item, detector=self.name, version=self.version))
+            peer = _validated_peer(item, self.name, index, addresses)
+            _validate_evidence(item, self.name)
+            validated.append(
+                replace(item, candidate_ip=peer, detector=self.name, version=self.version)
+            )
         return validated
 
 

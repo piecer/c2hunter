@@ -2,6 +2,7 @@ import CandidateDetail from './CandidateDetail';
 import { CandidateWorkflowBadge, CandidateTypeBadge, CandidateThreatIntel, CandidateWorkflowSummary } from './CandidateStatus';
 import DashboardTrend from './DashboardTrend';
 import { JobFlowReviewPanel } from './FlowReview';
+import { candidateQuery } from './publicationObservations';
 import { idempotencyKey } from './idempotencyKey';
 import { detectorDefinitions, evidenceLabel } from './detectionLabels';
 import { type PayloadSignature } from './payloadSignature';
@@ -1028,14 +1029,14 @@ function JobDetailOwner({ id }: { id: string }) {
     // Terminal publication needs a fresh read even when a preterminal empty
     // response is cached or still in flight. Keep prefix/page ownership intact.
     queryKey: ['job-candidates', id, candidatePage, q.data?.status],
-    queryFn: () => api.get(`/analysis-jobs/${encodeURIComponent(id)}/candidates?page=${candidatePage}&page_size=25&minimum_score=0&sort=-score`),
+    queryFn: candidateQuery(() => api.get<Page<Candidate>>(`/analysis-jobs/${encodeURIComponent(id)}/candidates?page=${candidatePage}&page_size=25&minimum_score=0&sort=-score`)),
     enabled: preview.page !== undefined && q.data !== undefined && (q.data.analysis?.module ?? 'c2') === 'c2',
     refetchInterval: () => terminalStatuses.has(q.data?.status ?? '') ? false : 3000,
   });
   useCandidateQueueReturn(preview, !q.isPending && !candidates.isPending, candidates.data);
   const knownCandidates = useQuery<List<Candidate>, Error>({
     queryKey: ['job-ai-known-candidates', id, q.data?.status],
-    queryFn: () => api.get(`/analysis-jobs/${encodeURIComponent(id)}/candidates?page_size=200`),
+    queryFn: candidateQuery(() => api.get<List<Candidate>>(`/analysis-jobs/${encodeURIComponent(id)}/candidates?page_size=200`)),
     enabled: aiOpened && q.data !== undefined && (q.data.analysis?.module ?? 'c2') === 'c2',
   });
   const cancel = useMutation({ mutationFn: () => api.post(`/analysis-jobs/${encodeURIComponent(id)}/cancel`, { reason: 'operator requested from web console' }), onSuccess: () => { setNotice('Cancellation requested'); q.refetch(); } });
@@ -1125,7 +1126,7 @@ function JobDetailOwner({ id }: { id: string }) {
       <AnalysisPCAPs jobId={j.id}/>
       </>}
       {j.status === 'COMPLETED' && j.dataset_id && (module !== 'c2' || workOpened) && (module === 'c2' ? <RoleControl><JobReanalysis key={j.id} job={j} visible={view === 'work'}/></RoleControl> : module === 'ddos_attack' ? <RoleControl><DDoSJobReanalysis key={j.id} job={j}/></RoleControl> : null)}
-      {module === 'c2' && workOpened && <JobFlowReviewPanel key={`flow-review-${j.id}`} job={j} onInvestigate={investigate} visible={view === 'work'}/>}
+      {module === 'c2' && <JobFlowReviewPanel key={`flow-review-${j.id}`} job={j} onInvestigate={investigate} visible={view === 'work'}/>}
       {((module === 'c2' && view === 'work') || detailsOwner === j.id) && <><section className="panel compact"><h2>State transitions</h2>{j.transitions?.length ? <ol className="timeline">{j.transitions.map((transition, index) => <li key={`${transition.to_status}-${transition.occurred_at}-${index}`}><strong>{transition.to_status}</strong><span>{fmt(transition.occurred_at)}</span><p>{transition.reason ?? 'No transition reason recorded'}{transition.from_status ? ` · from ${transition.from_status}` : ''}</p></li>)}</ol> : <p className="muted">No state transition history was recorded.</p>}</section></>}
     </>;
   }}</AsyncState>

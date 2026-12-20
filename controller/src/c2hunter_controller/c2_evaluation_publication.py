@@ -11,6 +11,7 @@ from typing import Any
 
 from .config import Settings
 from .jobs import StateMachine
+from .policy_publication import pin_policy_signatures
 from .queueing import MemoryControllerQueue
 from .repositories import SQLiteRepository
 from .result_publication import bind_results
@@ -26,6 +27,15 @@ class ReplayQueue(MemoryControllerQueue):
         self.acknowledged.append(receipt)
 
 
+def _pending_input(job: dict[str, Any]) -> dict[str, Any]:
+    # The in-process selector populates these. Only the final admission may publish them.
+    outputs = {"candidate_selection", "c2_policy_trace", "c2_policy_coverage"}
+    pending = deepcopy({key: value for key, value in job.items() if key not in outputs})
+    pending.setdefault("payload_signatures", [])
+    pin_policy_signatures(pending)
+    return pending
+
+
 def replay_publication(job: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     """Return readback from a reopened store after real result admission/publication.
 
@@ -33,7 +43,7 @@ def replay_publication(job: dict[str, Any], result: dict[str, Any]) -> dict[str,
     adapter; enrichment, TI, model calls, background work and LIVE are not exercised.
     The temporary directory and database are exclusively owned by this invocation.
     """
-    envelope = deepcopy(job)
+    envelope = _pending_input(job)
     envelope.update(status="ANALYZING", transitions=[], idempotency_key=f"offline:{job['id']}")
     queue = ReplayQueue()
     receipt = f"offline:{job['id']}"

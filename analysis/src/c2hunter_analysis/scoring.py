@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
+from functools import lru_cache
 
 from .domain import AllowlistEntry, Candidate, Evidence, ScoreAdjustment
 
@@ -97,15 +98,32 @@ def _weighted_score(
     return score, adjustments
 
 
+def _host_keys(items: Sequence[Evidence], host_key: Callable[[str], str] | None) -> set[str]:
+    # Compare service addresses at aggregation, not by copying every plugin's
+    # potentially large host tuple. Literal labels remain the legacy default.
+    if host_key is None:
+        return {host for item in items for host in item.hosts}
+    hosts: set[str] = set()
+    previous: tuple[str, ...] = ()
+    for item in items:
+        # Validated copies can share the same immutable tuple, even if it is
+        # wider than the spelling cache. Keep every evidence occurrence.
+        if item.hosts is not previous:
+            hosts.update(map(host_key, item.hosts))
+            previous = item.hosts
+    return hosts
+
+
 def _context_adjustments(
     scoring_items: Sequence[Evidence],
     *,
     minimum_samples: int,
     single_host_detection_enabled: bool,
     exact_analyst_match: bool,
+    host_key: Callable[[str], str] | None = None,
 ) -> list[ScoreAdjustment]:
     """Apply host/sample exemptions before infrastructure policy penalties."""
-    scoring_hosts = {host for item in scoring_items for host in item.hosts}
+    scoring_hosts = _host_keys(scoring_items, host_key)
     adjustments: list[ScoreAdjustment] = []
     if scoring_items and len(scoring_hosts) == 1 and not exact_analyst_match:
         composite_beacon = any(item.type == "SINGLE_HOST_BEACON" for item in scoring_items)
@@ -215,7 +233,12 @@ def score_candidates(
     high_volume_tcp_session_score_cap: int = 20,
     detector_weights: Mapping[str, float] | None = None,
     now: datetime | None = None,
+    host_key: Callable[[str], str] | None = None,
 ) -> list[Candidate]:
+    if host_key is not None:
+        # Repeated spellings share parsing work for this call only. Eviction
+        # never releases an address from the service's changed-key budget.
+        host_key = lru_cache(maxsize=128)(host_key)
     grouped: dict[str, list[Evidence]] = defaultdict(list)
     for item in evidence:
         grouped[item.candidate_ip].append(item)
@@ -227,7 +250,7 @@ def score_candidates(
         if any(entry.matches(candidate_ip, allowlist_items, instant) for entry in allowlist):
             continue
         score, adjustments = _weighted_score(scoring_items, detector_weights)
-        hosts = sorted({host for item in items for host in item.hosts})
+        hosts = sorted(_host_keys(items, host_key))
         sensors = sorted({sensor for item in items for sensor in item.sensors})
         exact_analyst_match = any(
             item.type == "ANALYST_PAYLOAD_SIGNATURE" and item.metrics.get("match_mode") == "EXACT"
@@ -239,6 +262,7 @@ def score_candidates(
                 minimum_samples=minimum_samples,
                 single_host_detection_enabled=single_host_detection_enabled,
                 exact_analyst_match=exact_analyst_match,
+                host_key=host_key,
             )
         )
         profile = (traffic_profiles or {}).get(candidate_ip, {})

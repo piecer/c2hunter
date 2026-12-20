@@ -5,18 +5,21 @@ from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from functools import cached_property
+from functools import cached_property, cmp_to_key
+from typing import Any
 
-from .domain import AnalysisContext, Flow
+from .domain import AnalysisContext, Flow, ServiceAddressPool, _bound_sources, service_address
 from .traffic_suppression import outbound_control_flood_flow_ids
 
 TCPConnectionKey = tuple[str, str, str, int | None, int | None]
 FlowRow = tuple[str, Flow]
+_SYNObservation = tuple[datetime, int, Flow]
 MAX_SYN_RETRY_OBSERVATIONS_PER_CONNECTION = 4096
 MAX_SYN_RETRY_EPISODES_PER_CONNECTION = 64
 MAX_SYN_RETRY_RESPONSE_ROWS = 4096
 MAX_SYN_RETRY_EVIDENCE_PER_CANDIDATE = 64
 MAX_SYN_RETRY_EVIDENCE_PER_ANALYSIS = 512
+_MAX_SERVICE_RETRY_ROWS = 8192
 
 
 def _timedelta_microseconds(value: timedelta) -> int:
@@ -32,7 +35,23 @@ class TCPSYNRetryEpisode:
     last_seen: datetime
 
 
-def _candidate_host(context: AnalysisContext, flow: Flow) -> tuple[str, str] | None:
+def _candidate_host(
+    context: AnalysisContext, flow: Flow, addresses: ServiceAddressPool | None = None
+) -> tuple[str, str] | None:
+    role = _literal_role(context, flow)
+    if role is None or context.parameters.get("c2_policy_version") != "service-v1":
+        return role
+    # Direct detector callers can supply unnormalized flows. Keep object identity
+    # for the qualification and retry gates; only connection keys are numeric.
+    if addresses is None:
+        sources = _bound_sources(context)
+        if sources is None:
+            return service_address(role[0]), service_address(role[1])
+        addresses = sources.addresses
+    return addresses.admit(role[0]), addresses.admit(role[1])
+
+
+def _literal_role(context: AnalysisContext, flow: Flow) -> tuple[str, str] | None:
     direction = flow.direction.upper()
     if direction == "OUTBOUND":
         return flow.destination_ip, flow.source_ip
@@ -61,8 +80,9 @@ def _has_response_outcome_signal(flow: Flow) -> bool:
 
 def _raw_groups(context: AnalysisContext) -> dict[str, list[FlowRow]]:
     grouped: dict[str, list[FlowRow]] = defaultdict(list)
+    addresses = context._service_addresses()
     for flow in context.scoped_flows():
-        role = _candidate_host(context, flow)
+        role = _candidate_host(context, flow, addresses)
         if role is not None:
             grouped[role[0]].append((role[1], flow))
     return grouped
@@ -81,10 +101,12 @@ def _normalized_direction(context: AnalysisContext, flow: Flow) -> str:
     return "UNKNOWN"
 
 
-def _connection_key(context: AnalysisContext, flow: Flow) -> TCPConnectionKey | None:
+def _connection_key(
+    context: AnalysisContext, flow: Flow, addresses: ServiceAddressPool | None = None
+) -> TCPConnectionKey | None:
     if flow.protocol.upper() != "TCP":
         return None
-    role = _candidate_host(context, flow)
+    role = _candidate_host(context, flow, addresses)
     if role is None:
         return None
     candidate, host = role
@@ -96,6 +118,40 @@ def _connection_key(context: AnalysisContext, flow: Flow) -> TCPConnectionKey | 
     else:
         return None
     return flow.sensor_id, candidate, host, internal_port, service_port
+
+
+def _stable_retries(context: AnalysisContext) -> bool:
+    # Discovery and admitted service analyses need deterministic ties. A refused
+    # capture (including a replay) spends the legacy budget in encounter order,
+    # still grouping numeric endpoints. Standalone calls have no capture guard.
+    if context.parameters.get("c2_policy_version") != "service-v1":
+        return False
+    sources = _bound_sources(context)
+    return len(context.flows) <= _MAX_SERVICE_RETRY_ROWS and (
+        sources is None or not sources.overflow
+    )
+
+
+def _compare_syn_observations(left: _SYNObservation, right: _SYNObservation) -> int:
+    # Equal observation instants need not have equal aggregate start times.
+    if left[:2] != right[:2]:
+        return -1 if left[:2] < right[:2] else 1
+    return compare_service_rows(left[2], right[2])
+
+
+def _observation_runs(
+    context: AnalysisContext, timeline: list[_SYNObservation]
+) -> list[tuple[int, list[tuple[datetime, Flow]]]]:
+    if _stable_retries(context):
+        timeline.sort(key=cmp_to_key(_compare_syn_observations))
+    else:
+        timeline.sort(key=lambda value: value[0])
+    runs: list[tuple[int, list[tuple[datetime, Flow]]]] = []
+    for timestamp, sequence, flow in timeline:
+        if not runs or runs[-1][0] != sequence:
+            runs.append((sequence, []))
+        runs[-1][1].append((timestamp, flow))
+    return runs
 
 
 @dataclass
@@ -241,7 +297,7 @@ class TCPConnectionProfile:
             for flow in outbound
         ):
             return ()
-        observation_timeline: list[tuple[datetime, int, Flow]] = []
+        observation_timeline: list[_SYNObservation] = []
         observation_count = 0
         for flow in outbound:
             for offset_us, sequence in flow.tcp_syn_only_observations or ():
@@ -285,12 +341,7 @@ class TCPConnectionProfile:
             )
 
         episodes: list[TCPSYNRetryEpisode] = []
-        observation_runs: list[tuple[int, list[tuple[datetime, Flow]]]] = []
-        for timestamp, sequence, flow in sorted(observation_timeline, key=lambda value: value[0]):
-            if not observation_runs or observation_runs[-1][0] != sequence:
-                observation_runs.append((sequence, []))
-            observation_runs[-1][1].append((timestamp, flow))
-        for sequence, ordered in observation_runs:
+        for sequence, ordered in _observation_runs(context, observation_timeline):
             segments: list[list[tuple[datetime, Flow]]] = [[]]
             for value in ordered:
                 if segments[-1]:
@@ -536,10 +587,11 @@ def tcp_profiles(
         else _raw_groups(context)
     )
     result: dict[str, dict[TCPConnectionKey, TCPConnectionProfile]] = {}
+    addresses = context._service_addresses()
     for candidate, rows in raw.items():
         connections: dict[TCPConnectionKey, TCPConnectionProfile] = {}
         for row in rows:
-            key = _connection_key(context, row[1])
+            key = _connection_key(context, row[1], addresses)
             if key is None:
                 continue
             connections.setdefault(key, TCPConnectionProfile()).add(context, row)
@@ -555,8 +607,135 @@ def bounded_syn_retry_selections(context: AnalysisContext) -> tuple[TCPSYNRetryS
     return _select_syn_retries(context)
 
 
+def _compare_flags(left: Mapping[str, int | float], right: Mapping[str, int | float]) -> int:
+    # Compare sorted items without materializing either retained map. Only the
+    # first differing key matters; a missing key can also mean a shorter prefix.
+    if left is right:
+        return 0
+    key = min((k for k, v in left.items() if right.get(k) != v), default=None)
+    for k in right:
+        if k not in left and (key is None or k < key):
+            key = k
+    if key is None:
+        return 0
+    if key not in left:
+        return 1 if any(k > key for k in left) else -1
+    if key not in right:
+        return -1 if any(k > key for k in right) else 1
+    return (left[key] > right[key]) - (left[key] < right[key])
+
+
+_flag_order = cmp_to_key(_compare_flags)
+
+
+def retry_row_order(flow: Flow, *, service: bool = False) -> tuple[Any, ...]:
+    """Preserve legacy discovery order; compare numeric observations before labels."""
+    identity = (
+        flow.timestamp,
+        flow.sensor_id,
+        service_address(flow.source_ip) if service else flow.source_ip,
+        service_address(flow.destination_ip) if service else flow.destination_ip,
+        flow.source_port if flow.source_port is not None else -1,
+        flow.destination_port if flow.destination_port is not None else -1,
+    )
+    observations = flow.tcp_syn_only_observations or ()
+    flags = flow.tcp_flags or {}
+    measurements = (flow.packet_count, flow.total_bytes, flow.duration_seconds)
+    order = (
+        (observations, *measurements)
+        if service
+        else (flow.protocol, flow.direction, *measurements, observations)
+    )
+    key = (
+        *identity,
+        *order,
+        flow.tcp_syn_only_observations_truncated,
+        flow.tcp_flags_observed,
+        flow.tcp_syn_count,
+        flow.tcp_ack_count,
+        flow.tcp_rst_count,
+        flow.tcp_syn_only_count,
+        flow.tcp_syn_ack_count,
+        flow.tcp_ack_only_count,
+        _flag_order(flags) if service else tuple(sorted(flags.items())),
+        bool(
+            flow.payload_hash
+            or flow.last_payload_hash
+            or flow.payload_prefix_hash
+            or flow.payload_simhash
+            or (flow.payload_length or 0) > 0
+        ),
+        flow.bidirectional,
+    )
+    if not service:
+        return key
+    # A terminal tie can put only one of the observations in the retry episode.
+    # Resolve missing vs observed and literal labels before any exception is applied.
+    return (
+        *key,
+        (flow.domain is not None, flow.domain),
+        (flow.tls_fingerprint is not None, flow.tls_fingerprint),
+        (flow.certificate_fingerprint is not None, flow.certificate_fingerprint),
+        flow.timestamp.utcoffset(),
+        flow.protocol,
+        flow.direction,
+        flow.source_ip,
+        flow.destination_ip,
+    )
+
+
+def compare_service_rows(left: Flow, right: Flow) -> int:
+    # Build the nested keys only for ties, never for a whole maximum-size input.
+    if left.timestamp != right.timestamp:
+        return -1 if left.timestamp < right.timestamp else 1
+    a = retry_row_order(left, service=True)
+    b = retry_row_order(right, service=True)
+    return (a > b) - (a < b)
+
+
+def _observed_retry_keys(context: AnalysisContext, rows: list[Flow]) -> set[TCPConnectionKey]:
+    # periodic_syn_retries needs at least one complete outbound SYN observation.
+    # Aggregate counters alone never establish a timeline. In local shadow the
+    # SYN observation budget therefore also bounds the number of raw profiles.
+    keys: set[TCPConnectionKey] = set()
+    addresses = context._service_addresses()
+    for flow in rows:
+        observations = flow.tcp_syn_only_observations
+        if (
+            not observations
+            or flow.tcp_syn_only_observations_truncated
+            or len(observations) != flow.tcp_syn_only_count
+            or flow.source_port is None
+            or flow.destination_port is None
+            or _normalized_direction(context, flow) != "OUTBOUND"
+        ):
+            continue
+        key = _connection_key(context, flow, addresses)
+        if key is not None:
+            keys.add(key)
+    return keys
+
+
+def _retry_profiles(
+    context: AnalysisContext,
+) -> dict[str, dict[TCPConnectionKey, TCPConnectionProfile]]:
+    if not _stable_retries(context):
+        return tcp_profiles(context)[1]
+    if not context.parameters.get("tcp_syn_retry_detection_enabled", True):
+        return {}
+    rows = context.scoped_flows()
+    keys = _observed_retry_keys(context, rows)
+    if not keys:
+        return {}
+    # Keep *every* row of a possible connection, including earlier replies and
+    # incomplete observations that would invalidate a seemingly periodic run.
+    relevant = [flow for flow in rows if _connection_key(context, flow) in keys]
+    relevant.sort(key=cmp_to_key(compare_service_rows))
+    return tcp_profiles(replace(context, flows=relevant))[1]
+
+
 def _select_syn_retries(context: AnalysisContext) -> tuple[TCPSYNRetrySelection, ...]:
-    _raw, profiles = tcp_profiles(context)
+    profiles = _retry_profiles(context)
     selected: list[TCPSYNRetrySelection] = []
     for candidate, connections in profiles.items():
         candidate_count = 0

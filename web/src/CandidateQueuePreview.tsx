@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import { api, ApiError } from './api';
 import { captureAuthentication, currentAuthentication } from './authentication';
 import { retireCandidateSource } from './candidateDetailHistory';
+import { candidateQuery } from './publicationObservations';
 import CandidateQueueWarnings from './CandidateQueueWarnings';
 import './CandidateQueuePreview.css';
 
@@ -22,7 +23,7 @@ export default function CandidateQueuePreview({ id, jobId, language = 'en', onOp
   const t = (en: string, ko: string) => language === 'ko' ? ko : en;
   const query = useQuery({
     queryKey: ['candidate-queue-preview', authority.epoch, jobId ?? null, id],
-    queryFn: async ({ signal }) => {
+    queryFn: candidateQuery(async ({ signal }) => {
       if (!current(signal)) throw new Error('Retired preview request');
       const path = jobId === undefined ? `/candidates/${encodeURIComponent(id)}` : `/analysis-jobs/${encodeURIComponent(jobId)}/candidates/${encodeURIComponent(id)}`;
       let data: Preview;
@@ -39,7 +40,7 @@ export default function CandidateQueuePreview({ id, jobId, language = 'en', onOp
       if (!current(signal)) throw new Error('Retired preview request');
       if (!data || data.id !== id || typeof data.candidate_ip !== 'string' || typeof data.score !== 'number' || typeof data.severity !== 'string') throw new Error('Invalid candidate preview');
       return data;
-    },
+    }),
     retry: false,
     staleTime: 0,
   });

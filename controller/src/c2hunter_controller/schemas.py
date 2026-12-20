@@ -10,6 +10,7 @@ from ipaddress import ip_address, ip_network
 from typing import Annotated, Any, Literal, NamedTuple
 
 from c2hunter_analysis.c2_input import normalize_target_ip
+from c2hunter_analysis.domain import ServiceAddressPool
 from c2hunter_analysis.protocol_observations import (
     MAX_LENGTH,
     ObservationBudget,
@@ -323,6 +324,7 @@ class CaptureParameters(BaseModel):
 class AnalysisParameters(BaseModel):
     model_config = ConfigDict(extra="forbid")
     module: Literal["c2", "network_anomaly", "ddos_attack"] = "c2"
+    c2_policy_version: Literal["legacy", "service-v1"] = "legacy"
     profile: str = Field(default="ddos_botnet", min_length=1, max_length=100)
     minimum_distinct_clients: int = Field(default=3, ge=2, le=100000)
     single_host_detection_enabled: bool = Field(default=False, strict=True)
@@ -399,10 +401,54 @@ class AnalysisParameters(BaseModel):
     ddos_reflection_min_average_packet_bytes: int = Field(default=256, ge=1, le=65535, strict=True)
     ddos_overlap_window_seconds: int = Field(default=10, ge=1, le=300, strict=True)
 
+    @field_validator("non_well_known_port_exclusions", mode="before")
+    @classmethod
+    def service_exclusions(cls, value: object, info: ValidationInfo) -> object:
+        # Count raw entries before list conversion, including duplicate ports.
+        if (
+            info.data.get("c2_policy_version") == "service-v1"
+            and isinstance(value, list | tuple)
+            and len(value) > 65_536
+        ):
+            raise ValueError("service-v1 supports at most 65536 port exclusions")
+        return value
+
+    @field_validator(
+        "non_well_known_port_exclusions",
+        "high_volume_bytes_threshold",
+        "high_volume_packet_threshold",
+        "high_volume_tcp_session_bytes_threshold",
+        "high_volume_tcp_session_packet_threshold",
+    )
+    @classmethod
+    def service_snapshot_integers(
+        cls, value: int | list[int], info: ValidationInfo
+    ) -> int | list[int]:
+        # These analysis fields have no upper bound in legacy. Check the actual
+        # normalized integers against the trace scalar limit, not the wire spelling.
+        if info.data.get("c2_policy_version") == "service-v1":
+            numbers = value if isinstance(value, list) else [value]
+            if any(number.bit_length() > 4096 for number in numbers):
+                raise ValueError("service-v1 policy integer exceeds 4096 bits")
+        return value
+
+    @field_validator("command_correlation_window_seconds", mode="before")
+    @classmethod
+    def service_window(cls, value: object, info: ValidationInfo) -> object:
+        if info.data.get("c2_policy_version") == "service-v1" and type(value) is not int:
+            raise ValueError("service-v1 command window must be an integer")
+        return value
+
     @field_validator("target_ip", mode="before")
     @classmethod
     def exact_target_ip(cls, value: object) -> str | None:
         return normalize_target_ip(value)
+
+    @model_validator(mode="after")
+    def c2_policy_only(self) -> AnalysisParameters:
+        if self.module != "c2" and self.c2_policy_version != "legacy":
+            raise ValueError("service-v1 is available only for C2")
+        return self
 
     @model_validator(mode="after")
     def c2_target_only(self) -> AnalysisParameters:
@@ -411,8 +457,10 @@ class AnalysisParameters(BaseModel):
         return self
 
     @model_serializer(mode="wrap")
-    def omit_absent_target(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+    def omit_legacy_defaults(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         result: dict[str, Any] = handler(self)
+        if self.c2_policy_version == "legacy":
+            result.pop("c2_policy_version", None)
         if self.target_ip is None:
             result.pop("target_ip", None)
         return result
@@ -1945,6 +1993,19 @@ class DDoSNormalReference(BaseModel):
     dataset_id: str = Field(min_length=1, max_length=200)
 
 
+def validate_service_endpoints(records: object) -> None:
+    """Admit both roles without changing the literals used for custody and replay."""
+    if not isinstance(records, list | tuple):
+        raise ValueError("service-v1 requires flow records")
+    addresses = ServiceAddressPool()
+    for row in records:
+        fields = vars(row) if isinstance(row, FlowRecord) else row
+        if not isinstance(fields, Mapping):
+            raise ValueError("service-v1 requires flow records")
+        addresses.admit(fields.get("source_ip"))
+        addresses.admit(fields.get("destination_ip"))
+
+
 class AnalysisJobCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=200)
@@ -1984,6 +2045,26 @@ class AnalysisJobCreate(BaseModel):
         if len(normalized) != len(set(normalized)):
             raise ValueError("internal networks must be unique")
         return normalized
+
+    @field_validator("flow_records", mode="before")
+    @classmethod
+    def preflight_endpoints(cls, records: Any, info: ValidationInfo) -> Any:
+        # Reject before hydrating a whole array or coercing stored bytes to text.
+        analysis = info.data.get("analysis")
+        if (
+            isinstance(analysis, AnalysisParameters)
+            and analysis.c2_policy_version == "service-v1"
+            and isinstance(records, list | tuple)
+        ):
+            validate_service_endpoints(records)
+        return records
+
+    @model_validator(mode="after")
+    def service_flow_endpoints(self) -> AnalysisJobCreate:
+        # Reused models and one-shot iterables need the same final check.
+        if self.analysis.c2_policy_version == "service-v1":
+            validate_service_endpoints(self.flow_records)
+        return self
 
     @model_validator(mode="after")
     def valid_range(self) -> AnalysisJobCreate:
@@ -2140,6 +2221,20 @@ class ReanalysisTrafficSelection(BaseModel):
 class ReanalysisRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     refresh_live_delivery: bool = Field(default=False, strict=True)
+    c2_policy_version: Literal["legacy", "service-v1"] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
+    command_correlation_window_seconds: (
+        Annotated[int, Field(strict=True, ge=1, le=30)] | SkipJsonSchema[None]
+    ) = Field(default_factory=lambda: None)
+
+    @field_validator("c2_policy_version", "command_correlation_window_seconds")
+    @classmethod
+    def nonnull_policy_override(cls, value: str | int | None) -> str | int:
+        if value is None:
+            raise ValueError("omit policy overrides to inherit")
+        return value
+
     # Omission inherits; explicit null clears the selected endpoint scope.
     target_ip: str | None = Field(default=None, min_length=1, max_length=45, strict=True)
 
@@ -2310,15 +2405,22 @@ class AllowlistCreate(BaseModel):
             raise ValueError("expires_at must be an ISO 8601 datetime string")
         return value
 
+    @field_validator("value", mode="before")
+    @classmethod
+    def validate_domain_suffix(cls, value: object, info: ValidationInfo) -> object:
+        from c2hunter_analysis.domain_suffix import valid_domain_suffix
+
+        if info.data.get("type") == "DOMAIN_SUFFIX" and not valid_domain_suffix(value):
+            raise ValueError("invalid domain suffix")
+        return value
+
     @model_validator(mode="after")
     def normalize(self) -> AllowlistCreate:
         if self.type in {"IP", "TRUSTED_DNS", "TRUSTED_NTP"}:
             self.value = str(ip_address(self.value))
         elif self.type == "CIDR":
             self.value = str(ip_network(self.value, strict=False))
-        elif self.type == "DOMAIN_SUFFIX":
-            self.value = self.value.lower().strip().lstrip(".").rstrip(".")
-        else:
+        elif self.type != "DOMAIN_SUFFIX":
             self.value = self.value.lower().strip()
         if self.expires_at is not None:
             if self.expires_at.utcoffset() is None:

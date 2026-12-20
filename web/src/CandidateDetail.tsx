@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, ApiError } from './api';
+import { candidateQuery } from './publicationObservations';
 import type { AIRun } from './analysis';
 import { candidateEvidence, candidateHosts, candidateSensors, type Candidate, type CandidateVerdict, type ThreatIntelligence } from './candidate';
 import AsyncState from './AsyncState';
@@ -215,7 +216,7 @@ function CandidateDetailOwner({ id }: { id?: string }) {
   useEffect(() => () => { exportGeneration.current += 1; }, []);
   const q = useQuery<Candidate, Error>({
     queryKey: ['candidate', id],
-    queryFn: () => api.get(`/candidates/${encodeURIComponent(id ?? '')}`),
+    queryFn: candidateQuery(() => api.get<Candidate>(`/candidates/${encodeURIComponent(id ?? '')}`)),
     refetchInterval: query => query.state.data?.threat_intelligence?.status === 'PENDING' ? 1000 : false,
   });
   const unavailable = q.error instanceof ApiError && [403, 404, 410].includes(q.error.status);

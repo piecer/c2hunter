@@ -326,7 +326,7 @@ Evidence metrics: window seconds, synchronized hosts, event count, repetition co
 
 ### 3.4 COMMAND_ATTACK_CORRELATION (최대 25)
 
-명시적 `INBOUND`/`OUTBOUND` 방향을 사용하는 packet-count 상관 탐지다.
+명시적 `INBOUND`/`OUTBOUND` 방향을 사용하는 packet-count 상관 탐지다. 기본 `legacy` 동작은 다음과 같다.
 
 1. 같은 송신 후보의 `INBOUND` 관측이 최소 내부 host 수를 충족하면 가장 이른 시각을 seed로 사용한다.
 2. seed 후 고정 1~30초 안에 같은 host들이 후보 외의 목적지로 보낸 `OUTBOUND` 관측을 모은다.
@@ -335,9 +335,14 @@ Evidence metrics: window seconds, synchronized hosts, event count, repetition co
 4. `attack_packets / max(1, baseline_packets) >= 3`이고 target IP에 통신한 host 수가
    최소 기준을 충족하면 기본 contribution 25를 부여한다.
 
-`command_correlation_window_seconds`는 요청 schema에 있지만 현재 이 detector의 고정 창에는
-반영되지 않는다. 명령 크기·동기성, PPS/byte baseline, packet-size 유사성과 다중 센서 신뢰도
-보강은 현재 판정 조건이 아니며, baseline 부재 자체의 별도 warning/gate도 없다.
+`legacy`는 요청의 `command_correlation_window_seconds` 대신 위 고정 창을 쓴다.
+`service-v1`의 명령 근거(`2.0.0`)는 동일 송신 IP·프로토콜·서비스 포트의 각 수신 시각부터
+1초 이내에 관측한 호스트별 첫 명령을 사용한다. 호스트 자신의 명령 기준 `[1,W]`초 효과와
+`[-W,0)`초 기준선을 같은 대상 IP·포트·프로토콜 및 실제 참여 호스트로 비교한다. W는 요청값
+(기본 10, 최대 30)이다. 최소 호스트 수와 3배 증가를 만족하는 대상 가운데 참여 호스트 수,
+증가 비율, 패킷 수, 이른 시작 시각, 서비스·대상 순으로 IP당 근거 하나만 채택한다.
+시작 시각은 IP당 128개, 작업당 2,048개, 대상은 구간당 2,048개, 누적 방문 예산은 131,072다.
+초과하면 일부만 채점하지 않고 기존 명령 탐지로 돌아간다. 명령 자체를 해독하거나 인과를 입증하지 않는다.
 
 Evidence metrics: `command_size`, `affected_hosts`, `increase_ratio`, `attack_target`,
 `target_port`, `target_protocol`, `sample_count`.
@@ -443,6 +448,28 @@ Severity는 `0–39 LOW`, `40–59 MEDIUM`, `60–79 HIGH`, `80–100 CRITICAL`�
 ## 5. 오탐 제어와 설명 가능성
 
 - allowlist는 IP, CIDR, domain suffix, TLS/certificate fingerprint 및 만료를 지원한다.
+  도메인은 전체 이름 또는 레이블 경계에서만 일치한다. CDN 신뢰는 모든 기여 행에 유효하고
+  공통 접미사를 가진 도메인이 있어야 한다. 잘못된 기존 접미사는 매칭하지 않는다.
+- `service-v1`에서 만료 기준은 작업 생성 시각이다. IP/CIDR은 전체 IP에 적용한다. 도메인과
+  지문 예외는 실제 기여 행에 적용하고 별도 서비스의 근거를 자동 허용하지 않는다. 서비스는 외부
+  IP·TCP/UDP·외부 포트로 구분하며, 같은 서비스의 대용량 트래픽은 감점에 포함한다. 서비스가
+  불명확한 근거는 전체 IP 트래픽으로 평가한다. C2 후보를 통신 상태보다 우선하고 같은 IP의
+  서비스별 점수를 합치지 않는다. 기존 최소 점수와 상한은 이 선택 후 적용한다.
+- 강화된 채점은 입력 8,192행, IP당 서비스 8개, 작업당 2,048개, 근거 8,192개, 기여 연결
+  131,072개, 정책 128개까지다. 한도 초과 시 기존 IP 단위 채점과 범위 경고를 사용한다.
+  이때 재시도 근거의 개수 제한도 기존 입력 순서로 적용하며, 서비스별 추가 인덱스를 만들지 않는다.
+  최초 선정 기록은 2,048개 IP 또는 근거 8,192개를 넘으면 부분 목록 대신 건수와 경고를 남긴다.
+- `service-v1`은 사용자 정의 탐지기의 후보 IP와 내부 호스트 IP도 주소 값으로 비교한다.
+  같은 IPv6 주소의 다른 표기는 한 후보로 모으고, 같은 주소의 트래픽 감점과 예외를 적용한다.
+  내부 호스트 하나를 축약형과 전체 표기로 관측해도 두 호스트로 세지 않는다. 이 규칙은 기존
+  IP 단위 채점으로 돌아갈 때도 유지하며 원본 근거를 바꾸지 않는다.
+  검증 어댑터를 거치지 않고 Python에서 근거를 직접 넘기면 주소 변환을 위해
+  복사해야 하는 서로 다른 근거 객체를 16,384개로 제한한다. 같은 객체의 반복 참조는 한 번만
+  세며, 한도 초과 시 일부만 채점하지 않고 `ValueError`로 거부한다.
+- 같은 작업의 별도 shadow 비교는 포트 53/123과 표본 부족 스트림을 제외한 뒤 IP당 최대 8개를
+  비교한다. 프로토콜·포트·관측 단위별로 각 특징의 IP별 중앙값을 사용하고 서로 다른 IP가 8개
+  미만이면 그 특징을 채우지 않는다. 시계 불확실성 반영 후 IP당 한 스트림만 남긴다. 과거 기준선과
+  규칙 점수는 바꾸지 않는다. 정상 polling도 상대적 이상치가 될 수 있다.
 - 공용 DNS/NTP 분류는 protocol/port만으로 확정하지 않고 operator policy와 metadata를 함께 사용한다.
 - CDN은 Host/SNI 다양성과 cloud policy를 활용한다.
 - 모든 감점 및 제외 match도 rule version, 지표, 이유를 저장한다.

@@ -1,5 +1,5 @@
 import { Fragment, type FormEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { hashKey, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router-dom';
 import { api, ApiError } from './api';
 import type { Job, DetectorWeights } from './analysis';
@@ -21,9 +21,9 @@ import { directions } from './analysis';
 import RoleControl from './RoleControl';
 import { runPcapExportLifecycle } from './pcapExportLifecycle';
 
-type FlowLabel = { id: string; verdict: 'C2' | 'BENIGN'; confidence: 'CONFIRMED' | 'HIGH' | 'MEDIUM'; note: string; created_by?: string; created_at: string };
+import { type FlowLabel, type GuidanceSource, refreshFlowLabels, useFlowLabelPages, useGuidanceSource, usePublicationChanges } from './useGuidanceSource';
 
-type FlowRecordReview = { flow_id: string; job_id: string; sensor_id?: string; timestamp: string; source_ip: string; destination_ip: string; source_port?: number; destination_port?: number; internal_ip?: string; external_ip?: string; service_port?: number; protocol: string; direction: string; packet_count?: number; total_bytes?: number; payload_hash?: string; payload_prefix_hash?: string; payload_length?: number; payload_entropy?: number; payload_printable_ratio?: number; payload_simhash?: string; payload_feature_version?: string; has_payload: boolean; current_label?: FlowLabel | null };
+type FlowRecordReview = { flow_id: string; job_id: string; sensor_id?: string; timestamp: string; source_ip: string; destination_ip: string; source_port?: number; destination_port?: number; internal_ip?: string; external_ip?: string; service_port?: number; protocol: string; direction: string; packet_count?: number; total_bytes?: number; payload_hash?: string; payload_prefix_hash?: string; payload_length?: number; payload_entropy?: number; payload_printable_ratio?: number; payload_simhash?: string; payload_feature_version?: string; has_payload: boolean; current_label?: FlowLabel | null; current_label_unresolved?: boolean };
 
 type PayloadPreview = { flow_id: string; payload_hex: string; payload_ascii: string; sample_bytes: number; payload_length?: number; truncated: boolean; payload_hash?: string };
 
@@ -31,10 +31,14 @@ type DetectionCondition = { evidence_type: string; detector: string; contributio
 
 type DetectionRecommendation = { id?: string; kind: string; detector?: string; current_value?: number; recommended_value?: number; projected_score: number; score_gain: number; rationale: string; risk: string; risk_note: string; reanalysis?: { minimum_candidate_score: number; detector_weights: DetectorWeights } };
 
-type DetectionGuidance = { flow_id: string; candidate_ip: string; initially_detected: boolean; suppressed_by_policy: boolean; current_score: number; minimum_candidate_score: number; score_gap: number; conditions: DetectionCondition[]; adjustments: ScoreAdjustment[]; recommendations: DetectionRecommendation[]; recommended_reanalysis?: { minimum_candidate_score: number; detector_weights: DetectorWeights } | null; warnings: string[] };
+type DetectionGuidance = { flow_id: string; candidate_ip: string; actual_publication?: unknown; rescore_candidate_present?: boolean; initially_detected: boolean; suppressed_by_policy: boolean; current_score: number; minimum_candidate_score: number; score_gap: number; conditions: DetectionCondition[]; adjustments: ScoreAdjustment[]; recommendations: DetectionRecommendation[]; recommended_reanalysis?: { minimum_candidate_score: number; detector_weights: DetectorWeights } | null; warnings: string[] };
 
 import FlowFilterReuse from './FlowFilterReuse';
 import { type FlowFilterDraft, type FlowFilterSet, newFlowFilter, defaultFlowFilters, serializedFlowFilter } from './flowFilterText';
+
+function flowLabelText(flow: FlowRecordReview) {
+  return flow.current_label_unresolved ? 'Unresolved label' : flow.current_label?.verdict ?? 'Unreviewed';
+}
 
 function flowFilterTokens(filter: FlowFilterDraft) {
   return [
@@ -65,7 +69,20 @@ function RetainedFlowScopeWarning() {
   </div>;
 }
 
-export function JobFlowReviewPanel({ job, onInvestigate, visible = true }: { job: Job; visible?: boolean; onInvestigate: (ip: string, side: InvestigationSelection['side']) => void }) {
+type JobReviewProps = { job: Job; visible?: boolean; onInvestigate: (ip: string, side: InvestigationSelection['side']) => void };
+
+export function JobFlowReviewPanel({ job, visible = true, onInvestigate }: JobReviewProps) {
+  // A refresh can replace the only pristine row before Work is opened.
+  // Observe the job from its first render, but keep flow reads lazy and
+  // retain the same draft/operation owners across later tab switches.
+  const publications = usePublicationChanges(job.id, job);
+  const [opened, setOpened] = useState(visible);
+  useLayoutEffect(() => { if (visible) setOpened(true); }, [visible]);
+  if (!visible && !opened) return null;
+  return <JobFlowWorkspace job={job} visible={visible} onInvestigate={onInvestigate} publications={publications}/>;
+}
+
+function JobFlowWorkspace({ job, onInvestigate, visible, publications }: Required<JobReviewProps> & { publications: ReturnType<typeof usePublicationChanges> }) {
   const jobId = job.id;
   const trafficSelection = readTrafficSelection(job);
   const language = useReportLanguage();
@@ -90,8 +107,13 @@ export function JobFlowReviewPanel({ job, onInvestigate, visible = true }: { job
       exportGeneration.current += 1;
     };
   }, [jobId]);
+  const client = useQueryClient();
+  const queryKey = ['job-flows', jobId, filters, page];
+  const pageHash = hashKey(queryKey);
+  const flowEpoch = useFlowLabelPages(jobId, pageHash);
   const query = useQuery<Page<FlowRecordReview>, Error>({
-    queryKey: ['job-flows', jobId, filters, page],
+    queryKey,
+    meta: { flowEpoch },
     queryFn: () => {
       const parameters = new URLSearchParams({ page: String(page), page_size: '50' });
       filters.include.map(serializedFlowFilter).filter(filter => Object.keys(filter).length).forEach(filter => parameters.append('include_filter', JSON.stringify(filter)));
@@ -99,6 +121,14 @@ export function JobFlowReviewPanel({ job, onInvestigate, visible = true }: { job
       return api.get(`/analysis-jobs/${encodeURIComponent(jobId)}/flows?${parameters.toString()}`);
     },
   });
+  const previousPage = useRef(pageHash);
+  useEffect(() => {
+    // A departed list read can otherwise clear a later save's invalidation
+    // and revive stale labels on a warm return to the previous filter.
+    const departed = previousPage.current;
+    previousPage.current = pageHash;
+    if (departed !== pageHash) void client.cancelQueries({ type: 'inactive', predicate: query => query.queryHash === departed });
+  }, [client, pageHash]);
   const applyFilters = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setExportNotice('');
@@ -148,7 +178,15 @@ export function JobFlowReviewPanel({ job, onInvestigate, visible = true }: { job
       if (generation === exportGeneration.current) setExporting(false);
     }
   };
-  return <section className={visible ? "panel compact" : undefined} aria-label={visible ? undefined : "Flow operation status"}><TrafficReanalysisActions job={job} intentOwner={JSON.stringify([draft, filters])} selection={{ include_filters: filters.include.map(serializedFlowFilter).filter(filter => Object.keys(filter).length), exclude_filters: filters.exclude.map(serializedFlowFilter).filter(filter => Object.keys(filter).length) }} visible={visible}/>{visible && <><h2>All analysis flows</h2><RetainedFlowScopeWarning/><FlowFilterReuse key={jobId} draft={draft} onApply={next => { setDraft(next); setFilters(next); setPage(1); setExportNotice(''); setExportError(''); }}/>{trafficSelection && <><p>{t('This table reviews only this child’s selected traffic; it does not preview the full original source.', '이 표는 자식 작업에서 선택된 트래픽만 검토하며 전체 원본을 미리 보여주지 않습니다.')}</p><p>{t('New criteria replace the selection against the original retained source, not just this child’s rows.', '새 조건은 이 자식 작업의 행이 아니라 보존된 원본 전체에 대해 선택을 대체합니다.')}</p><Link to={`/analyses/${encodeURIComponent(trafficSelection.source_job_id)}`}>{t('Review original traffic to choose replacement criteria', '원본 트래픽에서 대체 조건 검토')}</Link></>}<p className="muted">Build a focused review queue, then remove known noise. Conditions inside each group are combined.</p><form className="flow-filter-builder" onSubmit={applyFilters}><section className="flow-filter-section include"><div className="flow-filter-heading"><div><span className="flow-filter-eyebrow">MATCH ANY GROUP</span><h3>Include flows</h3><p className="muted">Narrow the review queue to relevant traffic. Up to 20 groups.</p></div><button type="button" className="flow-filter-add" aria-label="Add filter" disabled={draft.include.length >= 20} onClick={() => setDraft(current => ({ ...current, include: [...current.include, newFlowFilter()] }))}><span>+</span> Add group</button></div>{draft.include.map((filter, index) => <FlowFilterGroup key={`include-${index}`} kind="Filter" index={index} filter={filter} onChange={updated => setDraft(current => ({ ...current, include: current.include.map((item, itemIndex) => itemIndex === index ? updated : item) }))} onRemove={() => setDraft(current => ({ ...current, include: current.include.filter((_, itemIndex) => itemIndex !== index) }))} />)}{draft.include.length === 0 && <div className="flow-filter-empty"><strong>No include filters</strong><span>All flows will be considered before exclusions.</span></div>}</section><section className="flow-filter-section exclude"><div className="flow-filter-heading"><div><span className="flow-filter-eyebrow">REMOVE ANY MATCH</span><h3>Filter out patterns</h3><p className="muted">Hide known noise, infrastructure, or reviewed traffic. Up to 20 patterns.</p></div><button type="button" className="flow-filter-add exclude" aria-label="Add filter out" disabled={draft.exclude.length >= 20} onClick={() => setDraft(current => ({ ...current, exclude: [...current.exclude, newFlowFilter()] }))}><span>+</span> Add pattern</button></div>{draft.exclude.map((filter, index) => <FlowFilterGroup key={`exclude-${index}`} kind="Filter out" index={index} filter={filter} onChange={updated => setDraft(current => ({ ...current, exclude: current.exclude.map((item, itemIndex) => itemIndex === index ? updated : item) }))} onRemove={() => setDraft(current => ({ ...current, exclude: current.exclude.filter((_, itemIndex) => itemIndex !== index) }))} />)}{draft.exclude.length === 0 && <div className="flow-filter-empty exclude"><strong>No filter-out patterns configured</strong><span>Add trusted IPs, CIDRs, or protocol patterns to remove noise.</span></div>}</section><div className="flow-filter-toolbar"><div><span className={`flow-filter-state ${filtersDirty ? 'dirty' : ''}`}>{filtersDirty ? 'Unapplied changes' : 'Filters applied'}</span><small>{draft.include.length} include · {draft.exclude.length} exclude groups</small></div><div className="actions"><button type="button" className="secondary" onClick={resetFilters}>Reset</button><button disabled={!filtersDirty}>Apply filters</button></div></div></form><div className="flow-export-actions"><div><strong>Filtered packet capture</strong><p className="muted">Exports decoded packets using the last applied filters. Payload-only applies per packet.</p></div><RoleControl minimum="ANALYST"><button type="button" disabled={exporting} onClick={downloadFilteredCapture}>{exporting ? 'Preparing capture…' : 'Download filtered capture'}</button></RoleControl></div></>}{exporting && !visible && !exportNotice && <p role="status">Preparing capture…</p>}{exportNotice && <p role="status" className="success">{exportNotice}</p>}{exportError && <p role="alert" className="error">{exportError}</p>}<AsyncState query={query} empty={data => items(data).length === 0}>{data => <><div className="table-wrap" {...flowScrollProps('Scrollable analysis flows', visible)}><table aria-label={visible ? "Analysis flows" : "Flow operation status"}>{visible && <thead><tr><th>Observed</th><th>Direction</th><th>Endpoints</th><th>Protocol</th><th>Volume</th><th>Payload features</th><th>Current label</th><th>Review</th></tr></thead>}<tbody>{items(data).map(flow => <FlowReviewRow key={flow.flow_id} flow={flow} onInvestigate={onInvestigate} visible={visible} />)}</tbody></table></div>{visible && <FlowPagination data={data} page={page} onPage={setPage}/>}</>}</AsyncState></section>;
+  return <section className={visible ? "panel compact" : undefined} aria-label={visible ? undefined : "Flow operation status"}><TrafficReanalysisActions job={job} intentOwner={JSON.stringify([draft, filters])} selection={{ include_filters: filters.include.map(serializedFlowFilter).filter(filter => Object.keys(filter).length), exclude_filters: filters.exclude.map(serializedFlowFilter).filter(filter => Object.keys(filter).length) }} visible={visible}/>{visible && <><h2>All analysis flows</h2><RetainedFlowScopeWarning/><FlowFilterReuse key={jobId} draft={draft} onApply={next => { setDraft(next); setFilters(next); setPage(1); setExportNotice(''); setExportError(''); }}/>{trafficSelection && <><p>{t('This table reviews only this child’s selected traffic; it does not preview the full original source.', '이 표는 자식 작업에서 선택된 트래픽만 검토하며 전체 원본을 미리 보여주지 않습니다.')}</p><p>{t('New criteria replace the selection against the original retained source, not just this child’s rows.', '새 조건은 이 자식 작업의 행이 아니라 보존된 원본 전체에 대해 선택을 대체합니다.')}</p><Link to={`/analyses/${encodeURIComponent(trafficSelection.source_job_id)}`}>{t('Review original traffic to choose replacement criteria', '원본 트래픽에서 대체 조건 검토')}</Link></>}<p className="muted">Build a focused review queue, then remove known noise. Conditions inside each group are combined.</p><form className="flow-filter-builder" onSubmit={applyFilters}><section className="flow-filter-section include"><div className="flow-filter-heading"><div><span className="flow-filter-eyebrow">MATCH ANY GROUP</span><h3>Include flows</h3><p className="muted">Narrow the review queue to relevant traffic. Up to 20 groups.</p></div><button type="button" className="flow-filter-add" aria-label="Add filter" disabled={draft.include.length >= 20} onClick={() => setDraft(current => ({ ...current, include: [...current.include, newFlowFilter()] }))}><span>+</span> Add group</button></div>{draft.include.map((filter, index) => <FlowFilterGroup key={`include-${index}`} kind="Filter" index={index} filter={filter} onChange={updated => setDraft(current => ({ ...current, include: current.include.map((item, itemIndex) => itemIndex === index ? updated : item) }))} onRemove={() => setDraft(current => ({ ...current, include: current.include.filter((_, itemIndex) => itemIndex !== index) }))} />)}{draft.include.length === 0 && <div className="flow-filter-empty"><strong>No include filters</strong><span>All flows will be considered before exclusions.</span></div>}</section><section className="flow-filter-section exclude"><div className="flow-filter-heading"><div><span className="flow-filter-eyebrow">REMOVE ANY MATCH</span><h3>Filter out patterns</h3><p className="muted">Hide known noise, infrastructure, or reviewed traffic. Up to 20 patterns.</p></div><button type="button" className="flow-filter-add exclude" aria-label="Add filter out" disabled={draft.exclude.length >= 20} onClick={() => setDraft(current => ({ ...current, exclude: [...current.exclude, newFlowFilter()] }))}><span>+</span> Add pattern</button></div>{draft.exclude.map((filter, index) => <FlowFilterGroup key={`exclude-${index}`} kind="Filter out" index={index} filter={filter} onChange={updated => setDraft(current => ({ ...current, exclude: current.exclude.map((item, itemIndex) => itemIndex === index ? updated : item) }))} onRemove={() => setDraft(current => ({ ...current, exclude: current.exclude.filter((_, itemIndex) => itemIndex !== index) }))} />)}{draft.exclude.length === 0 && <div className="flow-filter-empty exclude"><strong>No filter-out patterns configured</strong><span>Add trusted IPs, CIDRs, or protocol patterns to remove noise.</span></div>}</section><div className="flow-filter-toolbar"><div><span className={`flow-filter-state ${filtersDirty ? 'dirty' : ''}`}>{filtersDirty ? 'Unapplied changes' : 'Filters applied'}</span><small>{draft.include.length} include · {draft.exclude.length} exclude groups</small></div><div className="actions"><button type="button" className="secondary" onClick={resetFilters}>Reset</button><button disabled={!filtersDirty}>Apply filters</button></div></div></form><div className="flow-export-actions"><div><strong>Filtered packet capture</strong><p className="muted">Exports decoded packets using the last applied filters. Payload-only applies per packet.</p></div><RoleControl minimum="ANALYST"><button type="button" disabled={exporting} onClick={downloadFilteredCapture}>{exporting ? 'Preparing capture…' : 'Download filtered capture'}</button></RoleControl></div></>}{exporting && !visible && !exportNotice && <p role="status">Preparing capture…</p>}{exportNotice && <p role="status" className="success">{exportNotice}</p>}{exportError && <p role="alert" className="error">{exportError}</p>}
+    <AsyncState query={query} empty={data => items(data).length === 0}>{data => <>
+      <div className="table-wrap" {...flowScrollProps('Scrollable analysis flows', visible)}><table aria-label={visible ? "Analysis flows" : "Flow operation status"}>
+        {visible && <thead><tr><th>Observed</th><th>Direction</th><th>Endpoints</th><th>Protocol</th><th>Volume</th><th>Payload features</th><th>Current label</th><th>Review</th></tr></thead>}
+        <tbody>{items(data).map(flow => <FlowReviewRow key={flow.flow_id} flow={flow} pageHash={pageHash} publications={publications} onInvestigate={onInvestigate} visible={visible} />)}</tbody>
+      </table></div>
+      {visible && <FlowPagination data={data} page={page} onPage={setPage}/>}
+    </>}</AsyncState>
+  </section>;
 }
 
 function FlowPagination({ data, page, onPage }: { data: Page<FlowRecordReview>; page: number; onPage: (page: number) => void }) {
@@ -182,6 +220,7 @@ type RetainedFlowOwner = { key: string; flow: FlowRecordReview; scope: string; p
 export function FlowReviewPanel({ candidate, navigation, visible = true, available = true }: { candidate: Candidate; navigation: ReturnType<typeof useCandidateDetailSelection>; visible?: boolean; available?: boolean }) {
   const client = useQueryClient();
   const lifetime = useFlowOwnerLifetime();
+  const publications = usePublicationChanges(candidate.job_id, client.getQueryData<Job>(['job', candidate.job_id]));
   const page = navigation.page;
   const [selected, setSelected] = useState<string>();
   const restoredIntent = useRef('');
@@ -210,8 +249,11 @@ export function FlowReviewPanel({ candidate, navigation, visible = true, availab
     if (selected === owner.key) { setSelected(undefined); navigation.changeFlow(); }
     setCapacityNotice('');
   };
+  const queryKey = ['candidate-flows', candidate.job_id, candidate.candidate_ip, page];
+  const flowEpoch = useFlowLabelPages(candidate.job_id, hashKey(queryKey));
   const query = useQuery<Page<FlowRecordReview>, Error>({
-    queryKey: ['candidate-flows', candidate.job_id, candidate.candidate_ip, page],
+    queryKey,
+    meta: { flowEpoch },
     queryFn: () => api.get(`/analysis-jobs/${encodeURIComponent(candidate.job_id ?? '')}/flows?candidate_ip=${encodeURIComponent(candidate.candidate_ip)}&page=${page}&page_size=50&analysis_scope=true`),
     enabled: visible && available && Boolean(candidate.job_id),
   });
@@ -267,7 +309,7 @@ export function FlowReviewPanel({ candidate, navigation, visible = true, availab
     {visible && <><h2>Flow review</h2><div className="warning" aria-label="Analysis-scoped candidate flows"><p lang="en">Analysis target scope is applied to this list. Broader retained source traffic is available in All analysis flows. Existing capture/PCAP export actions retain their original source and filter scope and may include traffic outside Target IP.</p><p lang="ko">이 목록에는 분석 대상 IP 범위가 적용됩니다. 더 넓은 보존 원본 트래픽은 All analysis flows에서 확인하세요. 기존 캡처·PCAP 내보내기는 원래 원본과 필터 범위를 유지하므로 대상 IP 밖 트래픽을 포함할 수 있습니다.</p></div><p className="muted">Inspect a retained payload only when needed, then record an analyst verdict. C2 labels can create a reusable, non-reversible payload signature for future analyses.</p>
       {!candidate.job_id ? <p>The source analysis is unavailable, so its flows cannot be reviewed.</p> : <AsyncState query={query} empty={data => items(data).length === 0}>{data => <>
         <div className="table-wrap" {...flowScrollProps('Scrollable candidate flows')}><table aria-label="Candidate flows"><thead><tr><th>Observed</th><th>Endpoints</th><th>Current label</th><th>Review</th></tr></thead><tbody>{items(data).map(flow => <tr key={flow.flow_id}>
-          <td>{fmt(flow.timestamp)}</td><td>{flow.source_ip} → {flow.destination_ip}<small>{flow.protocol} · {flow.direction}</small></td><td>{flow.current_label?.verdict ?? 'Unreviewed'}</td>
+          <td>{fmt(flow.timestamp)}</td><td>{flow.source_ip} → {flow.destination_ip}<small>{flow.protocol} · {flow.direction}</small></td><td>{flowLabelText(flow)}</td>
           <td><button type="button" aria-expanded={selectedKey === JSON.stringify([scope, flow.flow_id])} onClick={() => inspect(flow)}>Inspect flow {flow.flow_id}</button></td>
         </tr>)}</tbody></table></div><FlowPagination data={data} page={page} onPage={next => { setSelected(undefined); navigation.changeFlow(undefined, next); }}/>
       </>}</AsyncState>}
@@ -276,22 +318,28 @@ export function FlowReviewPanel({ candidate, navigation, visible = true, availab
     {capacityNotice && <p role="alert">{capacityNotice}</p>}
     {flowMissing && <p role="status">Selected flow is not available on this source page. Select a retained flow explicitly.</p>}
     <div className="table-wrap" {...flowScrollProps('Scrollable selected flow', visible && owners.length > 0)}><table aria-label="Selected candidate flow">{owners.map(owner => {
-      // Refresh label presentation, not the retained operation/draft or its latched authority.
-      const currentFlow = available && owner.authority.current && owner.scope === scope && owner.page === page && query.isSuccess && (query.data.page === undefined || query.data.page === page)
-        ? items(query.data).find(flow => flow.flow_id === owner.flow.flow_id && flow.job_id === owner.flow.job_id)
+      // A failed refetch still has the last accepted page. Never substitute the
+      // label from initial inspection for it, even for a pinned off-page draft.
+      const accepted = owner.page === page ? query.data : client.getQueryData<Page<FlowRecordReview>>(['candidate-flows', candidate.job_id, candidate.candidate_ip, owner.page]);
+      const currentFlow = available && owner.authority.current && owner.scope === scope && accepted && (accepted.page === undefined || accepted.page === owner.page)
+        ? items(accepted).find(flow => flow.flow_id === owner.flow.flow_id && flow.job_id === owner.flow.job_id)
         : undefined;
-      const flow = currentFlow ? { ...owner.flow, current_label: currentFlow.current_label } : owner.flow;
-      return <tbody key={owner.key} aria-label={`Retained flow review ${owner.flow.flow_id}`}><FlowReviewRow flow={flow} authority={owner.authority} retention={owner.retention} onRetentionChange={retentionChanged} onRelease={() => releaseOwner(owner)} candidateIp={candidate.candidate_ip} visible={visible && !historyRetired && selectedKey === owner.key && owner.page === page && owner.authority.current}/></tbody>;
+      const flow = currentFlow ? { ...owner.flow, current_label: currentFlow.current_label, current_label_unresolved: currentFlow.current_label_unresolved } : owner.flow;
+      const pageHash = hashKey(['candidate-flows', candidate.job_id, candidate.candidate_ip, owner.page]);
+      return <tbody key={owner.key} aria-label={`Retained flow review ${owner.flow.flow_id}`}><FlowReviewRow flow={flow} pageHash={pageHash} publications={publications} authority={owner.authority} retention={owner.retention} onRetentionChange={retentionChanged} onRelease={() => releaseOwner(owner)} candidate={candidate} visible={visible && !historyRetired && selectedKey === owner.key && owner.page === page && owner.authority.current}/></tbody>;
     })}</table></div>
   </section>;
 }
 
-function FlowReviewRow({ flow, candidateIp, onInvestigate, visible = true, authority, retention, onRetentionChange, onRelease }: { retention?: RetainedFlowOwner['retention']; onRetentionChange?: () => void; onRelease?: () => void; authority?: FlowAuthority; visible?: boolean; flow: FlowRecordReview; candidateIp?: string; onInvestigate?: (ip: string, side: InvestigationSelection['side']) => void }) {
+type GuidanceRead = { source: GuidanceSource; token?: FlowAuthority };
+
+function FlowReviewRow({ flow, pageHash, publications, candidate, onInvestigate, visible = true, authority, retention, onRetentionChange, onRelease }: { pageHash: string; publications: ReturnType<typeof usePublicationChanges>; retention?: RetainedFlowOwner['retention']; onRetentionChange?: () => void; onRelease?: () => void; authority?: FlowAuthority; visible?: boolean; flow: FlowRecordReview; candidate?: Candidate; onInvestigate?: (ip: string, side: InvestigationSelection['side']) => void }) {
   const client = useQueryClient();
   const navigate = useNavigate();
   const lifetime = useFlowOwnerLifetime();
+  const [epoch] = useState(() => captureAuthentication().epoch);
   // Also fence job-flow rows, which have no candidate source authority token.
-  const authorityCurrent = (token?: FlowAuthority) => lifetime.current && flowAuthorityCurrent(token);
+  const authorityCurrent = (token?: FlowAuthority) => lifetime.current && captureAuthentication().epoch === epoch && flowAuthorityCurrent(token);
   const [verdict, setVerdict] = useState<'C2' | 'BENIGN'>();
   const [confidence, setConfidence] = useState<'CONFIRMED' | 'HIGH' | 'MEDIUM'>('HIGH');
   const [note, setNote] = useState('');
@@ -310,16 +358,48 @@ function FlowReviewRow({ flow, candidateIp, onInvestigate, visible = true, autho
     mutationFn: token => { requireAuthority(token); return api.get(`/analysis-jobs/${encodeURIComponent(flow.job_id)}/flows/${encodeURIComponent(flow.flow_id)}/payload-preview`); },
     onSettled: () => { admitted.current.delete('preview'); },
   });
-  const guidance = useMutation<DetectionGuidance, Error, FlowAuthority | undefined>({
-    mutationFn: token => { requireAuthority(token); return api.get(`/analysis-jobs/${encodeURIComponent(flow.job_id)}/flows/${encodeURIComponent(flow.flow_id)}/detection-guidance`); },
-    onSettled: () => { admitted.current.delete('guidance'); },
+  const { source, latest, beginPublication, confirmPublication, acceptSave, matches } = useGuidanceSource(flow, pageHash, publications, candidate);
+  const activeRead = useRef<GuidanceRead | undefined>(undefined);
+  const pendingSaveRead = useRef<GuidanceRead | undefined>(undefined);
+  const liveRead = (read?: GuidanceRead) => read && activeRead.current === read && read.source === latest.current && read.token === authority;
+  const guidance = useMutation<DetectionGuidance, Error, GuidanceRead>({
+    mutationFn: read => {
+      requireAuthority(read.token);
+      if (!liveRead(read)) throw new Error('Guidance source changed.');
+      return api.get(`/analysis-jobs/${encodeURIComponent(flow.job_id)}/flows/${encodeURIComponent(flow.flow_id)}/detection-guidance`);
+    },
+    onSuccess: (result, read) => {
+      if (!liveRead(read) || !authorityCurrent(read.token) || !flow.external_ip ||
+          result.flow_id !== flow.flow_id || result.candidate_ip !== flow.external_ip) return;
+      const saved = publicationSummary(result.actual_publication);
+      if (saved) confirmPublication(read.source, saved.observation, saved.publishedScore);
+    },
+    onSettled: () => {
+      admitted.current.delete('guidance');
+      const next = pendingSaveRead.current;
+      pendingSaveRead.current = undefined;
+      if (next) readGuidance(next.source, next.token);
+    },
   });
-  const guidedReanalysis = useMutation<Job, Error, FlowAuthority | undefined>({
-    mutationFn: token => { requireAuthority(token); return api.post(`/analysis-jobs/${encodeURIComponent(flow.job_id)}/reanalyze`, {
-      idempotency_key: idempotencyKey(),
-      ...guidance.data?.recommended_reanalysis,
-    }); },
-    onSuccess: (created, token) => { if (authorityCurrent(token)) navigate(`/analyses/${encodeURIComponent(created.id)}`); else setNotice('Source flow reanalysis created; source selection retired.'); },
+  const readGuidance = (owner: GuidanceSource, token?: FlowAuthority) => {
+    if (owner !== latest.current) return;
+    admit('guidance', token, () => {
+      beginPublication();
+      activeRead.current = { source: owner, token };
+      guidance.mutate(activeRead.current);
+    });
+  };
+  const read = liveRead(guidance.variables) && (matches || (!flow.current_label && !flow.current_label_unresolved)) ? guidance.variables : undefined;
+  const guidedReanalysis = useMutation<Job, Error, { read: GuidanceRead; settings: DetectionGuidance['recommended_reanalysis'] }>({
+    mutationFn: ({ read, settings }) => {
+      requireAuthority(read.token);
+      if (!liveRead(read)) throw new Error('Guidance source changed.');
+      return api.post(`/analysis-jobs/${encodeURIComponent(flow.job_id)}/reanalyze`, {
+        idempotency_key: idempotencyKey(),
+        ...settings,
+      });
+    },
+    onSuccess: (created, { read }) => { if (authorityCurrent(read.token)) navigate(`/analyses/${encodeURIComponent(created.id)}`); else setNotice('Source flow reanalysis created; source selection retired.'); },
     onSettled: () => { admitted.current.delete('reanalysis'); },
   });
   const label = useMutation<{ label: FlowLabel; signature?: PayloadSignature | null }, Error, FlowAuthority | undefined>({
@@ -333,19 +413,25 @@ function FlowReviewRow({ flow, candidateIp, onInvestigate, visible = true, autho
       signature_description: verdict === 'C2' && createSignature ? note : '',
     }); },
     onSuccess: (result, token) => {
+      if (captureAuthentication().epoch !== epoch) return;
       setNotice(result.signature ? `C2 label and signature "${result.signature.name}" saved.` : `${result.label.verdict} label saved.`);
-      if (result.label.verdict === 'C2') admit('guidance', token, () => guidance.mutate(token));
+      if (authorityCurrent(token)) {
+        const saved = acceptSave(result.label);
+        if (saved && result.label.verdict === 'C2') {
+          if (admitted.current.has('guidance')) pendingSaveRead.current = { source: saved, token };
+          else readGuidance(saved, token);
+        }
+      }
       setVerdict(undefined);
       setNote('');
-      client.invalidateQueries({ queryKey: ['candidate-flows', flow.job_id] });
-      client.invalidateQueries({ queryKey: ['job-flows', flow.job_id] });
+      refreshFlowLabels(client, flow, result.label, epoch);
       client.invalidateQueries({ queryKey: ['payload-signatures'] });
     },
     onSettled: () => { admitted.current.delete('label'); },
   });
   const pending = admitted.current.size > 0 || preview.isPending || guidance.isPending || label.isPending || guidedReanalysis.isPending;
   const dirty = Boolean(verdict || note);
-  const pinned = pending || dirty || Boolean(preview.data || preview.error || guidance.data || guidance.error || label.error || guidedReanalysis.error || notice);
+  const pinned = pending || dirty || Boolean(preview.data || preview.error || (read && (guidance.data || guidance.error)) || label.error || guidedReanalysis.error || notice);
   if (retention) { retention.pinned = pinned; retention.pending = pending; }
   useEffect(() => { onRetentionChange?.(); }, [pinned, pending, onRetentionChange]);
   const releaseControl = onRelease && <button type="button" disabled={pending} onClick={() => { if (!pending) onRelease(); }}>{dirty ? 'Discard draft and release' : 'Acknowledge and release'} {flow.flow_id}</button>;
@@ -355,7 +441,7 @@ function FlowReviewRow({ flow, candidateIp, onInvestigate, visible = true, autho
     setNotice('');
     setVerdict(nextVerdict);
     setCreateSignature(nextVerdict === 'C2');
-    if (nextVerdict === 'C2' && !signatureName) setSignatureName(`${flow.protocol} ${flow.external_ip ?? candidateIp ?? 'unknown'} payload`);
+    if (nextVerdict === 'C2' && !signatureName) setSignatureName(`${flow.protocol} ${flow.external_ip ?? candidate?.candidate_ip ?? 'unknown'} payload`);
   };
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -366,11 +452,23 @@ function FlowReviewRow({ flow, candidateIp, onInvestigate, visible = true, autho
     <small>{flow.job_id} · {flow.flow_id}{authority && !authority.current ? ' · Source selection retired; no new actions.' : ''}</small>
     {dirty && <p>Draft retained for {flow.flow_id}.</p>}
     {(preview.isPending || guidance.isPending) && <p role="status">{flow.flow_id} · Reading…</p>}
-    {preview.error && <p role="alert">{preview.error.message}</p>}{guidance.error && <p role="alert">{guidance.error.message}</p>}
+    {preview.error && <p role="alert">{preview.error.message}</p>}{read && guidance.error && <p role="alert">{guidance.error.message}</p>}
     {releaseControl}
     {(label.isPending || guidedReanalysis.isPending) && <p role="status">{flow.flow_id} · {label.isPending ? 'Saving…' : 'Creating reanalysis…'}</p>}
     {label.error && <p role="alert">{label.error.message}</p>}{guidedReanalysis.error && <p role="alert">{guidedReanalysis.error.message}</p>}{notice && <p role="status">{notice}</p>}
   </td></tr> : null;
+  const current = flow.current_label_unresolved ? null : flow.current_label;
+  const previousWrite = guidedReanalysis.variables && guidedReanalysis.variables.read !== read;
+  const reanalyze = () => {
+    if (!read || !liveRead(read) || !guidance.data) return;
+    const settings = guidance.data.recommended_reanalysis;
+    admit('reanalysis', authority, () => guidedReanalysis.mutate({ read, settings }));
+  };
+  const closeGuide = () => {
+    if (!liveRead(read)) return;
+    activeRead.current = undefined;
+    guidance.reset();
+  };
   return <Fragment>
     {releaseControl && <tr><td colSpan={8}>{releaseControl}</td></tr>}
     <tr className="flow-review-row">
@@ -380,16 +478,82 @@ function FlowReviewRow({ flow, candidateIp, onInvestigate, visible = true, autho
       <td>{flow.protocol}<small>External service {flow.service_port ?? 'unknown'}</small></td>
       <td>{(flow.packet_count ?? 0).toLocaleString()} packets<small>{formatBytes(flow.total_bytes)}</small></td>
       <td>{flow.has_payload ? <><span>{formatBytes(flow.payload_length)}</span><small>entropy {formatValue(flow.payload_entropy)} · printable {flow.payload_printable_ratio === undefined ? 'unknown' : `${Math.round(flow.payload_printable_ratio * 100)}%`}</small><small className="hash-value">SHA-256 {flow.payload_hash?.slice(0, 16)}… · SimHash {flow.payload_simhash ?? 'unavailable'}</small></> : <span className="muted">No payload</span>}</td>
-      <td>{flow.current_label ? <><span className={`badge ${flow.current_label.verdict === 'C2' ? 'critical' : 'low'}`}>{flow.current_label.verdict}</span><small>{flow.current_label.confidence} · {fmt(flow.current_label.created_at)}</small><small>{flow.current_label.note}</small></> : <span className="muted">Unreviewed</span>}</td>
-      <td><div className="row-actions"><button type="button" className="secondary" disabled={!flow.has_payload || preview.isPending} aria-label={`Preview payload ${flow.flow_id}`} onClick={() => admit('preview', authority, () => preview.mutate(authority))}>{preview.isPending ? 'Loading…' : 'Preview payload'}</button><RoleControl minimum="ANALYST"><button type="button" className="danger" disabled={label.isPending} aria-label={`Mark C2 ${flow.flow_id}`} onClick={() => startReview('C2')}>Mark C2</button></RoleControl><RoleControl minimum="ANALYST"><button type="button" className="secondary" disabled={label.isPending} aria-label={`Mark benign ${flow.flow_id}`} onClick={() => startReview('BENIGN')}>Mark benign</button></RoleControl>{flow.current_label?.verdict === 'C2' && <button type="button" className="secondary" disabled={guidance.isPending} aria-label={`탐지 조정 가이드 ${flow.flow_id}`} onClick={() => admit('guidance', authority, () => guidance.mutate(authority))}>{guidance.isPending ? '가이드 계산 중…' : '탐지 조정 가이드'}</button>}</div></td>
+      <td>{current ? <><span className={`badge ${current.verdict === 'C2' ? 'critical' : 'low'}`}>{current.verdict}</span><small>{current.confidence} · {fmt(current.created_at)}</small><small>{current.note}</small></> : <span className="muted">{flowLabelText(flow)}</span>}</td>
+      <td><div className="row-actions"><button type="button" className="secondary" disabled={!flow.has_payload || preview.isPending} aria-label={`Preview payload ${flow.flow_id}`} onClick={() => admit('preview', authority, () => preview.mutate(authority))}>{preview.isPending ? 'Loading…' : 'Preview payload'}</button><RoleControl minimum="ANALYST"><button type="button" className="danger" disabled={label.isPending} aria-label={`Mark C2 ${flow.flow_id}`} onClick={() => startReview('C2')}>Mark C2</button></RoleControl><RoleControl minimum="ANALYST"><button type="button" className="secondary" disabled={label.isPending} aria-label={`Mark benign ${flow.flow_id}`} onClick={() => startReview('BENIGN')}>Mark benign</button></RoleControl>{matches && current?.verdict === 'C2' && <button type="button" className="secondary" disabled={guidance.isPending} aria-label={`탐지 조정 가이드 ${flow.flow_id}`} onClick={() => readGuidance(source, authority)}>{guidance.isPending ? '가이드 계산 중…' : '탐지 조정 가이드'}</button>}</div></td>
     </tr>
     {(preview.data || preview.error) && <tr className="expanded-row"><td colSpan={8}><section aria-label={`Payload preview ${flow.flow_id}`} className="payload-preview"><div className="header-actions"><div><strong>Explicit payload preview</strong><small>{preview.data ? `${preview.data.sample_bytes} of ${preview.data.payload_length ?? preview.data.sample_bytes} bytes${preview.data.truncated ? ' (truncated)' : ''}` : 'Preview unavailable'}</small></div><button type="button" className="secondary" onClick={() => preview.reset()}>Close preview</button></div>{preview.error ? <p role="alert" className="error-text">{preview.error.message}</p> : <><p><strong>ASCII</strong></p><pre>{preview.data?.payload_ascii}</pre><p><strong>Hex</strong></p><pre>{preview.data?.payload_hex}</pre></>}</section></td></tr>}
     {verdict && <tr className="expanded-row"><td colSpan={8}><RoleControl minimum="ANALYST"><form className="flow-review-form flow-label-form" onSubmit={submit}><h3>Record {verdict} verdict</h3><div className="grid"><label>Confidence<select value={confidence} onChange={event => setConfidence(event.target.value as typeof confidence)}><option>CONFIRMED</option><option>HIGH</option><option>MEDIUM</option></select></label><label>Analyst note<textarea value={note} onChange={event => setNote(event.target.value)} maxLength={5000} rows={3} required /></label></div>{verdict === 'C2' && <fieldset><legend>Future detection</legend><label className="check"><input type="checkbox" checked={createSignature} onChange={event => setCreateSignature(event.target.checked)} disabled={!flow.has_payload} />Create payload signature</label>{createSignature && <label>Signature name<input value={signatureName} onChange={event => setSignatureName(event.target.value)} maxLength={200} required /></label>}<p className="muted">Exact payload matches alert at high confidence. Structural matches remain monitor-only and keep protocol, direction, and service-port guards.</p></fieldset>}{label.error && <p role="alert" className="error-text">{label.error.message}</p>}<div className="actions"><button disabled={label.isPending}>{label.isPending ? 'Saving…' : `Save ${verdict} label`}</button><button type="button" className="secondary" onClick={() => setVerdict(undefined)}>Cancel</button></div></form></RoleControl></td></tr>}
-    {(guidance.data || guidance.error) && <tr className="expanded-row"><td colSpan={8}><DetectionGuidancePanel headingId={`detection-guidance-${flow.flow_id}`} guidance={guidance.data} error={guidance.error} reanalyzing={guidedReanalysis.isPending} reanalysisError={guidedReanalysis.error} onReanalyze={() => admit('reanalysis', authority, () => guidedReanalysis.mutate(authority))} onClose={() => guidance.reset()} /></td></tr>}
+    {read && (guidance.data || guidance.error) && <tr className="expanded-row"><td colSpan={8}><DetectionGuidancePanel flow={flow} guidance={guidance.data} error={guidance.error} reanalyzing={guidedReanalysis.isPending} reanalysisError={previousWrite ? null : guidedReanalysis.error} onReanalyze={reanalyze} onClose={closeGuide} /></td></tr>}
+    {previousWrite && (guidedReanalysis.isPending || guidedReanalysis.error) && <tr><td colSpan={8}>
+      {guidedReanalysis.isPending ? <p role="status">{flow.flow_id} · Creating reanalysis…</p> : <p role="alert">{guidedReanalysis.error?.message}</p>}
+    </td></tr>}
     {notice && <tr className="expanded-row"><td colSpan={8}><p role="status">{notice}</p></td></tr>}
   </Fragment>;
 }
 
-function DetectionGuidancePanel({ headingId, guidance, error, reanalyzing, reanalysisError, onReanalyze, onClose }: { headingId: string; guidance?: DetectionGuidance; error?: Error | null; reanalyzing: boolean; reanalysisError?: Error | null; onReanalyze: () => void; onClose: () => void }) {
-  return <section className="detection-guidance" aria-labelledby={headingId}><div className="header-actions"><div><h3 id={headingId}>탐지 조정 가이드</h3><p className="muted">수동 C2 판정을 동일 분석 데이터에 다시 대입해 실제 탐지 근거와 최소 점수 조정을 계산했습니다.</p></div><button type="button" className="secondary" onClick={onClose}>가이드 닫기</button></div>{error ? <p role="alert" className="error-text">{error.message}</p> : guidance && <><div className="guidance-score"><strong>{guidance.initially_detected ? '최초 분석에서 탐지됨' : '최초 분석 미탐'}</strong><span>현재 {guidance.current_score}점 · 후보 기준 {guidance.minimum_candidate_score}점 · {guidance.score_gap}점 부족</span>{guidance.suppressed_by_policy && <span className="badge critical">정책으로 억제됨</span>}</div><h4>성립한 탐지 조건</h4>{guidance.conditions.length ? <div className="guidance-grid">{guidance.conditions.map(condition => <article key={`${condition.detector}-${condition.evidence_type}`}><strong title={condition.evidence_type}>{evidenceLabel(condition.evidence_type)}</strong><small title={condition.detector}>{detectorLabel(condition.detector)}</small><span>기본 +{condition.contribution} · 적용 +{condition.weighted_contribution}</span><p>{condition.description}</p><div className="evidence-metrics">{Object.entries(condition.metrics).map(([key, value]) => <span key={key} title={key}><b>{metricLabel(key)}</b><span className="metric-output"><MetricValue name={key} value={value}/></span></span>)}</div></article>)}</div> : <p className="muted">현재 설정에서는 이 외부 IP에 대한 탐지 근거가 생성되지 않았습니다. 생성된 페이로드 서명 또는 탐지 조건 완화를 검토해야 합니다.</p>}<h4>점수 조정 내역</h4>{guidance.adjustments.length ? <ul className="adjustments">{guidance.adjustments.map((adjustment, index) => <li key={`${adjustment.kind}-${index}`}><strong className={adjustment.points < 0 ? 'critical' : 'low'}>{adjustment.points > 0 ? '+' : ''}{adjustment.points}</strong><span>{adjustmentLabel(adjustment.kind)} · {adjustment.explanation}</span></li>)}</ul> : <p className="muted">적용된 감점이나 추가 조정이 없습니다.</p>}<h4>권장 변경</h4>{guidance.recommendations.length ? <div className="guidance-recommendations">{guidance.recommendations.map((recommendation, index) => <article key={recommendation.id ?? `${recommendation.kind}-${recommendation.detector ?? index}`}><div className="header-actions"><strong>{recommendation.detector ? detectorLabel(recommendation.detector) : '탐지 정책 검토'}</strong><span className={`badge ${recommendation.risk === 'HIGH' ? 'critical' : 'medium'}`}>오탐 위험 {recommendation.risk}</span></div><p>{recommendation.rationale}</p><small>예상 {recommendation.projected_score}점 · +{recommendation.score_gain}점</small><small>{recommendation.risk_note}</small></article>)}</div> : <p className="muted">현재 설정에서 추가 점수 조정이 필요하지 않습니다.</p>}{guidance.warnings.map(warning => <p className="guidance-warning" key={warning}>주의: {warning}</p>)}<div className="guidance-actions"><RoleControl minimum="ANALYST"><button type="button" disabled={reanalyzing || !guidance.recommendations.some(item => item.kind === 'DETECTOR_WEIGHT' || item.kind === 'MINIMUM_SCORE')} onClick={onReanalyze}>{reanalyzing ? '재분석 생성 중…' : '추천 설정으로 재분석'}</button></RoleControl>{reanalysisError && <p role="alert" className="error-text">{reanalysisError.message}</p>}</div></>}</section>;
+const nonPublicationReasons = new Map([
+  ['BELOW_MINIMUM', '최소 후보 점수 미달'],
+  ['TOP_N_CAP', '상위 후보 수 제한'],
+  ['POLICY_FILTERED', '당시 정책으로 제외'],
+  ['NO_POST_GATE_EVIDENCE', '탐지 조건 통과 후 남은 근거 없음'],
+  ['UNKNOWN', '확인 불가'],
+]);
+
+// Only saved IP facts can explain publication. Rescoring belongs below this summary.
+function publicationSummary(value: unknown) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  const { scope, status, reason, retention, score, ...extra } = value as Record<string, unknown>;
+  if (Object.keys(extra).length) return;
+  if (scope !== 'IP' || typeof status !== 'string' || typeof reason !== 'string' || typeof retention !== 'string') return;
+  if (score !== null && (typeof score !== 'number' || !Number.isInteger(score) || score < 0 || score > 100)) return;
+  // An absent or invalid summary has the same fallback presentation but is
+  // not a producer observation of uncertainty. Compare only validated fields.
+  const observation = {
+    known: status !== 'UNKNOWN', identity: JSON.stringify([status, reason, retention, score]),
+    retained: retention === 'UNKNOWN' ? undefined : retention === 'RETAINED',
+  };
+  if (status === 'UNKNOWN' && reason === 'UNKNOWN' && retention === 'UNKNOWN' && score === null) return { observation };
+  const original = score === null ? '당시 점수 확인 불가' : `당시 점수 ${score}점`;
+  if (status === 'NOT_PUBLISHED' && retention === 'NOT_RETAINED') {
+    const why = nonPublicationReasons.get(reason);
+    const scored = reason === 'TOP_N_CAP' || reason === 'BELOW_MINIMUM';
+    if (!why || scored !== (score !== null)) return;
+    return { observation, outcome: '미게시', detail: `사유: ${why} · ${scored ? `${original} · ` : ''}현재 미보존` };
+  }
+  const c2 = status === 'C2' && reason === 'PUBLISHED';
+  const communication = status === 'COMMUNICATION_STATUS' && reason === 'COMMUNICATION_STATUS' && (score === null || score === 0);
+  if (!c2 && !communication) return;
+  const retained = retention === 'RETAINED' ? '현재 보존 중' : retention === 'EXCLUDED' ? '게시 후 제외' : retention === 'NOT_RETAINED' ? '게시 후 미보존' : null;
+  if (retained) return { observation, outcome: c2 ? 'C2 후보로 게시' : '통신 상태 후보로 게시', detail: `${original} · ${retained}`, publishedScore: score };
+}
+
+function DetectionGuidancePanel({ flow, guidance, error, reanalyzing, reanalysisError, onReanalyze, onClose }: { flow: FlowRecordReview; guidance?: DetectionGuidance; error?: Error | null; reanalyzing: boolean; reanalysisError?: Error | null; onReanalyze: () => void; onClose: () => void }) {
+  const headingId = `detection-guidance-${flow.flow_id}`;
+  const noEvidence = guidance?.rescore_candidate_present === false;
+  const saved = flow.external_ip && guidance?.flow_id === flow.flow_id && guidance.candidate_ip === flow.external_ip
+    ? publicationSummary(guidance.actual_publication) : undefined;
+  return <section className="detection-guidance" aria-labelledby={headingId}>
+    <div className="header-actions"><h3 id={headingId}>탐지 조정 가이드</h3><button type="button" className="secondary" onClick={onClose}>가이드 닫기</button></div>
+    {error ? <p role="alert" className="error-text">{error.message}</p> : guidance && <>
+      <div className="guidance-score">
+        <h4>IP {flow.external_ip} · 실제 게시 결과: {saved?.outcome ?? '확인 불가'}</h4>
+        <span>{saved?.detail ?? '사유와 보존 상태를 확인할 수 없습니다.'}</span>
+      </div>
+      <p className="muted">IP 단위의 게시 결과이며 이 Flow나 서비스의 C2 판정이 아닙니다.</p>
+      <div className="guidance-score">
+        {noEvidence ? <h4>모의 재평가 · 근거 없음</h4> : <>
+          <h4>모의 재평가 · {guidance.suppressed_by_policy ? '정책으로 억제됨' : guidance.initially_detected ? '점수 기준 충족' : '점수 기준 미충족'}</h4>
+          <span>현재 {guidance.current_score}점 · 후보 기준 {guidance.minimum_candidate_score}점{guidance.score_gap > 0 && ` · ${guidance.score_gap}점 부족`}</span>
+        </>}
+      </div>
+      <h4>모의 재평가에서 성립한 탐지 조건</h4>
+      {guidance.conditions.length ? <div className="guidance-grid">{guidance.conditions.map(condition => <article key={`${condition.detector}-${condition.evidence_type}`}><strong title={condition.evidence_type}>{evidenceLabel(condition.evidence_type)}</strong><small title={condition.detector}>{detectorLabel(condition.detector)}</small><span>기본 +{condition.contribution} · 적용 +{condition.weighted_contribution}</span><p>{condition.description}</p><div className="evidence-metrics">{Object.entries(condition.metrics).map(([key, value]) => <span key={key} title={key}><b>{metricLabel(key)}</b><span className="metric-output"><MetricValue name={key} value={value}/></span></span>)}</div></article>)}</div> : <p className="muted">모의 재평가에서 이 외부 IP에 대한 탐지 근거가 생성되지 않았습니다.</p>}
+      <h4>모의 점수 조정 내역</h4>
+      {guidance.adjustments.length ? <ul className="adjustments">{guidance.adjustments.map((adjustment, index) => <li key={`${adjustment.kind}-${index}`}><strong className={adjustment.points < 0 ? 'critical' : 'low'}>{adjustment.points > 0 ? '+' : ''}{adjustment.points}</strong><span>{adjustmentLabel(adjustment.kind)} · {adjustment.explanation}</span></li>)}</ul> : <p className="muted">적용된 감점이나 추가 조정이 없습니다.</p>}
+      <h4>모의 재평가에 따른 권장 변경</h4>
+      {guidance.recommendations.length ? <div className="guidance-recommendations">{guidance.recommendations.map((recommendation, index) => <article key={recommendation.id ?? `${recommendation.kind}-${recommendation.detector ?? index}`}><div className="header-actions"><strong>{recommendation.detector ? detectorLabel(recommendation.detector) : '탐지 정책 검토'}</strong><span className={`badge ${recommendation.risk === 'HIGH' ? 'critical' : 'medium'}`}>오탐 위험 {recommendation.risk}</span></div><p>{recommendation.rationale}</p>{!noEvidence && <small>예상 {recommendation.projected_score}점 · +{recommendation.score_gain}점</small>}<small>{recommendation.risk_note}</small></article>)}</div> : <p className="muted">모의 재평가에 따른 권장 변경이 없습니다.</p>}
+      {guidance.warnings.map(warning => <p className="guidance-warning" key={warning}>주의: {warning}</p>)}
+      <div className="guidance-actions"><RoleControl minimum="ANALYST"><button type="button" disabled={reanalyzing || !guidance.recommendations.some(item => item.kind === 'DETECTOR_WEIGHT' || item.kind === 'MINIMUM_SCORE')} onClick={onReanalyze}>{reanalyzing ? '재분석 생성 중…' : '추천 설정으로 재분석'}</button></RoleControl>{reanalysisError && <p role="alert" className="error-text">{reanalysisError.message}</p>}</div>
+    </>}
+  </section>;
 }

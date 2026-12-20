@@ -104,9 +104,14 @@ def publish_case(
 ) -> dict[str, Any]:
     if not enabled:
         return {"status": "NOT_EXECUTED", "candidates": []}
-    return replay_publication(
-        job, {"candidates": selected, "candidate_selection": job["candidate_selection"]}
-    )
+    return replay_publication(job, _selection_result(job, selected))
+
+
+def _selection_result(job: dict[str, Any], selected: list[dict[str, Any]]) -> dict[str, Any]:
+    result = {"candidates": selected, "candidate_selection": job["candidate_selection"]}
+    if "c2_policy_trace" in job:
+        result["c2_policy_trace"] = job["c2_policy_trace"]
+    return result
 
 
 def bind_publication_credit(

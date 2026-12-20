@@ -30,6 +30,10 @@
 | 후보 결과 저장·교체, 단건/필터/page/ref/set 조회 | `controller/src/c2hunter_controller/_candidate_result_storage.py` | workflow 변경, job publication/삭제, schema 변경, 새 transaction 정책 |
 | 후보 판단/조치/TI/MISP 이력, claim, workflow 집계 | `controller/src/c2hunter_controller/_candidate_workflow_storage.py` | 후보 결과 replacement/page/ref, publication, provider 실행, 새 transaction 정책 |
 | 분석용 도메인 값/프로토콜 | `analysis/src/c2hunter_analysis/domain.py` | FastAPI/Pydantic/저장소 구현 |
+| 도메인 접미사 검증과 레이블 비교 | `analysis/src/c2hunter_analysis/domain_suffix.py` | 사용자 입력 재작성, 외부 DNS 조회 |
+| 작업별 정책 시각·서비스 근거와 점수 | `analysis/src/c2hunter_analysis/c2_policy.py`, `analysis/src/c2hunter_analysis/service_scoring.py` | 기본 정책 변경, 서비스 간 점수 합산 |
+| 명령 구간과 대상별 비교 | `analysis/src/c2hunter_analysis/command_episodes.py` | legacy 명령 창 변경, 후보 게시 |
+| IP별 최초 선정 기록과 게시 검증 | `analysis/src/c2hunter_analysis/policy_trace.py`, `controller/src/c2hunter_controller/policy_publication.py` | 탐지 재실행, Worker 인증, 저장소 트랜잭션 |
 | detector registry와 공통 실행 순서 | `analysis/src/c2hunter_analysis/detectors.py` | 추출된 beacon family의 재구현 |
 | evidence 생성/그룹·역할 helper | `analysis/src/c2hunter_analysis/_detector_common.py` | registry 역참조, transport |
 | packet/directional/단일-host beacon | `analysis/src/c2hunter_analysis/detector_beacons.py` | 최종 candidate 점수/저장 |
@@ -55,6 +59,8 @@
 | opt-in 탐지 단계 관측 | `controller/src/c2hunter_controller/jobs.py` | `evaluate_candidates` | `controller/tests/test_c2_evaluation_trace.py` | `test_observer_exposes_target_filter_before_detector_execution` |
 | C2 관측 모델과 요약 | `analysis/src/c2hunter_analysis/protocol_observations.py` | `summarize_observations` | `controller/tests/test_c2_observation_contract.py` | `test_summary_of_mixed_observations_preserves_unknown_and_sampled_counts` |
 | C2 데이터셋 관측 고정·결과 검증 | `controller/src/c2hunter_controller/observation_publication.py` | `admit_observations` | `controller/tests/test_observation_publication.py` | `test_forged_worker_summary_fails_before_candidate_publication` |
+| C2 최초 선정·상한·정책 결합 | `analysis/src/c2hunter_analysis/policy_trace.py` | `build_policy_trace` | `controller/tests/test_c2_policy_trace.py` | `test_trace_binds_job_and_saved_policy_not_just_counts` |
+| C2 정책 결과 검증과 공개 범위 | `controller/src/c2hunter_controller/policy_publication.py` | `admit_policy` | `controller/tests/test_c2_policy_publication.py` | `test_incompatible_result_is_terminal_without_partial_publication` |
 | Python 복잡도와 크기 | `tools/check_maintainability.py` | `violations` | `controller/tests/test_maintainability_gate.py` | `test_only_one_unmodified_move_can_inherit_debt` |
 | Controller 의존성 | `tools/check_controller_structure.py` | `check_structure` | `controller/tests/test_controller_structure.py` | `test_controller_cannot_import_app_at_runtime` |
 | 실DB 계약 실행 | `tools/repository_contracts.py` | `run_matrix` | `controller/tests/test_repository_contracts_gate.py` | `test_launcher_requires_complete_passing_collection_and_private_fixture` |

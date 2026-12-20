@@ -4,22 +4,37 @@ import hashlib
 import json
 import math
 import uuid
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
-from c2hunter_analysis.ai_candidates import generate_high_recall_candidates
+from c2hunter_analysis.ai_candidates import _peer_and_host, generate_high_recall_candidates
 from c2hunter_analysis.behavior_discovery import (
     MAX_CONTEXT_ITEMS,
+    MAX_INPUT_FLOWS,
+    MAX_SYN_OBSERVATIONS,
+    MAX_TCP_FLAGS,
     BehaviorDiscoveryResult,
+    BehaviorScope,
+    ShadowFlow,
     discover_behavior_candidates,
+    discovery_parameters,
+    prepare_behavior_scope,
 )
 from c2hunter_analysis.c2_input import select_target_records
-from c2hunter_analysis.domain import AnalysisContext, Flow, normalize_tcp_syn_observations
+from c2hunter_analysis.domain import (
+    AllowlistEntry,
+    AnalysisContext,
+    Flow,
+    normalize_tcp_syn_observations,
+)
+from c2hunter_analysis.service_scoring import _ObservationRules
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -110,6 +125,8 @@ SENSITIVE_EVIDENCE_KEYS = {
     "raw_payload",
 }
 MAX_EVIDENCE_BUNDLE_TOKENS = 8192
+_BYTES_PER_TOKEN = 3
+_BUNDLE_TOO_LARGE = "evidence bundle cannot be reduced below the token limit"
 INLINE_EVIDENCE_BUNDLE_BYTES = 64 * 1024
 
 
@@ -334,7 +351,7 @@ def canonical_bundle_json(bundle: CandidateEvidenceBundle) -> str:
 
 def estimate_bundle_tokens(bundle: CandidateEvidenceBundle) -> int:
     """Conservatively estimate tokens from UTF-8 bytes without a provider tokenizer."""
-    return math.ceil(len(canonical_bundle_json(bundle).encode()) / 3)
+    return math.ceil(len(canonical_bundle_json(bundle).encode()) / _BYTES_PER_TOKEN)
 
 
 def _string_value(value: Any) -> str | None:
@@ -345,23 +362,76 @@ def _string_value(value: Any) -> str | None:
     return None
 
 
-def _flow_summary(flows: list[dict[str, Any]]) -> FlowSummary:
+def _summary_times(timestamps: list[str], service_shadow: bool) -> tuple[str | None, str | None]:
+    if not timestamps:
+        return None, None
+    if not service_shadow:
+        return min(timestamps), max(timestamps)
+    times = [datetime.fromisoformat(t) for t in timestamps]
+    return min(times).isoformat(), max(times).isoformat()
+
+
+class _BundleCounts:
+    """Refuse an irreducible shadow map before accumulating or sorting its full union."""
+
+    def __init__(self, service_shadow: bool) -> None:
+        self.counts: Counter[str] = Counter()
+        self.remaining = MAX_EVIDENCE_BUNDLE_TOKENS * _BYTES_PER_TOKEN if service_shadow else None
+
+    def add(self, label: str, count: int = 1) -> None:
+        if self.remaining is not None and label not in self.counts:
+            # The reducer never drops these keys. Even a zero costs the encoded
+            # key plus a colon, one digit and a comma (or the closing brace).
+            self.remaining -= len(_canonical_value(label).encode()) + 3
+            if self.remaining < 0:
+                raise AIAnalysisError(_BUNDLE_TOO_LARGE)
+        self.counts[label] += count
+
+
+def _record_protocol(record: dict[str, Any], service_shadow: bool) -> str:
+    # An observed empty protocol and the literal UNKNOWN are distinct streams.
+    if service_shadow:
+        return cast(str, record["protocol"])
+    return str(record.get("protocol") or "UNKNOWN")
+
+
+def _flow_summary(flows: list[dict[str, Any]], service_shadow: bool = False) -> FlowSummary:
     timestamps = [value for flow in flows if (value := _string_value(flow.get("timestamp")))]
-    directions = Counter(str(flow.get("direction") or "UNKNOWN") for flow in flows)
-    protocols = Counter(str(flow.get("protocol") or "UNKNOWN") for flow in flows)
+    first, last = _summary_times(timestamps, service_shadow)
+    directions, protocols = _BundleCounts(service_shadow), _BundleCounts(service_shadow)
+    for flow in flows:
+        directions.add(str(flow.get("direction") or "UNKNOWN"))
+        protocols.add(_record_protocol(flow, service_shadow))
     return FlowSummary(
         flow_count=len(flows),
         packet_count=sum(max(0, int(flow.get("packet_count") or 0)) for flow in flows),
         total_bytes=sum(max(0, int(flow.get("total_bytes") or 0)) for flow in flows),
-        first_seen=min(timestamps) if timestamps else None,
-        last_seen=max(timestamps) if timestamps else None,
-        directions=dict(sorted(directions.items())),
-        protocols=dict(sorted(protocols.items())),
+        first_seen=first,
+        last_seen=last,
+        directions=dict(sorted(directions.counts.items())),
+        protocols=dict(sorted(protocols.counts.items())),
     )
 
 
-def _protocol_context(flows: list[dict[str, Any]]) -> ProtocolContext:
-    tcp_flag_counts: Counter[str] = Counter()
+def _context_labels(flows: list[dict[str, Any]], field: str) -> list[str]:
+    # Deduplicate *after* slicing, but retain only the smallest 100 prefixes.
+    # Even an over-budget prefix can be displaced by a later short value.
+    labels: list[str] = []
+    for flow in flows:
+        if not flow.get(field):
+            continue
+        label = str(flow[field])[:512]
+        index = bisect_left(labels, label)
+        if index == 100 or (index < len(labels) and labels[index] == label):
+            continue
+        labels.insert(index, label)
+        if len(labels) > 100:
+            labels.pop()
+    return labels
+
+
+def _protocol_context(flows: list[dict[str, Any]], service_shadow: bool = False) -> ProtocolContext:
+    tcp_flag_counts = _BundleCounts(service_shadow)
     tcp_flag_ratio_totals: dict[str, float] = defaultdict(float)
     tcp_flag_ratio_counts: Counter[str] = Counter()
     for flow in flows:
@@ -374,19 +444,16 @@ def _protocol_context(flows: list[dict[str, Any]]) -> ProtocolContext:
                         tcp_flag_ratio_totals[normalized_name] += max(0.0, float(count))
                         tcp_flag_ratio_counts[normalized_name] += 1
                     else:
-                        tcp_flag_counts[normalized_name] += max(0, int(count))
+                        tcp_flag_counts.add(normalized_name, max(0, int(count)))
 
-    def values(field: str) -> list[str]:
-        return sorted({str(flow[field])[:512] for flow in flows if flow.get(field)})[:100]
-
-    tcp_flags: dict[str, int | float] = dict(tcp_flag_counts)
+    tcp_flags: dict[str, int | float] = dict(tcp_flag_counts.counts)
     tcp_flags.update(
         {name: total / tcp_flag_ratio_counts[name] for name, total in tcp_flag_ratio_totals.items()}
     )
     return ProtocolContext(
-        domains=values("domain"),
-        tls_fingerprints=values("tls_fingerprint"),
-        certificate_fingerprints=values("certificate_fingerprint"),
+        domains=_context_labels(flows, "domain"),
+        tls_fingerprints=_context_labels(flows, "tls_fingerprint"),
+        certificate_fingerprints=_context_labels(flows, "certificate_fingerprint"),
         tcp_flags=dict(sorted(tcp_flags.items())),
     )
 
@@ -433,7 +500,7 @@ def _finalize_bundle(bundle: CandidateEvidenceBundle) -> CandidateEvidenceBundle
         if len(description) > 256:
             bundle.evidence[0].description = description[: max(256, len(description) // 2)]
             continue
-        raise AIAnalysisError("evidence bundle cannot be reduced below the token limit")
+        raise AIAnalysisError(_BUNDLE_TOO_LARGE)
     canonical = canonical_bundle_json(bundle)
     encoded = canonical.encode()
     bundle.metadata = BundleMetadata(
@@ -452,6 +519,66 @@ def build_evidence_bundle(
     candidate: dict[str, Any], *, job: dict[str, Any] | None = None
 ) -> CandidateEvidenceBundle:
     return _finalize_bundle(build_unfinalized_evidence_bundle(candidate, job=job))
+
+
+def _bundle_rows(
+    job: dict[str, Any], candidate: dict[str, Any], service_shadow: bool
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    external_ip = str(candidate.get("candidate_ip", ""))
+    if service_shadow:
+        return _service_bundle_rows(job, external_ip, candidate)
+    flows = [
+        dict(item)
+        for item in select_target_records(
+            [item for item in job.get("flow_records", []) if isinstance(item, dict)],
+            job.get("analysis", {}),
+        )
+    ]
+    return flows, [
+        flow
+        for flow in flows
+        if external_ip in {str(flow.get("source_ip", "")), str(flow.get("destination_ip", ""))}
+    ]
+
+
+def _service_bundle_rows(
+    job: dict[str, Any], external_ip: str, candidate: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if _service_input_warning(job):
+        return [], []
+    records: list[dict[str, Any]] = []
+    context = _analysis_context_from_job(job, service_shadow=True, records=records)
+    if context is None:
+        return [], []
+    scope = _saved_exclusions(job).prepare(context)
+    if isinstance(scope, BehaviorDiscoveryResult):
+        return [], []
+    # Follow the gate's stable order even for equal instants with different
+    # offsets. Look up the original record by occurrence, not by its values.
+    by_flow = {id(flow): row for flow, row in zip(context.flows, records, strict=True)}
+    peer = str(ip_address(external_ip))
+    winner = None
+    if candidate["discovery_origin"] == "BEHAVIOR":
+        # Coverage is first, then the winning behavior factors, before prefilter evidence.
+        metrics = candidate["evidence"][1]["metrics"]
+        winner = metrics["host"], metrics["sensor"], metrics["protocol"], metrics["service_port"]
+    all_rows, peer_rows = [], []
+    for flow in scope.context.flows:
+        record = by_flow[id(flow)]
+        all_rows.append(record)
+        endpoint = _peer_and_host(context, flow)
+        if endpoint is None or endpoint[0] != peer:
+            continue
+        key = endpoint[1], flow.sensor_id, flow.protocol.upper(), endpoint[2]
+        if winner is None or key == winner:
+            peer_rows.append(record)
+    return all_rows, peer_rows
+
+
+def _candidate_timestamp(value: datetime | str | None) -> str | None:
+    # Match worker serialization for inline results. Leave other values for EvidenceCandidate
+    # to validate rather than treating malformed timestamps as missing flow observations.
+    return value.isoformat() if isinstance(value, datetime) else value
 
 
 def build_unfinalized_evidence_bundle(
@@ -481,20 +608,13 @@ def build_unfinalized_evidence_bundle(
             )
         )
     source_job = job or {}
-    raw_flows = source_job.get("flow_records", [])
-    flows = [
-        dict(item)
-        for item in select_target_records(
-            [item for item in raw_flows if isinstance(item, dict)],
-            source_job.get("analysis", {}),
-        )
-    ]
-    external_ip = str(candidate.get("candidate_ip", ""))
-    candidate_flows = [
-        flow
-        for flow in flows
-        if external_ip in {str(flow.get("source_ip", "")), str(flow.get("destination_ip", ""))}
-    ]
+    service_shadow = (
+        evidence[0].evidence_type == "BEHAVIOR_COVERAGE"
+        and evidence[0].metrics.get("baseline_scope") == "CURRENT_JOB"
+        and "discovery_origin" in candidate
+        and source_job.get("analysis", {}).get("c2_policy_version") == "service-v1"
+    )
+    flows, candidate_flows = _bundle_rows(source_job, candidate, service_shadow)
     candidate_kind = str(candidate.get("candidate_kind") or "C2")
     if candidate_kind not in {"C2", "COMMUNICATION_STATUS"}:
         candidate_kind = "C2"
@@ -513,14 +633,14 @@ def build_unfinalized_evidence_bundle(
             ],
             protocols=[str(item) for item in candidate.get("protocols", [])[:20]],
             ports=[int(item) for item in candidate.get("ports", [])[:50]],
-            first_seen=candidate.get("first_seen"),
-            last_seen=candidate.get("last_seen"),
+            first_seen=_candidate_timestamp(candidate.get("first_seen")),
+            last_seen=_candidate_timestamp(candidate.get("last_seen")),
         ),
         evidence=evidence,
-        all_flow_summary=_flow_summary(flows),
-        candidate_flow_summary=_flow_summary(candidate_flows),
+        all_flow_summary=_flow_summary(flows, service_shadow),
+        candidate_flow_summary=_flow_summary(candidate_flows, service_shadow),
         data_quality=_data_quality(source_job, flows),
-        protocol_context=_protocol_context(candidate_flows),
+        protocol_context=_protocol_context(candidate_flows, service_shadow),
     )
     return bundle
 
@@ -552,25 +672,51 @@ def validate_assessment_evidence(
         raise AIAnalysisError("non-inconclusive assessment requires supporting evidence")
 
 
-def _analysis_context_from_job(job: dict[str, Any]) -> AnalysisContext | None:
+def _flow_timestamp(value: Any) -> datetime:
+    return datetime.fromisoformat(value) if isinstance(value, str) else value
+
+
+def _flow_window(
+    job: dict[str, Any], flows: list[Flow], service_shadow: bool
+) -> tuple[datetime, datetime]:
+    if not service_shadow:
+        timestamps = [flow.timestamp for flow in flows]
+        return min(timestamps), max(timestamps) + timedelta(microseconds=1)
+    try:
+        start = _flow_timestamp(job["start_time"])
+        end = _flow_timestamp(job["end_time"])
+        if start.utcoffset() is None or end.utcoffset() is None or start >= end:
+            raise ValueError
+        return start, end
+    except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+        raise AIAnalysisError("behavior discovery requires a valid saved window") from None
+
+
+def _analysis_context_from_job(
+    job: dict[str, Any],
+    *,
+    service_shadow: bool = False,
+    records: list[dict[str, Any]] | None = None,
+) -> AnalysisContext | None:
+    flow_type = ShadowFlow if service_shadow else Flow
     flows: list[Flow] = []
-    records = [item for item in job.get("flow_records", []) if isinstance(item, dict)]
-    for stored in select_target_records(records, job.get("analysis", {})):
+    raw = [item for item in job.get("flow_records", []) if isinstance(item, dict)]
+    for stored in select_target_records(raw, job.get("analysis", {})):
         if not isinstance(stored, dict) or not stored.get("timestamp"):
             continue
         try:
-            timestamp = stored["timestamp"]
-            if isinstance(timestamp, str):
-                timestamp = datetime.fromisoformat(timestamp)
             flows.append(
-                Flow(
-                    sensor_id=str(stored.get("sensor_id") or "unknown"),
-                    timestamp=timestamp,
+                flow_type(
+                    # "unknown" can itself be a selected sensor; never alias an empty ID.
+                    sensor_id=stored["sensor_id"]
+                    if service_shadow
+                    else str(stored.get("sensor_id") or "unknown"),
+                    timestamp=_flow_timestamp(stored["timestamp"]),
                     source_ip=str(stored["source_ip"]),
                     destination_ip=str(stored["destination_ip"]),
                     source_port=stored.get("source_port"),
                     destination_port=stored.get("destination_port"),
-                    protocol=str(stored.get("protocol") or "UNKNOWN"),
+                    protocol=_record_protocol(stored, service_shadow),
                     direction=str(stored.get("direction") or "UNKNOWN"),
                     packet_count=int(stored.get("packet_count") or 1),
                     total_bytes=int(stored.get("total_bytes") or 0),
@@ -584,17 +730,17 @@ def _analysis_context_from_job(job: dict[str, Any]) -> AnalysisContext | None:
                     tls_fingerprint=stored.get("tls_fingerprint"),
                     certificate_fingerprint=stored.get("certificate_fingerprint"),
                     domain=stored.get("domain"),
-                    packet_sizes=tuple(stored.get("packet_sizes") or ()),
+                    packet_sizes=() if service_shadow else tuple(stored.get("packet_sizes") or ()),
                     duration_seconds=float(stored.get("duration_seconds") or 0),
                     last_payload_hash=stored.get("last_payload_hash"),
                     tcp_flags=stored.get("tcp_flags"),
                     tcp_flags_observed=bool(stored.get("tcp_flags_observed", False)),
-                    tcp_syn_count=int(stored.get("tcp_syn_count") or 0),
-                    tcp_ack_count=int(stored.get("tcp_ack_count") or 0),
-                    tcp_rst_count=int(stored.get("tcp_rst_count") or 0),
-                    tcp_syn_only_count=int(stored.get("tcp_syn_only_count") or 0),
-                    tcp_syn_ack_count=int(stored.get("tcp_syn_ack_count") or 0),
-                    tcp_ack_only_count=int(stored.get("tcp_ack_only_count") or 0),
+                    tcp_syn_count=_tcp_count(stored, "tcp_syn_count"),
+                    tcp_ack_count=_tcp_count(stored, "tcp_ack_count"),
+                    tcp_rst_count=_tcp_count(stored, "tcp_rst_count"),
+                    tcp_syn_only_count=_tcp_count(stored, "tcp_syn_only_count"),
+                    tcp_syn_ack_count=_tcp_count(stored, "tcp_syn_ack_count"),
+                    tcp_ack_only_count=_tcp_count(stored, "tcp_ack_only_count"),
                     tcp_syn_only_observations=normalize_tcp_syn_observations(
                         stored.get("tcp_syn_only_observations")
                     ),
@@ -604,15 +750,17 @@ def _analysis_context_from_job(job: dict[str, Any]) -> AnalysisContext | None:
                     bidirectional=bool(stored.get("bidirectional", False)),
                 )
             )
+            if records is not None:
+                records.append(stored)
         except (KeyError, TypeError, ValueError):
             continue
     if not flows:
         return None
-    timestamps = [flow.timestamp for flow in flows]
+    start, end = _flow_window(job, flows, service_shadow)
     return AnalysisContext(
         dataset_id=str(job.get("dataset_id") or job.get("id") or "unknown"),
-        start=min(timestamps),
-        end=max(timestamps) + timedelta(microseconds=1),
+        start=start,
+        end=end,
         flows=flows,
         selected_sensors=tuple(str(item) for item in job.get("sensor_ids", [])),
         internal_cidrs=tuple(
@@ -622,14 +770,23 @@ def _analysis_context_from_job(job: dict[str, Any]) -> AnalysisContext | None:
                 ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"),
             )
         ),
-        parameters=dict(job.get("analysis") or {}),
+        parameters=discovery_parameters(job.get("analysis") or {}, multistream=service_shadow),
     )
+
+
+def _tcp_count(stored: dict[str, Any], key: str) -> int:
+    return int(stored.get(key) or 0)
 
 
 def _prefilter_candidate_dicts(
     job: dict[str, Any], *, shadow: bool = False
 ) -> list[dict[str, Any]]:
-    context = _analysis_context_from_job(job)
+    return _prefilter_from_context(job, _analysis_context_from_job(job), shadow=shadow)
+
+
+def _prefilter_from_context(
+    job: dict[str, Any], context: AnalysisContext | None, *, shadow: bool
+) -> list[dict[str, Any]]:
     if context is None:
         return []
     generated: list[dict[str, Any]] = []
@@ -725,6 +882,12 @@ def _ranked_candidate_snapshots(
     job: dict[str, Any], existing: list[dict[str, Any]], limit: int, *, shadow: bool = False
 ) -> list[dict[str, Any]]:
     generated = _prefilter_candidate_dicts(job, shadow=shadow)
+    return _merge_candidate_snapshots(existing, generated, limit)
+
+
+def _merge_candidate_snapshots(
+    existing: list[dict[str, Any]], generated: list[dict[str, Any]], limit: int
+) -> list[dict[str, Any]]:
     generated_by_ip = {str(item["candidate_ip"]): item for item in generated}
     merged: list[dict[str, Any]] = []
     for item in existing:
@@ -749,18 +912,148 @@ def _ranked_candidate_snapshots(
     )[:limit]
 
 
-def _shadow_preselection(
-    job: dict[str, Any], existing: list[dict[str, Any]]
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], BehaviorDiscoveryResult | None]:
-    from .ai_discovery import (
-        MAX_DISCOVERY_INPUT_FLOWS,
-        MAX_SELECTION_CANDIDATES,
+@dataclass(frozen=True)
+class _ShadowPolicy:
+    addresses: set[IPv4Address | IPv6Address]
+    networks: list[IPv4Network | IPv6Network]
+    observations: _ObservationRules
+
+    def excludes_peer(self, peer: str) -> bool:
+        address = ip_address(peer)
+        # Exact IP equality preserves an IPv6 zone; even /128 membership does not.
+        return address in self.addresses or any(address in network for network in self.networks)
+
+    def excludes_row(self, flow: Flow) -> bool:
+        return self.observations.matches(
+            {
+                "domain": flow.domain,
+                "tls_fingerprint": flow.tls_fingerprint,
+                "certificate_fingerprint": flow.certificate_fingerprint,
+            }
+        )
+
+    def prepare(self, context: AnalysisContext) -> BehaviorScope | BehaviorDiscoveryResult:
+        return prepare_behavior_scope(
+            context,
+            multistream=True,
+            exclude_peer=self.excludes_peer,
+            exclude_row=self.excludes_row if self.observations.entries else None,
+        )
+
+
+def _saved_exclusions(job: dict[str, Any]) -> _ShadowPolicy:
+    """Compile peer and observation rules once at the immutable policy instant."""
+    addresses = set()
+    networks = []
+    observations = []
+    try:
+        instant = job["created_at"]
+        if isinstance(instant, str):
+            instant = datetime.fromisoformat(instant)
+        if not isinstance(instant, datetime) or instant.utcoffset() is None:
+            raise ValueError
+        entries = job["allowlist"]
+        if not isinstance(entries, list) or len(entries) > MAX_CONTEXT_ITEMS:
+            raise ValueError
+        for stored in entries:
+            entry = AllowlistEntry.from_mapping(stored)
+            kind = entry.type.upper()
+            if not entry.is_active(instant):
+                continue
+            if kind == "IP":
+                addresses.add(ip_address(entry.value))
+            elif kind == "CIDR":
+                networks.append(ip_network(entry.value, strict=False))
+            elif kind in {"DOMAIN_SUFFIX", "TLS_FINGERPRINT", "CERT_FINGERPRINT"}:
+                observations.append(entry)
+        return _ShadowPolicy(addresses, networks, _ObservationRules(tuple(observations)))
+    except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+        raise AIAnalysisError("behavior discovery requires a valid saved policy") from None
+
+
+def _prefilter_observation(flow: Flow) -> Flow:
+    # The population gate already ran on all observations. Project only the fields used
+    # by prefilter factors: a second gate on the post-exception subset is not equivalent.
+    if not (flow.tcp_flags or flow.tcp_syn_count or flow.tcp_rst_count or flow.tcp_syn_only_count):
+        return flow
+    return ShadowFlow(
+        sensor_id=flow.sensor_id,
+        timestamp=flow.timestamp,
+        source_ip=flow.source_ip,
+        destination_ip=flow.destination_ip,
+        source_port=flow.source_port,
+        destination_port=flow.destination_port,
+        protocol=flow.protocol,
+        direction=flow.direction,
+        packet_count=flow.packet_count,
+        total_bytes=flow.total_bytes,
+        duration_seconds=flow.duration_seconds,
+        payload_hash=flow.payload_hash,
+        payload_simhash=flow.payload_simhash,
+        payload_prefix_hash=flow.payload_prefix_hash,
     )
 
-    if len(job.get("flow_records", [])) > MAX_DISCOVERY_INPUT_FLOWS:
-        raise AIAnalysisError("behavior discovery input exceeds its admission limit")
-    if len(existing) > MAX_SELECTION_CANDIDATES:
-        raise AIAnalysisError("behavior discovery candidate pool exceeds its admission limit")
+
+def _service_discovery(
+    job: dict[str, Any], policy: _ShadowPolicy
+) -> tuple[AnalysisContext | None, BehaviorDiscoveryResult | None]:
+    warning = _service_input_warning(job)
+    if warning is not None:
+        return None, BehaviorDiscoveryResult((), 0, 0, (f"{warning};PEER_COUNTS_NOT_ENUMERATED",))
+    _check_shadow_observations(job)
+    context = _shadow_context(job, service_shadow=True)
+    if context is None:
+        return None, None
+    scope = policy.prepare(context)
+    if isinstance(scope, BehaviorDiscoveryResult):
+        return None, scope
+    result = scope.rank()
+    # Project in a private list after releasing the gate's references. Never hold
+    # two complete 8192-row working populations or rewrite a saved observation.
+    rows = list(scope.context.flows)
+    context = replace(context, flows=rows)
+    del scope
+    for index, flow in enumerate(rows):
+        rows[index] = _prefilter_observation(flow)
+    return context, result
+
+
+def _service_collections_exceeded(job: dict[str, Any]) -> bool:
+    operations = job.get("operations")
+    if not isinstance(operations, dict):
+        operations = {}
+    collections = (
+        job["analysis"],
+        job.get("sensor_ids", []),
+        job.get("internal_networks", []),
+        operations.get("sensors") or {},
+        operations.get("warnings") or [],
+    )
+    return any(len(items) > MAX_CONTEXT_ITEMS for items in collections)
+
+
+def _service_input_warning(job: dict[str, Any]) -> str | None:
+    """Apply the original detector ceilings before compatibility conversion or target filtering."""
+    records = job.get("flow_records", [])
+    if len(records) > MAX_INPUT_FLOWS:
+        return f"INPUT_FLOW_BUDGET_EXCEEDED:{MAX_INPUT_FLOWS}"
+    if _service_collections_exceeded(job):
+        return f"CONTEXT_BUDGET_EXCEEDED:{MAX_CONTEXT_ITEMS}"
+    syn_count = 0
+    for record in records:
+        if not isinstance(record, dict):
+            raise AIAnalysisError("behavior discovery requires valid observations")
+        if len(record.get("tcp_flags") or {}) > MAX_TCP_FLAGS:
+            return f"TCP_FLAG_BUDGET_EXCEEDED:{MAX_TCP_FLAGS}"
+        if len(record.get("packet_sizes") or ()) > 32:
+            return "PACKET_SIZE_BUDGET_EXCEEDED:32"
+        syn_count += len(record.get("tcp_syn_only_observations") or ())
+        if syn_count > MAX_SYN_OBSERVATIONS:
+            return f"SYN_OBSERVATION_BUDGET_EXCEEDED:{MAX_SYN_OBSERVATIONS}"
+    return None
+
+
+def _check_shadow_observations(job: dict[str, Any]) -> None:
     # Legacy compatibility defaults are not observations. Require the raw
     # measurements used by shadow features before invoking that parser.
     for record in job.get("flow_records", []):
@@ -791,8 +1084,57 @@ def _shadow_preselection(
             raise AIAnalysisError(
                 "behavior discovery requires valid timestamp observations"
             ) from None
-    legacy = _ranked_candidate_snapshots(job, existing, MAX_SELECTION_CANDIDATES + 1, shadow=True)
-    context = _analysis_context_from_job(job)
+
+
+def _align_shadow_peers(
+    existing: list[dict[str, Any]], generated: list[dict[str, Any]], behavior: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Merge by address, keeping the saved rule's literal and identity when present."""
+    saved = {ip_address(row["candidate_ip"]): row for row in existing}
+    prefilter: dict[Any, dict[str, Any]] = {}
+    for row in generated:  # already strongest first
+        key = ip_address(row["candidate_ip"])
+        if key not in prefilter:
+            row["candidate_ip"] = saved.get(key, row)["candidate_ip"]
+            prefilter[key] = row
+    for row in behavior:
+        key = ip_address(row["candidate_ip"])
+        row["candidate_ip"] = saved.get(key, prefilter.get(key, row))["candidate_ip"]
+    return list(saved.values()), list(prefilter.values())
+
+
+def _shadow_preselection(
+    job: dict[str, Any], existing: list[dict[str, Any]], *, service_shadow: bool = False
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], BehaviorDiscoveryResult | None]:
+    """The historical builder calls this seam without opting into local comparisons."""
+    from .ai_discovery import MAX_DISCOVERY_INPUT_FLOWS
+
+    if len(job.get("flow_records", [])) > MAX_DISCOVERY_INPUT_FLOWS:
+        raise AIAnalysisError("behavior discovery input exceeds its admission limit")
+    if len(existing) > MAX_SELECTION_CANDIDATES:
+        raise AIAnalysisError("behavior discovery candidate pool exceeds its admission limit")
+    if service_shadow:
+        policy = _saved_exclusions(job)
+        allowed = [row for row in existing if not policy.excludes_peer(row["candidate_ip"])]
+        filtered, result = _service_discovery(job, policy)
+    else:
+        allowed = existing
+        _check_shadow_observations(job)
+        filtered = _shadow_context(job)
+        result = (
+            discover_behavior_candidates(filtered, job_local_shadow=False) if filtered else None
+        )
+    generated = _prefilter_from_context(job, filtered, shadow=True)
+    behavior = _behavior_snapshots(job, result)
+    if service_shadow:
+        allowed, generated = _align_shadow_peers(allowed, generated, behavior)
+        _scope_behavior_snapshots(generated, behavior)
+    legacy = _merge_candidate_snapshots(allowed, generated, MAX_SELECTION_CANDIDATES + 1)
+    return legacy, behavior, result
+
+
+def _shadow_context(job: dict[str, Any], *, service_shadow: bool = False) -> AnalysisContext | None:
+    context = _analysis_context_from_job(job, service_shadow=service_shadow)
     if context is not None:
         operations = job.get("operations")
         sensors = operations.get("sensors", {}) if isinstance(operations, dict) else {}
@@ -807,7 +1149,12 @@ def _shadow_preselection(
                 if isinstance(offset, int | float) and not isinstance(offset, bool):
                     offsets[str(sensor)] = float(offset)
         context = replace(context, clock_offsets_ms=offsets)
-    result = discover_behavior_candidates(context) if context is not None else None
+    return context
+
+
+def _behavior_snapshots(
+    job: dict[str, Any], result: BehaviorDiscoveryResult | None
+) -> list[dict[str, Any]]:
     behavior = []
     for candidate in result.candidates if result else ():
         behavior.append(
@@ -837,7 +1184,48 @@ def _shadow_preselection(
                 ],
             }
         )
-    return legacy, behavior, result
+    return behavior
+
+
+def _scope_behavior_snapshots(legacy: list[dict[str, Any]], behavior: list[dict[str, Any]]) -> None:
+    # Selection merges into its prefilter snapshot by IP. Preserve independent
+    # rule metadata and scores; attribute a behavior-only winner to its stream.
+    winners = {row["candidate_ip"]: row for row in behavior}
+    for row in legacy:
+        winner = winners.get(row.get("candidate_ip"))
+        if winner is not None and row.get("source") == "AI_PREFILTER":
+            for field in ("internal_hosts", "protocols", "ports", "first_seen", "last_seen"):
+                row[field] = winner[field]
+
+
+def _shadow_warnings(job: dict[str, Any], service_shadow: bool, warnings: list[str]) -> None:
+    warnings.append("CAPTURE_COMPLETENESS_UNVERIFIED")
+    if not service_shadow:
+        warnings.append("PRIMARY_STREAM_ONLY")
+        return
+    warnings.append("MULTISTREAM_BEST_ONLY")
+    quality = job.get("capture_quality")
+    if not isinstance(quality, dict):
+        quality = {}
+    operations = job.get("operations")
+    reported = operations.get("warnings") if isinstance(operations, dict) else None
+    skew = (
+        isinstance(reported, list | tuple)
+        and len(reported) <= MAX_CONTEXT_ITEMS
+        and "CLOCK_SKEW" in reported
+    )
+    # A completed analysis (including reanalysis) can inherit an incomplete
+    # dataset. LIVE delivery records that fact on the job, not the attempt.
+    if (
+        job.get("capture_incomplete") is True
+        or job.get("status") == "PARTIALLY_COMPLETED"
+        or quality.get("capture_incomplete") is True
+    ):
+        warnings.append("SOURCE_PARTIAL")
+    if "CAPTURE_CLOCK_UNCERTAINTY" not in warnings and (
+        quality.get("clock_skew_detected") is True or skew
+    ):
+        warnings.append("CAPTURE_CLOCK_UNCERTAINTY")
 
 
 def _shadow_candidate_selection(
@@ -845,7 +1233,8 @@ def _shadow_candidate_selection(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     from .ai_discovery import select_shadow_candidates
 
-    legacy, behavior, result = _shadow_preselection(job, existing)
+    service_shadow = job.get("analysis", {}).get("c2_policy_version") == "service-v1"
+    legacy, behavior, result = _shadow_preselection(job, existing, service_shadow=service_shadow)
     try:
         selected, inventory, summary = select_shadow_candidates(legacy, behavior, limit=limit)
     except ValueError as exc:
@@ -853,7 +1242,7 @@ def _shadow_candidate_selection(
     summary["warnings"].extend(result.warnings if result else ("NO_USABLE_FLOW_RECORDS",))
     if not behavior:
         summary["warnings"].append("NO_DISCOVERY_EVIDENCE")
-    summary["warnings"].extend(["CAPTURE_COMPLETENESS_UNVERIFIED", "PRIMARY_STREAM_ONLY"])
+    _shadow_warnings(job, service_shadow, summary["warnings"])
     for item in selected:
         item["evidence"] = [
             {

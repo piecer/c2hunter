@@ -65,6 +65,14 @@ class EvaluationAllowlist(ClosedModel):
             ip_network(self.value, strict=True)
         return self
 
+    @model_validator(mode="after")
+    def validate_domain_suffix(self) -> Self:
+        from c2hunter_analysis.domain_suffix import valid_domain_suffix
+
+        if self.type == "DOMAIN_SUFFIX" and not valid_domain_suffix(self.value):
+            raise ValueError("invalid domain suffix")
+        return self
+
 
 class EvaluationFlowRecord(FlowRecord):
     # Match shadow admission before any production detector can convert counts.
@@ -131,7 +139,14 @@ class EvaluationJob(ClosedModel):
         result = self.model_dump(mode="json", exclude_unset=True)
         result["analysis"] = self.analysis.model_dump(mode="json")
         result["allowlist"] = [entry.model_dump(mode="json") for entry in self.allowlist]
+        _set_replay_clock(result)
         return result
+
+
+def _set_replay_clock(job: dict[str, Any]) -> None:
+    # Offline v1 excludes expiring entries and has no admission wall clock.
+    if job["analysis"].get("c2_policy_version") == "service-v1":
+        job["created_at"] = job["start_time"]
 
 
 def validate_observation(row: FlowRecord) -> None:

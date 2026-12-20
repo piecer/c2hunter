@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -31,12 +32,18 @@ from .live_capture_policy import attach_delivery_warning
 from .observation_publication import freeze_observations
 from .pcap_preparation_worker import attach_ddos_coverage_context
 from .reanalysis_selection import prepare_reanalysis_traffic
-from .repository_ports import JobMetadataWriter, JobReader
-from .schemas import AnalysisJobCreate, CaptureParameters, ReanalysisRequest
+from .repository_ports import JobMetadataWriter, JobReader, JobSummary
+from .schemas import (
+    AnalysisJobCreate,
+    AnalysisParameters,
+    CaptureParameters,
+    ReanalysisRequest,
+    validate_service_endpoints,
+)
 from .storage import FlowStore
 
 
-class ReanalysisStore(AdmissionReader, JobReader, JobMetadataWriter, Protocol): ...
+class ReanalysisStore(AdmissionReader, JobReader, JobSummary, JobMetadataWriter, Protocol): ...
 
 
 _DDOS_FIELDS = (
@@ -59,7 +66,7 @@ _DDOS_FIELDS = (
 
 
 def _intent(payload: ReanalysisRequest, inherit_traffic: bool) -> dict[str, Any]:
-    intent_payload = payload.model_dump(mode="json")
+    intent_payload = payload.model_dump(mode="json", exclude=_omitted_policy_fields(payload))
     if not payload.refresh_live_delivery:
         intent_payload.pop("refresh_live_delivery")
     if "target_ip" not in payload.model_fields_set:
@@ -77,6 +84,13 @@ def _intent(payload: ReanalysisRequest, inherit_traffic: bool) -> dict[str, Any]
     if payload.single_host_detection_enabled is None:
         intent_payload.pop("single_host_detection_enabled")
     return intent_payload
+
+
+_POLICY_FIELDS = {"c2_policy_version", "command_correlation_window_seconds"}
+
+
+def _omitted_policy_fields(payload: ReanalysisRequest) -> set[str]:
+    return _POLICY_FIELDS.difference(payload.model_fields_set)
 
 
 def _identity(job_id: str, payload: ReanalysisRequest) -> RequestIdentity:
@@ -106,9 +120,30 @@ def _identity(job_id: str, payload: ReanalysisRequest) -> RequestIdentity:
         inherit_reference=inherit_reference,
         reanalysis_binding=reanalysis_binding,
         explicit_traffic_selection=not inherit_traffic
-        or "target_ip" in payload.model_fields_set
+        or not (_POLICY_FIELDS | {"target_ip"}).isdisjoint(payload.model_fields_set)
         or payload.refresh_live_delivery,
     )
+
+
+def _replay(
+    repo: ReanalysisStore, job_id: str, key: str, identity: RequestIdentity
+) -> dict[str, Any] | None:
+    saved = repo.get_job_by_idempotency(key)
+    replay = identity.replay_saved(saved)
+    # Bound retries already identify their parent, even after its deletion. Only
+    # an unbound legacy winner needs the parent's policy before allowing reuse.
+    if (
+        saved is None
+        or saved.get("reanalysis_request_binding") is not None
+        or saved.get("ddos_request_binding") is not None
+    ):
+        return replay
+    parent = repo.get_job_summary(job_id)
+    if parent is None:
+        return None
+    if parent["analysis"].get("c2_policy_version") == "service-v1":
+        raise ApiError(409, "C2_POLICY_IDEMPOTENCY_CONFLICT", "C2 request differs")
+    return replay
 
 
 def _validated_capture(source: dict[str, Any]) -> dict[str, Any]:
@@ -135,9 +170,23 @@ def _validated_capture(source: dict[str, Any]) -> dict[str, Any]:
         ) from exc
 
 
+def _apply_policy(module: str, parameters: dict[str, Any], payload: ReanalysisRequest) -> None:
+    window = payload.command_correlation_window_seconds
+    if payload.c2_policy_version is not None or window is not None:
+        if module != "c2":
+            raise ApiError(422, "INVALID_C2_REANALYSIS_PARAMETER", "C2 policy requires C2")
+        if payload.c2_policy_version is not None:
+            parameters["c2_policy_version"] = payload.c2_policy_version
+        if window is not None:
+            if parameters.get("c2_policy_version") != "service-v1":
+                raise ApiError(422, "INVALID_C2_REANALYSIS_PARAMETER", "Window requires service-v1")
+            parameters["command_correlation_window_seconds"] = window
+
+
 def _analysis_parameters(source: dict[str, Any], payload: ReanalysisRequest) -> dict[str, Any]:
     parameters = dict(source["analysis"])
     module = parameters.get("module", "c2")
+    _apply_policy(module, parameters, payload)
     if "target_ip" in payload.model_fields_set:
         if module != "c2":
             raise ApiError(
@@ -259,12 +308,19 @@ def _bind_reanalysis(job: dict[str, Any], identity: RequestIdentity, refresh: bo
         job["reanalysis_request_binding"] = identity.reanalysis_binding
 
 
+def _private_dataset(fields: dict[str, Any]) -> bool:
+    analysis = fields["analysis"]
+    if isinstance(analysis, AnalysisParameters) and analysis.c2_policy_version == "service-v1":
+        return True
+    return any(isinstance(row, dict) and "c2_observation" in row for row in fields["flow_records"])
+
+
 def _validated_child_request(fields: dict[str, Any]) -> AnalysisJobCreate:
     try:
         return AnalysisJobCreate.model_validate(fields)
     except ValidationError:
-        # Do not put a retained observation into a server exception or error body.
-        if any(isinstance(row, dict) and "c2_observation" in row for row in fields["flow_records"]):
+        # Do not put a retained endpoint or observation into the error body.
+        if _private_dataset(fields):
             raise ApiError(
                 409, "REANALYSIS_SOURCE_INVALID", "Invalid retained C2 dataset"
             ) from None
@@ -282,6 +338,44 @@ def _inherit_observations(source: dict[str, Any], child: dict[str, Any]) -> None
         ) from exc
 
 
+def _child_parameters(parameters: dict[str, Any]) -> AnalysisParameters | dict[str, Any]:
+    # A legacy source can exceed the opt-in limits. Check the effective policy
+    # before selecting traffic, and reuse the validated model in the child.
+    if parameters.get("c2_policy_version") != "service-v1":
+        return parameters
+    try:
+        return AnalysisParameters.model_validate(parameters)
+    except ValidationError:
+        raise ApiError(
+            422, "INVALID_C2_REANALYSIS_PARAMETER", "Invalid service-v1 policy"
+        ) from None
+
+
+def _check_selection_endpoints(source: dict[str, Any]) -> None:
+    # A filter can parse a malformed IP or hide a bad row before the ordinary
+    # child model sees it. Admit the entire dataset the filter will inspect.
+    try:
+        validate_service_endpoints(source.get("flow_records"))
+    except ValueError:
+        raise ApiError(409, "REANALYSIS_SOURCE_INVALID", "Invalid retained C2 dataset") from None
+
+
+def _child_traffic(
+    repo: JobReader, source: dict[str, Any], payload: ReanalysisRequest, service: bool
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    from .retained_job_snapshot import retained_selection
+
+    def original(source_id: str) -> dict[str, Any] | None:
+        root = retained_selection(repo, source_id, source)
+        if service and root is not None:
+            _check_selection_endpoints(root)
+        return root
+
+    if service and payload.traffic_selection is not None:
+        _check_selection_endpoints(source)
+    return prepare_reanalysis_traffic(source, payload.traffic_selection, original)
+
+
 def _build_child(
     repo: JobReader,
     job_id: str,
@@ -294,12 +388,9 @@ def _build_child(
     reference: dict[str, Any] | None,
     admission: JobAdmission,
 ) -> dict[str, Any]:
-    from .retained_job_snapshot import retained_selection
-
-    flow_records, selection_metadata = prepare_reanalysis_traffic(
-        source,
-        payload.traffic_selection,
-        lambda source_id: retained_selection(repo, source_id, source),
+    analysis = _child_parameters(parameters)
+    flow_records, selection_metadata = _child_traffic(
+        repo, source, payload, parameters.get("c2_policy_version") == "service-v1"
     )
     suffix = "-reanalyze"
     request = _validated_child_request(
@@ -311,7 +402,7 @@ def _build_child(
             "start_time": source["start_time"],
             "end_time": source["end_time"],
             "capture": capture_parameters,
-            "analysis": parameters,
+            "analysis": analysis,
             "internal_networks": source["internal_networks"],
             "flow_records": flow_records,
         }
@@ -332,6 +423,13 @@ def _build_child(
     return reanalysis_job
 
 
+def _preflight_refresh(source: dict[str, Any], payload: ReanalysisRequest) -> None:
+    # Refresh can read delivery batches and allocate a new dataset before the
+    # child is built. Don't start it for an unsupported opt-in policy.
+    if (payload.c2_policy_version or source["analysis"].get("c2_policy_version")) == "service-v1":
+        _child_parameters(_analysis_parameters(source, payload))
+
+
 def _retained_source(
     repo: ReanalysisStore, job_id: str, payload: ReanalysisRequest, flows: FlowStore | None
 ) -> dict[str, Any]:
@@ -344,6 +442,7 @@ def _retained_source(
         return source
     if payload.traffic_selection is not None:
         raise ApiError(422, "INVALID_REFRESH_SELECTION", "Select traffic on the refreshed job")
+    _preflight_refresh(source, payload)
     return refresh_source(repo, source, flows)
 
 
@@ -364,7 +463,7 @@ def reanalyze(
     from .snapshot_dispatch import dispatch_saved, stage
 
     identity = _identity(job_id, payload)
-    replay = identity.replay(repo, payload.idempotency_key)
+    replay = _replay(repo, job_id, payload.idempotency_key, identity)
     if replay is not None:
         saved = dispatch_saved(repo, replay, enqueue_worker_job, parent=job_id)
         return job_projector()(saved)
@@ -395,7 +494,8 @@ def reanalyze(
         stage(child)
     job, created = admission.reserve_analysis(child)
     if not created:
-        identity.check_winner(job, reference)
+        service = parameters.get("c2_policy_version") == "service-v1"
+        replace(identity, service_policy=service).check_winner(job, reference)
     elif inline:
         return job_projector()(execute_analysis(job) if job["flow_records"] else job)
     saved = dispatch_saved(repo, job, enqueue_worker_job, parent=job_id)
