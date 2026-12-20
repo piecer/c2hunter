@@ -37,6 +37,7 @@
 | detector registry와 공통 실행 순서 | `analysis/src/c2hunter_analysis/detectors.py` | 추출된 beacon family의 재구현 |
 | evidence 생성/그룹·역할 helper | `analysis/src/c2hunter_analysis/_detector_common.py` | registry 역참조, transport |
 | packet/directional/단일-host beacon | `analysis/src/c2hunter_analysis/detector_beacons.py` | 최종 candidate 점수/저장 |
+| 작업 내부 오프라인 burst 수집·시간창·유효 표본 | `analysis/src/c2hunter_analysis/beacon_streams.py`, `analysis/src/c2hunter_analysis/beacon_windows.py`, `analysis/src/c2hunter_analysis/beacon_features.py` | 실제 점수 변경·게시·작업 간 이력 조회 |
 | 가중치·정책 감점·volume cap·최종 정렬 | `analysis/src/c2hunter_analysis/scoring.py` | detector 실행, HTTP/schema 의존성 |
 | Web route/provider 조립과 기존 미분리 화면 | `web/src/App.tsx` | 분석 이력의 query/mutation 재구현 |
 | 분석 이력 화면/URL codec/결과 요약 | `web/src/AnalysisHistory.tsx` | 독립 QueryClient, 직접 fetch/XHR |
@@ -57,6 +58,7 @@
 | 로컬 C2 평가 보고서 | `controller/src/c2hunter_controller/c2_evaluation_cli.py` | `main` | `controller/tests/test_c2_evaluation_cli.py` | `test_cli_writes_bound_report_and_refuses_overwrite` |
 | 오프라인 전용 SQLite 조립·publication 재조회 | `controller/src/c2hunter_controller/c2_evaluation_publication.py` | `replay_publication` | `controller/tests/test_c2_evaluation_publication.py` | `test_local_publication_reads_back_actual_production_admission` |
 | opt-in 탐지 단계 관측 | `controller/src/c2hunter_controller/jobs.py` | `evaluate_candidates` | `controller/tests/test_c2_evaluation_trace.py` | `test_observer_exposes_target_filter_before_detector_execution` |
+| 작업 내부 관측의 오프라인 동점 비교 | `controller/src/c2hunter_controller/beacon_shadow.py` | `compare_job` | `controller/tests/test_beacon_shadow.py` | `test_shadow_replays_one_snapshot_without_mutating_the_saved_selection` |
 | C2 관측 모델과 요약 | `analysis/src/c2hunter_analysis/protocol_observations.py` | `summarize_observations` | `controller/tests/test_c2_observation_contract.py` | `test_summary_of_mixed_observations_preserves_unknown_and_sampled_counts` |
 | C2 데이터셋 관측 고정·결과 검증 | `controller/src/c2hunter_controller/observation_publication.py` | `admit_observations` | `controller/tests/test_observation_publication.py` | `test_forged_worker_summary_fails_before_candidate_publication` |
 | C2 최초 선정·상한·정책 결합 | `analysis/src/c2hunter_analysis/policy_trace.py` | `build_policy_trace` | `controller/tests/test_c2_policy_trace.py` | `test_trace_binds_job_and_saved_policy_not_just_counts` |
