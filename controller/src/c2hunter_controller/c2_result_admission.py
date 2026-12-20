@@ -7,7 +7,18 @@ from typing import Any
 
 from c2hunter_analysis.candidate_selection import candidate_limit
 
-from .observation_publication import candidate_fields
+from .observation_publication import check_result_fields
+
+
+def _check_evidence(candidate: dict[str, Any]) -> None:
+    evidence = candidate.get("evidence", ())
+    if not isinstance(evidence, list | tuple):
+        raise ValueError("invalid C2 candidates")
+    for item in evidence:
+        if not isinstance(item, dict) or (
+            "metrics" in item and not isinstance(item["metrics"], dict)
+        ):
+            raise ValueError("invalid C2 candidates")
 
 
 def _worker_candidates(value: Any) -> list[dict[str, Any]]:
@@ -16,8 +27,17 @@ def _worker_candidates(value: Any) -> list[dict[str, Any]]:
     for candidate in value:
         if not isinstance(candidate, dict):
             raise ValueError("invalid C2 candidates")
-        candidate_fields(candidate, reject=True)
+        _check_evidence(candidate)
     return value
+
+
+def _check_selection_fields(metadata: Any) -> None:
+    fields = {"limit", "eligible_count", "selected_count", "omitted_count", "truncated"}
+    if not isinstance(metadata, dict) or metadata.keys() != fields:
+        raise ValueError("invalid candidate selection fields")
+    for field in fields - {"truncated"}:
+        if type(metadata[field]) is not int or metadata[field] < 0:
+            raise ValueError("invalid candidate selection count")
 
 
 def admit_c2_result(
@@ -29,10 +49,11 @@ def admit_c2_result(
     """
     limit = candidate_limit(parameters)
     minimum_score = int(parameters.get("minimum_candidate_score", 0))
+    check_result_fields(worker_result, c2=True)
     raw_candidates = _worker_candidates(worker_result.get("candidates", []))
     eligible = sorted(
         (
-            dict(candidate)
+            candidate
             for candidate in raw_candidates
             if candidate.get("score", 0) >= minimum_score
             or candidate.get("candidate_kind") == "COMMUNICATION_STATUS"
@@ -46,12 +67,7 @@ def admit_c2_result(
     eligible_count = len(eligible)
     if "candidate_selection" in worker_result:
         metadata = worker_result["candidate_selection"]
-        fields = {"limit", "eligible_count", "selected_count", "omitted_count", "truncated"}
-        if not isinstance(metadata, dict) or set(metadata) != fields:
-            raise ValueError("invalid candidate selection fields")
-        for field in fields - {"truncated"}:
-            if type(metadata[field]) is not int or metadata[field] < 0:
-                raise ValueError("invalid candidate selection count")
+        _check_selection_fields(metadata)
         worker_limit = candidate_limit({"max_candidates": metadata["limit"]})
         if (
             type(metadata["truncated"]) is not bool

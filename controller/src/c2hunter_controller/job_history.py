@@ -8,10 +8,11 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 from .api_errors import ApiError
 from .api_pagination import _page
+from .observation_publication import candidate_fields, is_policy_trace
 from .pcap_attack_guidance_schema import project_job_guidance, validate_job_guidance
 
 Row = dict[str, Any]
@@ -39,12 +40,24 @@ def _pick(value: Any, fields: tuple[str, ...]) -> Row:
     return {k: value[k] for k in fields if k in value} if isinstance(value, dict) else {}
 
 
+def _public_report(value: Any) -> TypeGuard[Row]:
+    # Picking warnings or counts first would destroy the private report's shape.
+    return isinstance(value, dict) and not is_policy_trace(value)
+
+
+def _history_fields(job: Row) -> Row:
+    row = _pick(job, _FIELDS)
+    if is_policy_trace(job):
+        row.pop("warnings", None)
+    return row
+
+
 def history_row(job: Row) -> Row:
     """Allowlist only values read by the history table, including warning qualifiers."""
-    row = _pick(job, _FIELDS)
+    row = _history_fields(job)
     sensors = job.get("sensor_ids")
     row["sensor_count"] = len(sensors) if isinstance(sensors, list | tuple | str) else 0
-    if isinstance(job.get("candidate_selection"), dict):
+    if _public_report(job.get("candidate_selection")):
         row["candidate_selection"] = _pick(
             job["candidate_selection"],
             ("limit", "eligible_count", "selected_count", "omitted_count", "truncated"),
@@ -54,16 +67,16 @@ def history_row(job: Row) -> Row:
     if "analysis" in job:
         row["analysis"] = _pick(job["analysis"], ("module",))
     network = job.get("network_anomaly")
-    if isinstance(network, dict):
+    if _public_report(network):
         report = _pick(network, ("warnings",))
-        if isinstance(network.get("summary"), dict):
+        if _public_report(network.get("summary")):
             report["summary"] = _pick(network["summary"], (*_SUMMARY, "issue_count"))
         row["network_anomaly"] = report
-    if isinstance(job.get("ddos_attack_summary"), dict):
+    if _public_report(job.get("ddos_attack_summary")):
         row["ddos_attack_summary"] = _pick(
             job["ddos_attack_summary"], (*_SUMMARY, "finding_count", "confidence")
         )
-    return row
+    return candidate_fields(row, reject=False)
 
 
 @dataclass(frozen=True)

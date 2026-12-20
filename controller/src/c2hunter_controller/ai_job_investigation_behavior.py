@@ -169,6 +169,13 @@ def _validate_syn_observations(flow: Flow) -> None:
         raise ValueError("unsupported SYN absence")
 
 
+def _validate_cidrs(cidrs: list[str]) -> None:
+    for cidr in cidrs:
+        if type(cidr) is not str or len(cidr) > 256:
+            raise ValueError("unsupported CIDR")
+        ip_network(cidr, strict=False)
+
+
 def _context(metadata: dict[str, Any], rows: list[dict[str, Any]]) -> AnalysisContext:
     sensors = metadata["sensor_ids"]
     cidrs = metadata["internal_networks"]
@@ -184,10 +191,7 @@ def _context(metadata: dict[str, Any], rows: list[dict[str, Any]]) -> AnalysisCo
         raise ValueError("unsupported context")
     if any(type(v) is not str or not 1 <= len(v) <= 200 for v in sensors):
         raise ValueError("unsupported sensors")
-    for cidr in cidrs:
-        if type(cidr) is not str or len(cidr) > 256:
-            raise ValueError("unsupported CIDR")
-        ip_network(cidr, strict=False)
+    _validate_cidrs(cidrs)
     _validate_suppression(parameters)
     offsets = _clock_offsets(operations)
     flows = []
@@ -202,6 +206,10 @@ def _context(metadata: dict[str, Any], rows: list[dict[str, Any]]) -> AnalysisCo
         _validate_tcp_counters(flow)
         _validate_syn_observations(flow)
         flows.append(flow)
+    # JOB investigation has not requested shadow selection. Keep the original
+    # metadata binding intact while using the primary-only comparison here.
+    parameters = dict(parameters)
+    parameters.pop("c2_policy_version", None)
     # This is the observed row window, not invented capture start/end metadata.
     return AnalysisContext(
         dataset_id=metadata["dataset_id"],
@@ -212,7 +220,7 @@ def _context(metadata: dict[str, Any], rows: list[dict[str, Any]]) -> AnalysisCo
         selected_sensors=tuple(sensors),
         internal_cidrs=tuple(cidrs),
         clock_offsets_ms=offsets,
-        parameters=dict(parameters),
+        parameters=parameters,
     )
 
 

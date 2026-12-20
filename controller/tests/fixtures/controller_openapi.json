@@ -594,6 +594,15 @@
       "AnalysisParameters": {
         "additionalProperties": false,
         "properties": {
+          "c2_policy_version": {
+            "default": "legacy",
+            "enum": [
+              "legacy",
+              "service-v1"
+            ],
+            "title": "C2 Policy Version",
+            "type": "string"
+          },
           "command_correlation_window_seconds": {
             "default": 10,
             "maximum": 30.0,
@@ -4860,6 +4869,20 @@
       "ReanalysisRequest": {
         "additionalProperties": false,
         "properties": {
+          "c2_policy_version": {
+            "enum": [
+              "legacy",
+              "service-v1"
+            ],
+            "title": "C2 Policy Version",
+            "type": "string"
+          },
+          "command_correlation_window_seconds": {
+            "maximum": 30.0,
+            "minimum": 1.0,
+            "title": "Command Correlation Window Seconds",
+            "type": "integer"
+          },
           "ddos_baseline_min_buckets": {
             "anyOf": [
               {
@@ -10349,6 +10372,32 @@
               "default": false,
               "title": "Single Host Detection Enabled",
               "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "c2_policy_version",
+            "required": false,
+            "schema": {
+              "default": "legacy",
+              "enum": [
+                "legacy",
+                "service-v1"
+              ],
+              "title": "C2 Policy Version",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "command_correlation_window_seconds",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "maximum": 30,
+              "minimum": 1,
+              "title": "Command Correlation Window Seconds",
+              "type": "integer"
             }
           },
           {

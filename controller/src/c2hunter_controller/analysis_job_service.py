@@ -13,6 +13,7 @@ from .analysis_job_requests import (
     job_request_intent,
     request_binding,
     selected_ddos_reference,
+    service_binding,
 )
 from .api_errors import ApiError
 from .config import Settings
@@ -60,6 +61,8 @@ def _summary(
             "ddos_attack",
             "pcap_attack_guidance",
             "c2_observations",
+            "c2_policy_coverage",
+            "c2_policy_trace",
         }
     }
     candidate_count = item.get("candidate_count")
@@ -80,6 +83,18 @@ def _reject_inline_observations(payload: AnalysisJobCreate) -> None:
             "INLINE_C2_OBSERVATION_FORBIDDEN",
             "C2 observations are not accepted from inline flow records",
         )
+
+
+def _completion_scope_growth(payload: AnalysisJobCreate, config: Settings) -> int:
+    # A limit heartbeat may shorten the deadline while increasing its wire length:
+    # merge_completion_time uses the controller's UTC clock with microseconds.
+    if payload.analysis.c2_policy_version != "service-v1" or payload.mode != "LIVE":
+        return 0
+    if config.inline_flow_records_enabled:
+        return 0
+    if not (payload.capture.max_packets or payload.capture.max_bytes):
+        return 0
+    return max(0, len("2000-01-01T00:00:00.000001+00:00") - len(payload.end_time.isoformat()))
 
 
 def create_job(
@@ -106,9 +121,14 @@ def create_job(
             ),
         )
         if payload.analysis.module == "ddos_attack"
-        else None
+        else service_binding("ordinary", payload)
     )
-    identity = RequestIdentity(binding, payload.ddos_normal_reference, payload.analysis.target_ip)
+    identity = RequestIdentity(
+        binding,
+        payload.ddos_normal_reference,
+        payload.analysis.target_ip,
+        service_policy=payload.analysis.c2_policy_version == "service-v1",
+    )
     replay = identity.replay(repo, payload.idempotency_key)
     if replay is not None:
         return replay
@@ -130,7 +150,12 @@ def create_job(
     ensure_live_capture_bpf_compatible(payload)
     reference = selected_ddos_reference(repo, payload.ddos_normal_reference, actor, admission.clock)
     requested_job = admission.build_job(payload)
-    admission.attach_snapshots(requested_job, reference, binding=binding)
+    admission.attach_snapshots(
+        requested_job,
+        reference,
+        binding=binding,
+        scope_growth=_completion_scope_growth(payload, config),
+    )
     job, created = admission.reserve_analysis(requested_job)
     if not created:
         identity.check_winner(job, reference)

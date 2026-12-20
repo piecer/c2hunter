@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from c2hunter_analysis.c2_input import build_context, normalize_flows, scoring_options
+from c2hunter_analysis.c2_policy import policy_instant, service_scores
 from c2hunter_analysis.candidate_selection import (
     candidate_limit,
     select_scored_candidates,
@@ -16,6 +17,7 @@ from c2hunter_analysis.custom import (
 )
 from c2hunter_analysis.detectors import DEFAULT_DETECTORS, run_detectors
 from c2hunter_analysis.domain import AllowlistEntry, Flow
+from c2hunter_analysis.policy_trace import build_policy_trace
 from c2hunter_analysis.scoring import score_candidates
 
 
@@ -34,6 +36,7 @@ def _observation_fields(flows: list[Flow]) -> dict[str, Any]:
 
 
 def execute_analysis(payload: dict[str, Any]) -> dict[str, Any]:
+    instant = policy_instant(payload)
     module = payload.get("analysis", {}).get("module", "c2")
     if module == "network_anomaly":
         from c2hunter_analysis.network_coverage import analyze_network_job
@@ -48,11 +51,16 @@ def execute_analysis(payload: dict[str, Any]) -> dict[str, Any]:
         return analyze_ddos_job(payload)
     if module != "c2":
         raise ValueError(f"unsupported analysis module: {module}")
+    return _execute_c2(payload, instant)
+
+
+def _execute_c2(payload: dict[str, Any], instant: datetime | None) -> dict[str, Any]:
     limit = candidate_limit(payload.get("analysis", {}))
     flows = normalize_flows(
         payload.get("flow_records", []),
         require_timestamp=False,
         parse_timestamp=datetime.fromisoformat,
+        service_v1=instant is not None,
     )
     # The detector context can be target-filtered; observations describe the
     # entire immutable dataset, independently of controller-supplied metadata.
@@ -63,7 +71,6 @@ def execute_analysis(payload: dict[str, Any]) -> dict[str, Any]:
     allowlist = [
         AllowlistEntry.from_mapping(stored) for stored in payload.get("allowlist", [])
     ]
-    now = datetime.now(UTC)
     context = build_context(
         dataset_id=str(payload["dataset_id"]),
         start=datetime.fromisoformat(str(payload["start_time"])),
@@ -73,23 +80,36 @@ def execute_analysis(payload: dict[str, Any]) -> dict[str, Any]:
         internal_cidrs=tuple(payload.get("internal_networks", ())),
         parameters=analysis,
         allowlist=allowlist,
-        now=now,
+        now=instant or datetime.now(UTC),
     )
     analysis = context.parameters
     configured_directory = os.getenv("C2HUNTER_CUSTOM_DETECTORS_DIR")
     detector_directory = normalize_custom_detector_directory(configured_directory)
-    evidence = run_detectors(
-        context, detectors=_DETECTOR_REGISTRY.get(detector_directory)
-    )
-    candidates = score_candidates(
-        evidence,
-        allowlist=allowlist,
-        minimum_samples=int(analysis.get("periodicity_min_samples", 1)),
-        traffic_profiles=context.candidate_traffic_profiles(),
-        **scoring_options(analysis),
-    )
+    detectors = _DETECTOR_REGISTRY.get(detector_directory)
+    if instant is not None:
+        evidence, candidates, warnings = service_scores(
+            context,
+            lambda: run_detectors(context, detectors=detectors),
+            allowlist,
+            instant,
+            int(analysis.get("periodicity_min_samples", 1)),
+        )
+    else:
+        evidence = run_detectors(context, detectors=detectors)
+        candidates = score_candidates(
+            evidence,
+            allowlist=allowlist,
+            now=instant,
+            minimum_samples=int(analysis.get("periodicity_min_samples", 1)),
+            traffic_profiles=context.candidate_traffic_profiles(),
+            **scoring_options(analysis),
+        )
     minimum_score = int(analysis.get("minimum_candidate_score", 0))
     selected, selection = select_scored_candidates(candidates, minimum_score, limit)
+    if instant is not None:
+        observations["c2_policy_trace"] = build_policy_trace(
+            payload, evidence, candidates, selected, warnings
+        )
     return {
         "candidates": [_json_value(asdict(candidate)) for candidate in selected],
         "candidate_selection": selection,

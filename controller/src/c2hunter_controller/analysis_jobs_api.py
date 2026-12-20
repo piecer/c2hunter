@@ -21,6 +21,11 @@ from .queueing import ControllerQueue
 from .schemas import AnalysisJobCreate, PcapAnalysisJobCreate, ReanalysisRequest
 
 
+def _validate_policy(module: str, version: str) -> None:
+    if module != "c2" and version != "legacy":
+        raise ApiError(422, "INVALID_PCAP_ANALYSIS_PARAMETER", "service-v1 requires C2")
+
+
 class AnalysisJobOperations(
     service.JobListing,
     service.SensorAdmission,
@@ -108,6 +113,8 @@ def analysis_jobs_routers(
         max_candidates: int = Query(default=100, ge=1, le=10000),
         minimum_distinct_clients: int = Query(default=3, ge=2, le=100000),
         single_host_detection_enabled: bool = Query(default=False),
+        c2_policy_version: Literal["legacy", "service-v1"] = Query(default="legacy"),
+        command_correlation_window_seconds: int = Query(default=10, ge=1, le=30),
         target_ip: str | None = Query(default=None, min_length=1, max_length=45),
         periodicity_min_samples: int = Query(default=5, ge=3, le=100000),
         detector_weights: str | None = Query(default=None, max_length=2000),
@@ -141,6 +148,7 @@ def analysis_jobs_routers(
             default=None, min_length=1, max_length=200
         ),
     ) -> dict[str, Any]:
+        _validate_policy(analysis_module, c2_policy_version)
         upload_request = binary.BinaryUpload(
             name=name,
             filename=filename,
@@ -159,6 +167,8 @@ def analysis_jobs_routers(
                 "max_candidates": max_candidates,
                 "minimum_distinct_clients": minimum_distinct_clients,
                 "single_host_detection_enabled": single_host_detection_enabled,
+                "c2_policy_version": c2_policy_version,
+                "command_correlation_window_seconds": command_correlation_window_seconds,
                 "periodicity_min_samples": periodicity_min_samples,
                 "ml_anomaly_enabled": ml_anomaly_enabled,
                 "ml_anomaly_allow_standalone": ml_anomaly_allow_standalone,

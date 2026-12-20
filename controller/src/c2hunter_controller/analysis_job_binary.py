@@ -145,8 +145,22 @@ class BinaryUpload:
         digest: str,
     ) -> tuple[list[str], str | None]:
         cidrs = [value.strip() for value in self.internal_networks.split(",") if value.strip()]
-        if self.analysis_module != "ddos_attack":
+        service = analysis_parameters.get("c2_policy_version") == "service-v1"
+        if self.analysis_module != "ddos_attack" and not service:
             return cidrs, None
+        return self._validated_intent(
+            normalized_name, safe_filename, analysis_parameters, selection, digest, cidrs
+        )
+
+    def _validated_intent(
+        self,
+        normalized_name: str,
+        safe_filename: str,
+        analysis_parameters: dict[str, Any],
+        selection: DDoSNormalReference | None,
+        digest: str,
+        cidrs: list[str],
+    ) -> tuple[list[str], str]:
         try:
             intent_payload = PcapAnalysisJobCreate.model_validate(
                 {
@@ -157,7 +171,7 @@ class BinaryUpload:
                     "analysis_module": self.analysis_module,
                     "analysis": analysis_parameters,
                     "internal_networks": cidrs,
-                    "ddos_normal_reference": selection,
+                    **({"ddos_normal_reference": selection} if selection is not None else {}),
                 }
             )
         except ValidationError as exc:
@@ -371,7 +385,12 @@ async def create_job(
     digest = hashlib.sha256(content).hexdigest()
     parameters = {**upload.parameters, "target_ip": target_ip, "detector_weights": weights}
     cidrs, binding = upload.intent(name, filename, parameters, selection, digest)
-    identity = RequestIdentity(binding, selection, target_ip)
+    identity = RequestIdentity(
+        binding,
+        selection,
+        target_ip,
+        service_policy=parameters.get("c2_policy_version") == "service-v1",
+    )
     preflight = _preflight(repo, upload, identity, digest, config)
     if preflight.immediate is not None:
         return job_projector()(preflight.immediate)

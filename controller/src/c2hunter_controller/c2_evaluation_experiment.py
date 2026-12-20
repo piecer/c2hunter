@@ -21,7 +21,7 @@ import c2hunter_analysis
 import pydantic
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-SOURCE_MODULES = tuple(
+_PRE_SERVICE_MODULES = tuple(
     f"c2hunter_analysis.{name}"
     for name in (
         "__init__",
@@ -70,6 +70,15 @@ SOURCE_MODULES = tuple(
         "historical_ai_sql",
     )
 )
+SOURCE_MODULES = _PRE_SERVICE_MODULES + (
+    "c2hunter_analysis.c2_policy",
+    "c2hunter_analysis.command_episodes",
+    "c2hunter_analysis.domain_suffix",
+    "c2hunter_analysis.policy_trace",
+    "c2hunter_analysis.service_scoring",
+    "c2hunter_controller.observation_publication",
+    "c2hunter_controller.policy_publication",
+)
 SCOPE_EXCLUSIONS = (
     "NON_INVENTORIED_TRANSITIVE_MODULES_AND_OTHER_REPOSITORY_FILES",
     "TESTS_FIXTURES_CALLER_BACKUPS_AND_CUSTOM_DETECTORS",
@@ -112,9 +121,21 @@ class RuntimeBinding(ClosedModel):
 
     @model_validator(mode="after")
     def closed_inventory(self) -> Self:
-        if set(self.sources) != set(SOURCE_MODULES):
-            raise ValueError("runtime source inventory mismatch")
+        _check_inventory(self.sources)
         return self
+
+
+def _check_inventory(sources: dict[str, str]) -> None:
+    if set(sources) == set(SOURCE_MODULES):
+        return
+    # S01–S03 declarations remain readable, never executable under the new runtime.
+    if (
+        set(sources) == set(_PRE_SERVICE_MODULES)
+        and sources["c2hunter_controller.c2_evaluation_experiment"]
+        == "b51ceb8366f0d7f84a25a337ab23a1a8bc086e083b7fd76beafc17787fce03b9"
+    ):
+        return
+    raise ValueError("runtime source inventory mismatch")
 
 
 class CaseBinding(ClosedModel):

@@ -4,9 +4,11 @@ import math
 import statistics
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
+from itertools import chain, islice
 
 from ._detector_common import (
     _DIRECTIONAL_BEACON_DETECTORS as _DIRECTIONAL_BEACON_DETECTORS,
@@ -27,9 +29,20 @@ from ._detector_common import (
     TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION as TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION,
 )
 from ._detector_common import (
+    _active_sources,
+    _bound_sources,
+    _BuiltinContext,
+    _CaptureLimit,
+    _detector_scope,
+    _EvidenceSources,
+    _independent_services,
+    _observation_matches,
+    _policy_views,
+    _sources,
+)
+from ._detector_common import (
     _base_evidence as _base_evidence,
 )
-from ._detector_common import _BuiltinContext
 from ._detector_common import (
     _candidate_host as _candidate_host,
 )
@@ -56,12 +69,16 @@ from .detector_beacons import (
 )
 from .domain import AnalysisContext, Detector, Evidence, Flow
 from .payload_features import simhash_hamming_distance
+from .service_scoring import evidence_addresses
 from .tcp_sessions import (
     MAX_SYN_RETRY_EPISODES_PER_CONNECTION,
     MAX_SYN_RETRY_EVIDENCE_PER_ANALYSIS,
     MAX_SYN_RETRY_EVIDENCE_PER_CANDIDATE,
     MAX_SYN_RETRY_OBSERVATIONS_PER_CONNECTION,
     MAX_SYN_RETRY_RESPONSE_ROWS,
+    FlowRow,
+    TCPConnectionKey,
+    TCPConnectionProfile,
     TCPSYNRetrySelection,
     bounded_syn_retry_selections,
     control_filtered_tcp_profiles,
@@ -70,18 +87,36 @@ from .tcp_sessions import (
 )
 
 
+def _corroboration_groups(
+    context: AnalysisContext, minimum: int, groups: dict[str, list[FlowRow]] | None = None
+) -> Iterator[tuple[str, list[FlowRow], set[str]]]:
+    if groups is None:
+        groups = _groups(context, pre_policy=True)
+    for peer, qualified in groups.items():
+        for rows in _policy_views(context, qualified):
+            hosts = {host for host, _ in rows}
+            if len(hosts) < minimum:
+                continue
+            # Keep genuine aggregate evidence in its own, fully penalized IP lane.
+            yield peer, rows, hosts
+            for part in _independent_services(context, rows):
+                hosts = {host for host, _ in part}
+                if len(hosts) >= minimum:
+                    yield peer, part, hosts
+            break
+
+
 @dataclass(frozen=True)
 class CommonDestinationDetector:
     name: str = "common_destination"
     version: str = TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION
 
     def analyze(self, context: AnalysisContext) -> list[Evidence]:
+        from .domain_suffix import common_domain_suffix
+
         minimum = int(context.parameters.get("minimum_distinct_clients", 3))
         result: list[Evidence] = []
-        for candidate, rows in _groups(context).items():
-            hosts = {host for host, _ in rows}
-            if len(hosts) < minimum:
-                continue
+        for candidate, rows, hosts in _corroboration_groups(context, minimum):
             ports = Counter(_service_port(context, flow) for _, flow in rows)
             hashes = Counter(flow.payload_hash for _, flow in rows if flow.payload_hash)
             duration = (
@@ -101,18 +136,8 @@ class CommonDestinationDetector:
                 (candidate in trusted_dns_servers and service_ports == {53})
                 or (candidate in trusted_ntp_servers and service_ports == {123})
             ) and all(flow.protocol.upper() == "UDP" for _, flow in rows)
-            domains = {flow.domain.lower().rstrip(".") for _, flow in rows if flow.domain}
-            cdn_suffixes = {
-                str(value).lower().lstrip(".").rstrip(".")
-                for value in context.parameters.get("cdn_domain_suffixes", ())
-            }
-            trusted_cdn_suffix = next(
-                (
-                    suffix
-                    for suffix in sorted(cdn_suffixes)
-                    if domains and all(domain.endswith(suffix) for domain in domains)
-                ),
-                None,
+            distinct_domains, trusted_cdn_suffix = common_domain_suffix(
+                (flow.domain for _, flow in rows), context.parameters.get("cdn_domain_suffixes", ())
             )
             infrastructure_ips = {
                 str(value) for value in context.parameters.get("trusted_infrastructure_ips", ())
@@ -130,7 +155,7 @@ class CommonDestinationDetector:
                 "public_dns_ntp": public_dns_ntp,
                 "service_ports": tuple(sorted(service_ports)),
                 "cdn_cloud": cdn_cloud,
-                "distinct_domains": len(domains),
+                "distinct_domains": distinct_domains,
             }
             if trusted_cdn_suffix is not None:
                 metrics["trusted_cdn_suffix"] = trusted_cdn_suffix
@@ -144,9 +169,44 @@ class CommonDestinationDetector:
                     rows,
                     metrics,
                     "다수 내부 호스트가 같은 외부 목적지와 통신",
+                    context=context,
                 )
             )
         return result
+
+
+def _port_groups(
+    context: AnalysisContext, maximum: int, excluded: set[int], minimum: int, minimum_ratio: float
+) -> Iterator[tuple[str, list[tuple[str, Flow, int]], int]]:
+    def measure(rows: list[FlowRow]) -> tuple[list[tuple[str, Flow, int]], int]:
+        inspected = 0
+        suspicious = []
+        for host, flow in rows:
+            port = _service_port(context, flow)
+            if port is not None:
+                inspected += 1
+                if port > maximum and port not in excluded:
+                    suspicious.append((host, flow, port))
+        if len(suspicious) < minimum or len(suspicious) / inspected < minimum_ratio:
+            return [], inspected
+        return suspicious, inspected
+
+    for candidate, qualified in _groups(context, pre_policy=True).items():
+        for rows in _policy_views(context, qualified):
+            suspicious, inspected = measure(rows)
+            found = False
+            for part in _independent_services(context, rows):
+                support, count = measure(part)
+                if support:
+                    found = True
+                    yield candidate, support, count
+                    # Identical contributors cannot earn a second, peer-wide bonus.
+                    if len(support) == len(suspicious):
+                        suspicious = []
+            if suspicious:
+                yield candidate, suspicious, inspected
+            if suspicious or found:
+                break
 
 
 @dataclass(frozen=True)
@@ -179,22 +239,10 @@ class NonWellKnownPortDetector:
             if isinstance(value, int | str) and str(value).isdigit() and 0 <= int(value) <= 65535
         }
         result: list[Evidence] = []
-        for candidate, rows in _groups(context).items():
-            inspected: list[tuple[str, Flow, int]] = []
-            for host, flow in rows:
-                port = _service_port(context, flow)
-                if port is not None:
-                    inspected.append((host, flow, port))
-            suspicious = [
-                (host, flow, port)
-                for host, flow, port in inspected
-                if port > maximum and port not in excluded
-            ]
-            if len(suspicious) < minimum_observations or not inspected:
-                continue
-            ratio = len(suspicious) / len(inspected)
-            if ratio < minimum_ratio:
-                continue
+        for candidate, suspicious, inspected in _port_groups(
+            context, maximum, excluded, minimum_observations, minimum_ratio
+        ):
+            ratio = len(suspicious) / inspected
             counts = Counter(port for _, _, port in suspicious)
             dominant_port, dominant_count = counts.most_common(1)[0]
             selected = [(host, flow) for host, flow, _ in suspicious]
@@ -209,13 +257,14 @@ class NonWellKnownPortDetector:
                     {
                         "well_known_port_max": maximum,
                         "non_well_known_ratio": round(ratio, 4),
-                        "observed_flow_count": len(inspected),
+                        "observed_flow_count": inspected,
                         "sample_count": len(suspicious),
                         "service_ports": tuple(sorted(counts)),
                         "dominant_port": dominant_port,
                         "dominant_port_ratio": dominant_count / len(suspicious),
                     },
                     "외부 endpoint가 well-known 범위 밖의 service port를 반복 사용",
+                    context=context,
                     confidence=0.6,
                     warnings=("port_heuristic_only",),
                 )
@@ -238,8 +287,9 @@ class AnalystPayloadSignatureDetector:
         matched: dict[
             tuple[str, str], list[tuple[str, Flow, str, dict[str, object], Mapping[str, object]]]
         ] = defaultdict(list)
+        addresses = context._service_addresses()
         for flow in context.scoped_flows():
-            role = _candidate_host(context, flow)
+            role = _candidate_host(context, flow, addresses)
             if role is None:
                 continue
             candidate, host = role
@@ -255,9 +305,8 @@ class AnalystPayloadSignatureDetector:
 
         result: list[Evidence] = []
         for (candidate, _signature_id), values in matched.items():
-            exact = [value for value in values if value[2] == "EXACT"]
-            selected = exact or values
-            mode = "EXACT" if exact else "STRUCTURAL"
+            selected = _signature_support(context, values)
+            mode = selected[0][2]
             rows = [(host, flow) for host, flow, *_rest in selected]
             signature = selected[0][4]
             comparisons = [value[3] for value in selected]
@@ -288,10 +337,12 @@ class AnalystPayloadSignatureDetector:
                         if mode == "EXACT"
                         else "분석가가 승인한 Payload signature의 구조 특징과 일치"
                     ),
+                    context=context,
                     confidence=1.0 if mode == "EXACT" else 0.7,
                     warnings=() if mode == "EXACT" else ("structural_match_review",),
                 )
             )
+            _note_signature_scope(context, result[-1], values)
         return result
 
     @staticmethod
@@ -392,6 +443,60 @@ class AnalystPayloadSignatureDetector:
         )
 
 
+def _note_signature_scope(
+    context: AnalysisContext,
+    item: Evidence,
+    values: list[tuple[str, Flow, str, dict[str, object], Mapping[str, object]]],
+) -> None:
+    # Filtering a cross-service match may retain the signature but cannot turn it
+    # into independent TCP corroboration. Keep this fact off the public evidence.
+    sources = _active_sources(context)
+    if sources and sources.excluded:
+        keys = {
+            sources.service_keys.get(id(flow))
+            for _, flow, mode, _, _ in values
+            if mode == item.metrics["match_mode"]
+        }
+        if len(keys) > 1:
+            sources.mixed_signatures.add(id(item))
+
+
+def _signature_support(
+    context: AnalysisContext,
+    values: list[tuple[str, Flow, str, dict[str, object], Mapping[str, object]]],
+) -> list[tuple[str, Flow, str, dict[str, object], Mapping[str, object]]]:
+    excluded = _observation_matches(context)
+    # Preserve a wholly matched group so the post-gate trace can record its
+    # suppression. Otherwise resolve EXACT vs STRUCTURAL only on surviving rows.
+    if excluded:
+        values = [value for value in values if id(value[1]) not in excluded] or values
+    return [value for value in values if value[2] == "EXACT"] or values
+
+
+def _synchronized_groups(
+    context: AnalysisContext, window: float, minimum: int
+) -> Iterator[tuple[str, list[list[FlowRow]]]]:
+    def events(rows: list[FlowRow]) -> list[list[FlowRow]]:
+        buckets: dict[int, list[FlowRow]] = defaultdict(list)
+        for row in rows:
+            corrected = row[1].timestamp - timedelta(
+                milliseconds=context.clock_offsets_ms.get(row[1].sensor_id, 0)
+            )
+            buckets[int(corrected.timestamp() // window)].append(row)
+        return [items for items in buckets.values() if len({host for host, _ in items}) >= minimum]
+
+    for candidate, rows in _groups(context).items():
+        repeated = events(rows)
+        if len(repeated) < 2:
+            continue
+        yield candidate, repeated
+        # Split only contributing buckets: a single-service result is never repeated.
+        for part in _independent_services(context, [row for items in repeated for row in items]):
+            scoped = events(part)
+            if len(scoped) >= 2:
+                yield candidate, scoped
+
+
 @dataclass(frozen=True)
 class SynchronizedCommunicationDetector:
     name: str = "synchronized_communication"
@@ -401,18 +506,7 @@ class SynchronizedCommunicationDetector:
         window = float(context.parameters.get("synchronization_window_seconds", 2.0))
         minimum = int(context.parameters.get("minimum_distinct_clients", 3))
         result: list[Evidence] = []
-        for candidate, rows in _groups(context).items():
-            buckets: dict[int, list[tuple[str, Flow]]] = defaultdict(list)
-            for row in rows:
-                corrected = row[1].timestamp - timedelta(
-                    milliseconds=context.clock_offsets_ms.get(row[1].sensor_id, 0)
-                )
-                buckets[int(corrected.timestamp() // window)].append(row)
-            repeated = [
-                items for items in buckets.values() if len({host for host, _ in items}) >= minimum
-            ]
-            if len(repeated) < 2:
-                continue
+        for candidate, repeated in _synchronized_groups(context, window, minimum):
             chosen = [row for items in repeated for row in items]
             max_hosts = max(len({host for host, _ in items}) for items in repeated)
             spread = max(
@@ -442,6 +536,7 @@ class SynchronizedCommunicationDetector:
                     chosen,
                     metrics,
                     "다중 호스트 동기 통신 반복",
+                    context=context,
                     confidence=0.7 if skewed else 1.0,
                     warnings=("clock_skew",) if skewed else (),
                 )
@@ -452,21 +547,23 @@ class SynchronizedCommunicationDetector:
 class _CommandWindows:
     """Index scoped outbound positions, keeping even repeated instances distinct."""
 
-    def __init__(self, flows: list[Flow], hosts: set[str]) -> None:
+    def __init__(self, flows: list[Flow], hosts: set[str], address: Callable[[str], str]) -> None:
         self.flows = flows
+        self.address = address
         self.positions: dict[str, list[int]] = defaultdict(list)
         # Python uses wall time for identical tzinfo objects but absolute time
         # across zones. Split variable zones by identity and offset so both
         # comparisons stay monotone within each run, even during a clock fold.
         variable: dict[tuple[str, int, timedelta | None], list[int]] = defaultdict(list)
         for index, flow in enumerate(flows):
-            if flow.direction != "OUTBOUND" or flow.source_ip not in hosts:
+            host = address(flow.source_ip)
+            if flow.direction != "OUTBOUND" or host not in hosts:
                 continue
             zone = flow.timestamp.tzinfo
             if zone is None or type(zone) is timezone:
-                self.positions[flow.source_ip].append(index)
+                self.positions[host].append(index)
             else:
-                variable[flow.source_ip, id(zone), flow.timestamp.utcoffset()].append(index)
+                variable[host, id(zone), flow.timestamp.utcoffset()].append(index)
         self.variable_runs: dict[str, list[list[int]]] = defaultdict(list)
         for (host, _, _), positions in variable.items():
             positions.sort(key=self._timestamp)
@@ -493,7 +590,9 @@ class _CommandWindows:
             start = bisect_left(positions, 1.0, key=elapsed)
             stop = bisect_right(positions, 30.0, lo=start, key=elapsed)
             matches.extend(
-                i for i in positions[start:stop] if self.flows[i].destination_ip != candidate
+                i
+                for i in positions[start:stop]
+                if self.address(self.flows[i].destination_ip) != candidate
             )
         # Counter.most_common breaks ties by encounter order, not timestamp or host.
         return [self.flows[i] for i in sorted(matches)]
@@ -506,7 +605,7 @@ class _CommandWindows:
             stop = bisect_left(positions, seed, lo=start, key=self._timestamp)
             for i in range(start, stop):
                 flow = self.flows[positions[i]]
-                if flow.destination_ip == target:
+                if self.address(flow.destination_ip) == target:
                     packets += flow.packet_count
         return packets
 
@@ -516,16 +615,43 @@ class CommandAttackDetector:
     name: str = "command_attack_correlation"
     version: str = TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION
 
-    def analyze(self, context: AnalysisContext) -> list[Evidence]:
-        minimum = int(context.parameters.get("minimum_distinct_clients", 3))
-        all_flows = context.scoped_flows()
-        qualified_tcp = qualified_tcp_flow_ids(context)
+    @staticmethod
+    def _legacy_commands(
+        all_flows: list[Flow], qualified_tcp: set[int], address: Callable[[str], str]
+    ) -> dict[str, list[tuple[str, Flow]]]:
         inbound: dict[str, list[tuple[str, Flow]]] = defaultdict(list)
         for flow in all_flows:
             if flow.direction.upper() == "INBOUND":
                 if flow.protocol.upper() == "TCP" and id(flow) not in qualified_tcp:
                     continue
-                inbound[flow.source_ip].append((flow.destination_ip, flow))
+                inbound[address(flow.source_ip)].append((address(flow.destination_ip), flow))
+        return inbound
+
+    def _service_commands(
+        self, context: AnalysisContext, flows: list[Flow], qualified: set[int], minimum: int
+    ) -> list[Evidence] | None:
+        from .command_episodes import command_episodes
+
+        sources = _bound_sources(context)
+        if sources and sources.overflow:
+            # A service command must never join unrelated evidence in the IP fallback.
+            sources.fallback_warnings.add("COMMAND_LEGACY_FALLBACK")
+            return None
+        return command_episodes(context, flows, qualified, minimum, self.name)
+
+    def analyze(self, context: AnalysisContext) -> list[Evidence]:
+        minimum = int(context.parameters.get("minimum_distinct_clients", 3))
+        all_flows = context.scoped_flows()
+        qualified_tcp = qualified_tcp_flow_ids(context)
+        address: Callable[[str], str] = str
+        addresses = context._service_addresses()
+        if addresses is not None:
+            matches = self._service_commands(context, all_flows, qualified_tcp, minimum)
+            if matches is not None:
+                return matches
+            # Fall back to the legacy time window, not to distinct IPv6 spellings.
+            address = addresses.admit
+        inbound = self._legacy_commands(all_flows, qualified_tcp, address)
         eligible = {}
         active_hosts: set[str] = set()
         for candidate, commands in inbound.items():
@@ -535,7 +661,7 @@ class CommandAttackDetector:
                 active_hosts.update(hosts)
         if not eligible:
             return []
-        windows = _CommandWindows(all_flows, active_hosts)
+        windows = _CommandWindows(all_flows, active_hosts, address)
         result: list[Evidence] = []
         for candidate, hosts in eligible.items():
             commands = inbound[candidate]
@@ -544,17 +670,20 @@ class CommandAttackDetector:
             if not attacks:
                 continue
             targets = Counter(
-                (flow.destination_ip, flow.destination_port, flow.protocol) for flow in attacks
+                (address(flow.destination_ip), flow.destination_port, flow.protocol)
+                for flow in attacks
             )
             target, _ = targets.most_common(1)[0]
             attack_packets = sum(
                 flow.packet_count
                 for flow in attacks
-                if (flow.destination_ip, flow.destination_port, flow.protocol) == target
+                if (address(flow.destination_ip), flow.destination_port, flow.protocol) == target
             )
             baseline_packets = windows.baseline_packets(hosts, target[0], seed)
             ratio = attack_packets / max(1, baseline_packets)
-            affected = len({flow.source_ip for flow in attacks if flow.destination_ip == target[0]})
+            affected = len(
+                {address(f.source_ip) for f in attacks if address(f.destination_ip) == target[0]}
+            )
             if affected < minimum or ratio < 3:
                 continue
             metrics = {
@@ -575,6 +704,7 @@ class CommandAttackDetector:
                     commands,
                     metrics,
                     "작은 inbound 명령 직후 공통 target 공격 증가",
+                    context=context,
                 )
             )
         return result
@@ -588,15 +718,16 @@ class PersistenceRarityDetector:
     def analyze(self, context: AnalysisContext) -> list[Evidence]:
         minimum = int(context.parameters.get("minimum_distinct_clients", 3))
         result: list[Evidence] = []
-        groups = _groups(context)
+        groups = (
+            _groups(context, pre_policy=True) if _observation_matches(context) else _groups(context)
+        )
         candidate_count = len(groups)
-        for candidate, rows in groups.items():
+        for candidate, rows, _hosts in _corroboration_groups(context, minimum, groups):
             duration = (
                 max(f.timestamp for _, f in rows) - min(f.timestamp for _, f in rows)
             ).total_seconds()
-            hosts = {host for host, _ in rows}
             avg_packets = statistics.fmean(f.packet_count for _, f in rows)
-            if len(hosts) < minimum or duration < 300 or avg_packets > 10:
+            if duration < 300 or avg_packets > 10:
                 continue
             metrics = {
                 "duration_seconds": duration,
@@ -614,6 +745,7 @@ class PersistenceRarityDetector:
                     rows,
                     metrics,
                     "저용량 연결이 장기간 안정적으로 지속",
+                    context=context,
                 )
             )
         return result
@@ -627,10 +759,7 @@ class ProtocolSimilarityDetector:
     def analyze(self, context: AnalysisContext) -> list[Evidence]:
         minimum = int(context.parameters.get("minimum_distinct_clients", 3))
         result: list[Evidence] = []
-        for candidate, rows in _groups(context).items():
-            hosts = {host for host, _ in rows}
-            if len(hosts) < minimum:
-                continue
+        for candidate, rows, hosts in _corroboration_groups(context, minimum):
             features = Counter(
                 (
                     f.protocol,
@@ -662,6 +791,7 @@ class ProtocolSimilarityDetector:
                     rows,
                     metrics,
                     "여러 호스트의 protocol/payload 통계가 유사",
+                    context=context,
                 )
             )
         return result
@@ -743,6 +873,54 @@ def _robust_center_scale(values: list[float]) -> tuple[float, float]:
     return center, stdev
 
 
+_Vector = dict[str, float | None]
+_Baselines = dict[str, tuple[float, float, int]]
+
+
+def _population_baselines(vectors: dict[str, _Vector], minimum: int) -> _Baselines:
+    baselines: _Baselines = {}
+    for feature in _C2_ANOMALY_DIRECTIONS:
+        values = [
+            value
+            for vector in vectors.values()
+            if (value := vector.get(feature)) is not None and math.isfinite(value)
+        ]
+        if len(values) < minimum:
+            continue
+        center, scale = _robust_center_scale(values)
+        if scale > 1e-9:
+            baselines[feature] = (center, scale, len(values))
+    return baselines
+
+
+def _population_inputs(
+    context: AnalysisContext,
+    minimum_samples: int,
+    minimum_population: int,
+    minimum_feature_population: int,
+) -> Iterator[tuple[str, list[FlowRow], _Vector, _Baselines, int]]:
+    # Preserve the retained cohort for ordinary enrichment. Only standalone mode
+    # needs a second, pre-exception population for otherwise lost gate facts.
+    standalone = context.parameters.get("ml_anomaly_allow_standalone")
+    excluded = _observation_matches(context) if standalone else None
+    for pre_policy in (False, True) if excluded else (False,):
+        groups = {
+            peer: rows
+            for peer, rows in _groups(context, pre_policy=pre_policy).items()
+            if len(rows) >= minimum_samples
+        }
+        if len(groups) < minimum_population:
+            continue
+        vectors = {peer: _candidate_feature_vector(context, rows) for peer, rows in groups.items()}
+        baselines = _population_baselines(vectors, minimum_feature_population)
+        for peer, rows in groups.items():
+            # Pre-policy rows must actually include an excluded contributor, so
+            # these facts can never earn points or change another peer's score.
+            if excluded and any(id(flow) in excluded for _, flow in rows) != pre_policy:
+                continue
+            yield peer, rows, vectors[peer], baselines, len(groups)
+
+
 @dataclass(frozen=True)
 class PopulationAnomalyDetector:
     """Optional population-relative C2 hunting signal.
@@ -776,38 +954,14 @@ class PopulationAnomalyDetector:
             min(5.0, float(context.parameters.get("ml_anomaly_contribution_cap", 5.0))),
         )
 
-        groups = {
-            candidate: rows
-            for candidate, rows in _groups(context).items()
-            if len(rows) >= minimum_samples
-        }
-        if len(groups) < minimum_population:
-            return []
-
-        vectors = {
-            candidate: _candidate_feature_vector(context, rows)
-            for candidate, rows in groups.items()
-        }
         minimum_feature_population = max(8, minimum_population // 2)
-        baselines: dict[str, tuple[float, float, int]] = {}
-        for feature in _C2_ANOMALY_DIRECTIONS:
-            values = [
-                value
-                for vector in vectors.values()
-                if (value := vector.get(feature)) is not None and math.isfinite(value)
-            ]
-            if len(values) < minimum_feature_population:
-                continue
-            center, scale = _robust_center_scale(values)
-            if scale > 1e-9:
-                baselines[feature] = (center, scale, len(values))
-
-        if len(baselines) < minimum_directional_features:
-            return []
-
+        emitted: set[str] = set()
         result: list[Evidence] = []
-        for candidate, rows in groups.items():
-            vector = vectors[candidate]
+        for candidate, rows, vector, baselines, population_size in _population_inputs(
+            context, minimum_samples, minimum_population, minimum_feature_population
+        ):
+            if candidate in emitted or len(baselines) < minimum_directional_features:
+                continue
             raw_z_scores: dict[str, float] = {}
             directional_z_scores: dict[str, float] = {}
             contributors: list[tuple[str, float]] = []
@@ -839,7 +993,7 @@ class PopulationAnomalyDetector:
                 "anomaly_score": round(anomaly_score, 4),
                 "z_threshold": z_threshold,
                 "feature_z_floor": feature_z_floor,
-                "population_size": len(groups),
+                "population_size": population_size,
                 "minimum_feature_population": minimum_feature_population,
                 "available_feature_count": len(raw_z_scores),
                 "directional_feature_count": len(contributors),
@@ -869,6 +1023,7 @@ class PopulationAnomalyDetector:
                     rows,
                     metrics,
                     "동일 분석의 외부 후보군 대비 C2형 feature 조합이 이례적",
+                    context=context,
                     confidence=min(0.7, 0.45 + 0.05 * len(contributors)),
                     warnings=(
                         "unsupervised_no_ground_truth",
@@ -876,6 +1031,7 @@ class PopulationAnomalyDetector:
                     ),
                 )
             )
+            emitted.add(candidate)
         return result
 
 
@@ -887,7 +1043,7 @@ class MultiSensorDetector:
     def analyze(self, context: AnalysisContext) -> list[Evidence]:
         minimum = int(context.parameters.get("minimum_distinct_clients", 3))
         result: list[Evidence] = []
-        for candidate, rows in _groups(context).items():
+        for candidate, rows, _hosts in _corroboration_groups(context, minimum):
             sensor_hosts: dict[str, set[str]] = defaultdict(set)
             for host, flow in rows:
                 sensor_hosts[flow.sensor_id].add(host)
@@ -912,6 +1068,7 @@ class MultiSensorDetector:
                     rows,
                     metrics,
                     "복수 센서에서 독립 호스트 패턴 재현",
+                    context=context,
                 )
             )
         return result
@@ -964,6 +1121,7 @@ class TCPCommunicationAttemptDetector:
                             "sample_count": 1,
                         },
                         "SYN 재시도 분석 예산을 초과하여 기존 C2 입력을 보존함",
+                        context=context,
                         confidence=0.0,
                         warnings=("retry_analysis_incomplete",),
                     )
@@ -1030,6 +1188,7 @@ class TCPCommunicationAttemptDetector:
                 [(key[2], flow) for flow in episode.rows],
                 metrics,
                 description,
+                context=context,
                 confidence=confidence,
                 warnings=warnings,
             )
@@ -1041,6 +1200,39 @@ class TCPCommunicationAttemptDetector:
                 )
             )
         return result
+
+
+def _quality_groups(
+    context: AnalysisContext,
+    profiles: Mapping[str, dict[TCPConnectionKey, TCPConnectionProfile]],
+) -> Iterator[tuple[str, dict[TCPConnectionKey, TCPConnectionProfile], set[TCPConnectionKey]]]:
+    sources = _active_sources(context)
+    for candidate, connections in profiles.items():
+        # Scan ratios and targets must be evaluated before splitting connections.
+        suppressed = scan_suppressed_keys(context, connections)
+        if not sources:
+            yield candidate, connections, suppressed
+            continue
+        by_port: dict[int | None, dict[TCPConnectionKey, TCPConnectionProfile]] = defaultdict(dict)
+        for key, profile in connections.items():
+            by_port[key[4]][key] = profile
+        for group in by_port.values():
+            yield candidate, group, suppressed
+
+
+def _quality_support(
+    context: AnalysisContext, qualified: list[TCPConnectionProfile]
+) -> list[TCPConnectionProfile]:
+    # Do not split the handshake or borrow an excepted row to establish a new
+    # session. Only independently qualified whole connections can survive.
+    excluded = _observation_matches(context)
+    if not excluded:
+        return qualified
+    return [
+        profile
+        for profile in qualified
+        if not any(id(flow) in excluded for _, flow in profile.rows)
+    ] or qualified
 
 
 @dataclass(frozen=True)
@@ -1066,8 +1258,7 @@ class TCPSessionQualityDetector:
             context.parameters.get("tcp_require_established_outbound", False)
         )
         result: list[Evidence] = []
-        for candidate, connections in profiles.items():
-            suppressed = scan_suppressed_keys(context, connections)
+        for candidate, connections, suppressed in _quality_groups(context, profiles):
             # Outbound SYN without a SYN-ACK or ACK means the connection never
             # completed (drop, firewall, or scan retry). Excluding it from the
             # initiation bonus prevents pure connect-retry traffic from being
@@ -1086,8 +1277,7 @@ class TCPSessionQualityDetector:
                 and profile.metadata_available
                 and profile.qualified
             ]
-            if not qualified:
-                continue
+            qualified = _quality_support(context, qualified)
             initiated = sum(profile.internally_initiated for profile in qualified)
             established = sum(profile.established for profile in qualified)
             contribution = min(
@@ -1117,6 +1307,7 @@ class TCPSessionQualityDetector:
                         "sample_count": len(rows),
                     },
                     "내부 SYN 시작 또는 양방향 ACK/Payload로 TCP 세션 신뢰도 확인",
+                    context=context,
                 )
             )
         return result
@@ -1138,6 +1329,8 @@ DEFAULT_DETECTORS: tuple[Detector, ...] = (
     TCPSessionQualityDetector(),
 )
 _BUILTIN_PREFIX = DEFAULT_DETECTORS
+_BUILTIN_TYPES = frozenset(type(item) for item in _BUILTIN_PREFIX)
+_Output = tuple[str, list[Evidence]]
 
 
 def _detector_inputs(
@@ -1160,23 +1353,132 @@ def _detector_inputs(
         yield detector, current
 
 
+def _outputs(context: AnalysisContext, detectors: Iterable[Detector]) -> Iterator[_Output]:
+    for detector, current in _detector_inputs(context, detectors):
+        produced = detector.analyze(current)
+        yield detector.name, produced
+
+
+def _replayable_prefix(detectors: Iterable[Detector]) -> tuple[Detector, ...] | None:
+    # Only an immutable, uninterrupted run of concrete built-ins can be retried.
+    # Don't advance an arbitrary iterator or trust a plugin's name/subclass.
+    if type(detectors) is not tuple:
+        return None
+    count = 0
+    for index, detector in enumerate(detectors):
+        if type(detector) in _BUILTIN_TYPES:
+            if index != count or count >= len(_BUILTIN_PREFIX):
+                return None
+            count += 1
+    return detectors[:count]
+
+
+def _pending_plugins(plugins: Iterator[_Output], sources: _EvidenceSources) -> list[_Output]:
+    """Budget plugin results before merging; never call a plugin to reconstruct them."""
+    pending: list[_Output] = []
+    count = len(sources.items)
+    links = sources.links
+    for name, items in plugins:
+        count += len(items)
+        if not sources.overflow and count <= sources.MAX_ITEMS:
+            # A detector can return repeated references to the same supported item.
+            links += sum(len(sources.support(item)) for item in items)
+        if sources.overflow or count > sources.MAX_ITEMS or links > sources.MAX_LINKS:
+            sources.abandon()
+            pending.append((name, items))  # Hand off intact, without an over-limit copy.
+            break
+        if items:
+            pending.append((name, items.copy()))
+    return pending
+
+
+def _fallback_outputs(
+    original: AnalysisContext, prefix: tuple[Detector, ...], warnings: set[str]
+) -> Iterator[_Output]:
+    # Bind the same refusal to the snapshot, retaining numeric working keys.
+    refused = _EvidenceSources(original)
+    refused.fallback_warnings = warnings
+    refused.abandon()
+    token = _sources.set(refused)
+    try:
+        yield from _outputs(original, prefix)
+    finally:
+        _sources.reset(token)
+
+
+def _fallback_gate(
+    original: AnalysisContext,
+    prefix: tuple[Detector, ...],
+    pending: list[_Output],
+    warnings: set[str],
+) -> list[Evidence]:
+    return _gate_outputs(original, chain(_fallback_outputs(original, prefix, warnings), pending))
+
+
+def _scoped_outputs(
+    context: AnalysisContext, detectors: Iterable[Detector], sources: _EvidenceSources
+) -> Iterator[_Output]:
+    prefix = _replayable_prefix(detectors)
+    if prefix is None:
+        sources.abandon()
+        yield from _outputs(context, detectors)
+        return
+    # Release partial outputs and the shared TCP view before any retry. A plugin
+    # may change the original input containers, so preserve the prefix's view.
+    original = replace(context, parameters=dict(context.parameters), flows=list(context.flows))
+    sources.abort_on_limit = True
+    try:
+        builtins = list(_outputs(context, prefix))
+    except _CaptureLimit:
+        builtins = []
+    finally:
+        sources.abort_on_limit = False
+
+    plugins = _outputs(context, islice(detectors, len(prefix), None))
+    pending = [] if sources.overflow else _pending_plugins(plugins, sources)
+    if sources.overflow:
+        builtins.clear()
+        yield from _fallback_outputs(original, prefix, sources.fallback_warnings)
+    else:
+        # Direct scorers may supply their rule budget only after detection.
+        # Keep the bounded snapshot and plugin results, never the plugins.
+        sources.replay = partial(
+            _fallback_gate, original, prefix, pending, sources.fallback_warnings
+        )
+        yield from builtins
+    yield from pending
+    yield from plugins
+
+
 def run_detectors(
     context: AnalysisContext, detectors: Iterable[Detector] = DEFAULT_DETECTORS
 ) -> list[Evidence]:
+    sources = _active_sources(context)
+    if not sources:
+        # Cover the complete lazy iteration, not just construction of _outputs.
+        with _detector_scope(context):
+            return _gate_outputs(context, _outputs(context, detectors))
+    gate = _gate_outputs(context, _scoped_outputs(context, detectors, sources))
+    if sources.replay is not None:
+        sources.gate = gate
+        sources.gated_items = tuple(gate)
+    return gate
+
+
+def _gate_outputs(context: AnalysisContext, outputs: Iterator[_Output]) -> list[Evidence]:
     primary: list[Evidence] = []
     tcp_enrichment: list[Evidence] = []
     anomaly: list[Evidence] = []
     operational: list[Evidence] = []
-    for detector, current in _detector_inputs(context, detectors):
-        produced = detector.analyze(current)
-        if detector.name == "ml_population_anomaly":
-            anomaly.extend(produced)
-        elif detector.name == "tcp_communication_attempt":
-            operational.extend(produced)
-        elif detector.name == "tcp_session_quality":
-            tcp_enrichment.extend(produced)
-        else:
-            primary.extend(produced)
+    addresses = evidence_addresses(context)
+    lanes = {
+        "ml_population_anomaly": anomaly,
+        "tcp_communication_attempt": operational,
+        "tcp_session_quality": tcp_enrichment,
+    }
+    for name, produced in outputs:
+        lane = lanes.get(name, primary)
+        lane.extend(map(addresses.keyed, produced) if addresses else produced)
 
     supported_candidates = {evidence.candidate_ip for evidence in primary}
     tcp_enrichment = [

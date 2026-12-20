@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from typing import Any, Protocol
 
@@ -14,6 +14,7 @@ from ._capture_delivery_rows import transaction
 from .analysis_job_requests import JobProjector
 from .api_errors import ApiError
 from .detection_guidance import build_detection_guidance
+from .flow_review import latest_flow_label
 from .jobs import TERMINAL, JobState, StateMachine
 from .pcap_attack_guidance_schema import project_job_guidance
 from .pcap_export_queue import ExportQueueStorageError
@@ -25,6 +26,7 @@ class JobActions(
     ports.JobMetadataWriter,
     ports.JobDeletion,
     ports.JobSummary,
+    ports.JobCandidateReader,
     ports.FlowLabelStore,
     ports.ExportActivity,
     Protocol,
@@ -72,6 +74,11 @@ def _cancel(job: dict[str, Any], machine: StateMachine, reason: str) -> None:
         }
 
 
+def _latest_is_c2(labels: Iterable[dict[str, Any]]) -> bool:
+    current = latest_flow_label(labels)
+    return current is not None and current["verdict"] == "C2"
+
+
 def job_actions_router(
     repo: JobActions,
     machine: StateMachine,
@@ -87,13 +94,12 @@ def job_actions_router(
         job = repo.get_job(job_id)
         if job is None:
             raise ApiError(404, "JOB_NOT_FOUND", "분석 작업을 찾을 수 없습니다")
-        labels = [
+        labels = (
             label
             for label in repo.list_flow_labels(job_id)
             if str(label.get("flow_id")) == requested_flow_id
-        ]
-        latest = max(labels, key=lambda item: str(item.get("created_at", "")), default=None)
-        if latest is None or latest.get("verdict") != "C2":
+        )
+        if not _latest_is_c2(labels):
             raise ApiError(
                 409,
                 "C2_LABEL_REQUIRED",
@@ -104,6 +110,7 @@ def job_actions_router(
                 job,
                 requested_flow_id,
                 allowlist=list(job.get("allowlist", [])),
+                retained_candidates=repo.get_candidates(job_id),
             )
         except LookupError as exc:
             raise ApiError(404, "FLOW_NOT_FOUND", "분석 작업에서 Flow를 찾을 수 없습니다") from exc

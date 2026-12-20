@@ -1,10 +1,64 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address, ip_network
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from ._detector_common import _EvidenceSources
+
+
+_sources: ContextVar[_EvidenceSources | None] = ContextVar("evidence_sources", default=None)
+
+
+def _bound_sources(context: AnalysisContext) -> _EvidenceSources | None:
+    sources = _sources.get()
+    return sources if sources is not None and sources.owns(context) else None
+
+
+def service_address(value: str) -> str:
+    """Use one spelling per unscoped IPv6 address only in service working keys."""
+    if len(value) > 45 or ":" not in value or "%" in value:
+        return value
+    try:
+        canonical = str(ip_address(value))
+    except ValueError:
+        # Comparison is not admission; do not turn old non-addresses into trusted IPs.
+        return value
+    return value if canonical == value else canonical
+
+
+class ServiceAddressPool:
+    """Own only changed spellings for one dataset, across both endpoint roles."""
+
+    # Two new keys per fully supported row. Never evict: already built Flows
+    # would still retain an evicted string when its next alias arrived.
+    _LIMIT = 16_384
+
+    def __init__(self) -> None:
+        self._changed: dict[str, str] = {}
+
+    def admit(self, value: object) -> str:
+        # Stored captures bypass the request model. Unlike comparison against
+        # historical policy entries, never fall back to a literal on bad input.
+        if not isinstance(value, str) or len(value) > 45 or "%" in value:
+            raise ValueError("service-v1 requires unscoped IP endpoints")
+        try:
+            canonical = str(ip_address(value))
+        except ValueError:
+            raise ValueError("service-v1 requires unscoped IP endpoints") from None
+        if canonical == value:
+            return value
+        prior = self._changed.get(canonical)
+        if prior is not None:
+            return prior
+        if len(self._changed) >= self._LIMIT:
+            raise ValueError("service-v1 supports at most 16384 distinct changed IP addresses")
+        self._changed[canonical] = canonical
+        return canonical
 
 
 @dataclass(frozen=True)
@@ -202,6 +256,13 @@ class AllowlistEntry:
     expires_at: datetime | None = None
     enabled: bool = True
 
+    @staticmethod
+    def _stored_value(kind: str, value: object) -> str:
+        # A historical null/bool must not become a matching "None"/"True" label.
+        if kind.upper() == "DOMAIN_SUFFIX" and not isinstance(value, str):
+            return ""
+        return str(value)
+
     @classmethod
     def from_mapping(cls, stored: Mapping[str, Any]) -> AllowlistEntry:
         expires_at = stored.get("expires_at")
@@ -221,9 +282,10 @@ class AllowlistEntry:
                 normalized_expires_at = datetime.min.replace(tzinfo=UTC)
             else:
                 normalized_expires_at = normalized_expires_at.astimezone(UTC)
+        kind = str(stored["type"])
         return cls(
-            type=str(stored["type"]),
-            value=str(stored["value"]),
+            type=kind,
+            value=cls._stored_value(kind, stored["value"]),
             description=str(stored["description"]),
             expires_at=normalized_expires_at,
             enabled=bool(stored.get("enabled", True)),
@@ -250,10 +312,9 @@ class AllowlistEntry:
         if kind == "CIDR":
             return ip_address(candidate_ip) in ip_network(self.value, strict=False)
         if kind == "DOMAIN_SUFFIX":
-            suffix = self.value.lower().lstrip(".")
-            return any(
-                str(m.get("domain", "")).lower().rstrip(".").endswith(suffix) for m in metrics
-            )
+            from .domain_suffix import any_domain_matches_suffix
+
+            return any_domain_matches_suffix((m.get("domain") for m in metrics), self.value)
         key = {
             "TLS_FINGERPRINT": "tls_fingerprint",
             "CERT_FINGERPRINT": "certificate_fingerprint",
@@ -328,6 +389,32 @@ class AnalysisContext:
             and (not sensors or flow.sensor_id in sensors)
         ]
 
+    def _service_addresses(self) -> ServiceAddressPool | None:
+        if self.parameters.get("c2_policy_version") != "service-v1":
+            return None
+        sources = _bound_sources(self)
+        return sources.addresses if sources is not None else ServiceAddressPool()
+
+    def _traffic_endpoints(
+        self, flow: Flow, addresses: ServiceAddressPool | None
+    ) -> tuple[str, str, int | None, int | None] | None:
+        source, destination = flow.source_ip, flow.destination_ip
+        if addresses is not None:
+            # Direct callers can supply literal Flow objects. Normalize the keys,
+            # never the objects used for detector provenance.
+            source = addresses.admit(source)
+            destination = addresses.admit(destination)
+        direction = flow.direction.upper()
+        if direction in {"OUTBOUND", "INBOUND"}:
+            outbound = direction == "OUTBOUND"
+        else:
+            outbound = self.is_internal(source)
+            if outbound == self.is_internal(destination):
+                return None
+        if outbound:
+            return destination, source, flow.source_port, flow.destination_port
+        return source, destination, flow.destination_port, flow.source_port
+
     def candidate_traffic_profiles(self) -> dict[str, dict[str, int]]:
         """Aggregate all scoped traffic per external endpoint for score adjustments."""
         profiles: dict[str, dict[str, int]] = {}
@@ -335,33 +422,12 @@ class AnalysisContext:
             str,
             dict[tuple[str, str, int | None, str, int | None], list[Flow]],
         ] = {}
+        addresses = self._service_addresses()
         for flow in self.scoped_flows():
-            direction = flow.direction.upper()
-            if direction == "OUTBOUND":
-                candidate_ip = flow.destination_ip
-                internal_ip = flow.source_ip
-                internal_port = flow.source_port
-                candidate_port = flow.destination_port
-            elif direction == "INBOUND":
-                candidate_ip = flow.source_ip
-                internal_ip = flow.destination_ip
-                internal_port = flow.destination_port
-                candidate_port = flow.source_port
-            else:
-                source_internal = self.is_internal(flow.source_ip)
-                destination_internal = self.is_internal(flow.destination_ip)
-                if source_internal == destination_internal:
-                    continue
-                if source_internal:
-                    candidate_ip = flow.destination_ip
-                    internal_ip = flow.source_ip
-                    internal_port = flow.source_port
-                    candidate_port = flow.destination_port
-                else:
-                    candidate_ip = flow.source_ip
-                    internal_ip = flow.destination_ip
-                    internal_port = flow.destination_port
-                    candidate_port = flow.source_port
+            endpoints = self._traffic_endpoints(flow, addresses)
+            if endpoints is None:
+                continue
+            candidate_ip, internal_ip, internal_port, candidate_port = endpoints
             profile = profiles.setdefault(
                 candidate_ip,
                 {

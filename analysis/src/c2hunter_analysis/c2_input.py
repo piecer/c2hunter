@@ -13,7 +13,14 @@ from datetime import datetime
 from ipaddress import ip_address
 from typing import Any, TypedDict
 
-from .domain import AllowlistEntry, AnalysisContext, Flow, normalize_tcp_syn_observations
+from .domain import (
+    AllowlistEntry,
+    AnalysisContext,
+    Flow,
+    ServiceAddressPool,
+    normalize_tcp_syn_observations,
+    service_address,
+)
 from .protocol_observations import ObservationBudget
 
 _PACKET_ONLY_FIELDS = (
@@ -52,17 +59,30 @@ def _flow(record: dict[str, Any], budget: ObservationBudget) -> Flow:
     return factory(**record)
 
 
+def _working_record(
+    stored: Mapping[str, Any], service_v1: bool, addresses: ServiceAddressPool
+) -> dict[str, Any]:
+    # One private Flow per occurrence, shared by gating, provenance and scoring.
+    record = dict(stored)
+    if service_v1:
+        record["source_ip"] = addresses.admit(record.get("source_ip"))
+        record["destination_ip"] = addresses.admit(record.get("destination_ip"))
+    return record
+
+
 def normalize_flows(
     records: Iterable[Mapping[str, Any]],
     *,
     require_timestamp: bool,
     parse_timestamp: Callable[[str], datetime] = datetime.fromisoformat,
+    service_v1: bool = False,
 ) -> list[Flow]:
     """Copy records and retain each adapter's missing-timestamp exception contract."""
     flows: list[Flow] = []
     budget = ObservationBudget()
+    addresses = ServiceAddressPool()
     for stored in records:
-        record = dict(stored)
+        record = _working_record(stored, service_v1, addresses)
         record.setdefault("source_port", None)
         record.setdefault("destination_port", None)
         timestamp = record["timestamp"] if require_timestamp else record.get("timestamp")
@@ -99,6 +119,19 @@ def select_target_records(
         if ip_address(record["source_ip"]) == address
         or ip_address(record["destination_ip"]) == address
     ]
+
+
+def _prepare_infrastructure(parameters: dict[str, Any]) -> None:
+    if parameters.get("c2_policy_version") != "service-v1":
+        return
+    for key in (
+        "trusted_dns_servers",
+        "trusted_ntp_servers",
+        "public_dns_ntp_servers",
+        "trusted_infrastructure_ips",
+    ):
+        if key in parameters:
+            parameters[key] = [service_address(str(value)) for value in parameters[key]]
 
 
 def build_context(
@@ -138,6 +171,7 @@ def build_context(
         for entry in allowlist
         if entry.type.upper() == "TRUSTED_NTP" and entry.is_active(now)
     ]
+    _prepare_infrastructure(prepared)
     return AnalysisContext(
         dataset_id, start, end, flows, selected_sensors, internal_cidrs, parameters=prepared
     )

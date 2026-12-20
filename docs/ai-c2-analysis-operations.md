@@ -72,8 +72,29 @@ LIVE 집계 flush 간격과 min/max 크기를 패킷 시퀀스로 해석하지 �
 반복 간격 근거를 사용할 수 없으며, 크기/방향 등 남은 근거가 충분해야 한다.
 shadow의 보조 prefilter도 `ai-prefilter-shadow-v1`로 구분하며 집계 peer의 beacon/
 동시 접속 factor와 그 순위 가산점을 제외한다. 기존 legacy 모드의 prefilter는 유지한다.
-`PRIMARY_STREAM_ONLY`, `CAPTURE_COMPLETENESS_UNVERIFIED`, 역사 기준선 부재를
-항상 구분한다. 시계 오차/누락/짧은 관측은 악성 근거가 아니라 판단 한계다.
+기본 shadow와 과거 기준선 비교는 기존 주 스트림(`PRIMARY_STREAM_ONLY`) 방식을 유지한다.
+`service-v1`을 선택한 작업의 로컬 shadow만 peer당 최대 8개, 작업당 최대 2,048개
+스트림을 비교한다. 같은 집단에서 peer별로 각 특성의 중앙값을 한 번만 반영하고,
+가장 높은 점수의 스트림 하나만 행동 근거로 남긴다(`MULTISTREAM_BEST_ONLY`).
+`CAPTURE_COMPLETENESS_UNVERIFIED`, 역사 기준선 부재, 시계 오차/누락/짧은 관측은
+악성 근거가 아니라 판단 한계다.
+
+`service-v1` 로컬 shadow의 행동 탐색, prefilter와 근거 묶음은 저장된 시간 구간과
+센서, 분석 대상 IP를 사용한다. 센서 ID는 그대로 비교하며 빈 값을 `unknown`이라는
+센서로 바꾸지 않는다. 같은 IP의 다른 표기는 하나로 계산한다. 포트가 없는
+peer도 256개 한도에 포함하고, 해당 관측은 제어 트래픽 억제에 사용하되 서비스
+스트림으로 만들지 않는다. 범위 내 전체 관측으로 제어 트래픽과 SYN 재시도를 판별한 뒤
+작업 생성 시점에 유효한 저장 예외를 적용한다. IP/CIDR은 peer 전체를, 도메인 접미사와
+TLS·인증서 지문은 일치한 관측만 제외한다. 다른 서비스와 기존 규칙 점수는 유지한다.
+같은 시각의 SYN 재시도는 관측 수치와 도메인·지문 값으로 순서를 정하므로 입력 순서에
+따라 제외 대상이 바뀌지 않는다. 과거 기준선 비교의 사전 선택에는 이 정책을 적용하지 않는다.
+
+`BEHAVIOR_RELATIVE_*`의 `record_count`와 행동 이상 점수는 선택된 스트림 하나에만
+해당한다. 행동 전용(`BEHAVIOR`) 후보의 트래픽 요약과 프로토콜 정보도 이 범위다.
+반면 `AI_PREFILTER_*`는 제외 후 남은 **peer 전체**를 평가한다. 예를 들어 443번
+스트림 8건이 선택되어도 다른 포트 9건을 포함한 `AI_PREFILTER_PEER_BASELINE`의
+`flow_count`는 17이다. 이때 대용량 통신 감점은 prefilter 점수에만 반영되며 행동
+이상 점수나 기존 규칙 점수를 바꾸지 않는다.
 
 자원 한도는 두 단계이다. shadow Run admission은 입력 100,000 flow와 결합 전 후보
 2,048개를 넘으면 거절한다. 생성 peer도 집단 점수 계산 전에 2,048개 한도를 적용한다.

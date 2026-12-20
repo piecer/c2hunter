@@ -5,16 +5,19 @@ from __future__ import annotations
 import math
 import statistics
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from ._detector_common import (
     DIRECTIONAL_BEACON_DETECTOR_VERSION,
     SINGLE_HOST_BEACON_DETECTOR_VERSION,
+    _active_sources,
     _base_evidence,
     _groups,
+    _policy_views,
     _service_port,
 )
-from .domain import AnalysisContext, Evidence, Flow
+from .domain import AnalysisContext, Evidence, Flow, service_address
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,19 @@ def _event_shape_metrics(events: list[list[tuple[str, Flow]]]) -> dict[str, floa
     return metrics
 
 
+def _stream_direction(context: AnalysisContext, host: str, flow: Flow) -> str:
+    direction = flow.direction.upper()
+    if direction in {"OUTBOUND", "INBOUND"}:
+        return direction
+    # Keep ambiguous aggregates distinct from authoritative directional rows.
+    # The qualified host key may differ from the spelling on the original Flow.
+    source = flow.source_ip
+    if context.parameters.get("c2_policy_version") == "service-v1":
+        source = service_address(source)
+    side = "OUTBOUND" if source == host else "INBOUND"
+    return f"{direction}:{side}"
+
+
 def _regular_beacon_streams(
     context: AnalysisContext, rows: list[tuple[str, Flow]]
 ) -> list[_BeaconStream]:
@@ -114,18 +130,12 @@ def _regular_beacon_streams(
     streams: dict[tuple[str, str, str, int, str], list[tuple[str, Flow]]] = defaultdict(list)
     for host, flow in rows:
         port = _service_port(context, flow)
-        direction = flow.direction.upper()
-        if direction not in {"OUTBOUND", "INBOUND"}:
-            # _groups already resolved the internal host from configured networks.
-            # Keep ambiguous aggregates distinct from authoritative directional rows.
-            side = "OUTBOUND" if flow.source_ip == host else "INBOUND"
-            direction = f"{direction}:{side}"
         key = (
             host,
             flow.sensor_id,
             flow.protocol.upper(),
             port if port is not None else -1,
-            direction,
+            _stream_direction(context, host, flow),
         )
         streams[key].append((host, flow))
     minimum = max(2, int(context.parameters.get("periodicity_min_samples", 5)))
@@ -173,6 +183,34 @@ def _regular_beacon_streams(
     return regular
 
 
+def _beacon_groups(context: AnalysisContext) -> Iterator[tuple[str, list[tuple[str, Flow]]]]:
+    """Split after peer-wide TCP gates, before applying observation exceptions."""
+    sources = _active_sources(context)
+    groups = _groups(context, pre_policy=True)
+    if not sources:
+        yield from groups.items()
+        return
+    for candidate, rows in groups.items():
+        by_service: dict[tuple[str, str, int] | None, list[tuple[str, Flow]]] = defaultdict(list)
+        for row in rows:
+            by_service[sources.service_keys.get(id(row[1]))].append(row)
+        for selected in by_service.values():
+            yield candidate, selected
+
+
+def _regular_groups(
+    context: AnalysisContext, *, single_host: bool = False
+) -> Iterator[tuple[str, list[_BeaconStream]]]:
+    for candidate, rows in _beacon_groups(context):
+        for view in _policy_views(context, rows):
+            if single_host and len({host for host, _ in view}) != 1:
+                continue
+            regular = _regular_beacon_streams(context, view)
+            if regular:
+                yield candidate, regular
+                break
+
+
 @dataclass(frozen=True)
 class PeriodicBeaconDetector:
     name: str = "periodic_beacon"
@@ -180,10 +218,7 @@ class PeriodicBeaconDetector:
 
     def analyze(self, context: AnalysisContext) -> list[Evidence]:
         result: list[Evidence] = []
-        for candidate, rows in _groups(context).items():
-            regular = _regular_beacon_streams(context, rows)
-            if not regular:
-                continue
+        for candidate, regular in _regular_groups(context):
             # Anchor to one observed cadence instead of averaging unrelated services
             # into a period that no stream exhibits. Ties are input-order independent.
             best = min(
@@ -241,13 +276,11 @@ class SingleHostCompositeBeaconDetector:
     def analyze(self, context: AnalysisContext) -> list[Evidence]:
         host_mode = context.parameters.get("single_host_detection_enabled") is True
         result: list[Evidence] = []
-        for candidate, rows in _groups(context).items():
-            if not host_mode and len({host for host, _ in rows}) != 1:
-                continue
+        for candidate, streams in _regular_groups(context, single_host=not host_mode):
             # Strongest cadence first, then sample support, then stable stream identity.
             # Emit only the first shape-qualified stream, not one bonus per stream.
             regular = sorted(
-                _regular_beacon_streams(context, rows),
+                streams,
                 key=lambda item: (item.cv, -item.event_count, -len(item.rows), item.key),
             )
             for stream in regular:

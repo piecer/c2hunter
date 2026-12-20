@@ -5,12 +5,43 @@ from copy import deepcopy
 from dataclasses import asdict
 from typing import Any
 
+from c2hunter_analysis.domain import service_address
 from c2hunter_analysis.scoring import CAPS, MAX_DETECTOR_WEIGHT
 
 from .flow_review import filter_flows
 from .jobs import evaluate_candidates
+from .policy_publication import actual_publication
 
 _WEIGHT_STEPS = (1.25, 1.5, 1.75, 2.0)
+
+
+def _review_flow(job: dict[str, Any], requested_flow_id: str) -> dict[str, Any]:
+    selected = next(
+        (item for item in filter_flows(job) if item["flow_id"] == requested_flow_id),
+        None,
+    )
+    if selected is None:
+        raise LookupError("FLOW_NOT_FOUND")
+    if not selected.get("external_ip"):
+        raise ValueError("EXTERNAL_ENDPOINT_UNAVAILABLE")
+    return selected
+
+
+def _scoring_address(job: dict[str, Any], literal: str) -> str:
+    if job["analysis"].get("c2_policy_version") == "service-v1":
+        return service_address(literal)
+    return literal
+
+
+def _rescore(
+    job: dict[str, Any], candidate_ip: str, allowlist: list[dict[str, Any]] | None
+) -> tuple[Any, bool, bool]:
+    if job["analysis"].get("module", "c2") != "c2":
+        return None, False, False
+    policy = _candidate(evaluate_candidates(job, allowlist), candidate_ip)
+    raw = _candidate(evaluate_candidates(job), candidate_ip)
+    suppressed = policy is None and raw is not None and bool(allowlist)
+    return policy or raw, policy is not None, suppressed
 
 
 def build_detection_guidance(
@@ -18,29 +49,24 @@ def build_detection_guidance(
     requested_flow_id: str,
     *,
     allowlist: list[dict[str, Any]] | None = None,
+    retained_candidates: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build counterfactual score guidance for an analyst-confirmed C2 flow."""
-    selected = next(
-        (item for item in filter_flows(job) if item["flow_id"] == requested_flow_id),
-        None,
-    )
-    if selected is None:
-        raise LookupError("FLOW_NOT_FOUND")
-    candidate_ip = selected.get("external_ip")
-    if not candidate_ip:
-        raise ValueError("EXTERNAL_ENDPOINT_UNAVAILABLE")
-
-    policy_candidates = evaluate_candidates(job, allowlist)
-    raw_candidates = evaluate_candidates(job)
-    policy_candidate = _candidate(policy_candidates, str(candidate_ip))
-    raw_candidate = _candidate(raw_candidates, str(candidate_ip))
-    suppressed_by_policy = (
-        policy_candidate is None and raw_candidate is not None and bool(allowlist)
-    )
-    candidate = policy_candidate or raw_candidate
+    """Separate saved IP publication from an analyst-confirmed flow's counterfactual."""
+    selected = _review_flow(job, requested_flow_id)
+    candidate_ip = str(selected["external_ip"])
+    saved = actual_publication(job, retained_candidates, candidate_ip)
+    # Do not carry a private trace into rescores or copy it for every proposed weight.
+    job = {key: value for key, value in job.items() if key != "c2_policy_trace"}
+    scoring_ip = _scoring_address(job, candidate_ip)
+    candidate, survives, suppressed_by_policy = _rescore(job, scoring_ip, allowlist)
     minimum_score = int(job["analysis"]["minimum_candidate_score"])
-    current_score = int(candidate.score) if candidate is not None else 0
-    conditions = _condition_breakdown(candidate, job) if candidate is not None else []
+    if candidate is not None:
+        current_score = int(candidate.score)
+        conditions = _condition_breakdown(candidate, job)
+        adjustments = [asdict(item) for item in candidate.adjustments]
+    else:
+        # Keep the legacy numeric fields, but distinguish absence from a scored zero.
+        current_score, conditions, adjustments = 0, [], []
     recommendations: list[dict[str, Any]] = []
     recommended_weights = {
         str(name): float(weight)
@@ -64,7 +90,7 @@ def build_detection_guidance(
     elif candidate is not None and current_score < minimum_score:
         weight_recommendations = _weight_recommendations(
             job,
-            str(candidate_ip),
+            scoring_ip,
             candidate,
             minimum_score,
             allowlist or [],
@@ -90,12 +116,12 @@ def build_detection_guidance(
                     "score_gain": 0,
                     "rationale": (
                         "가중치 상한 내에서 기준 점수에 도달하지 못합니다. 최소 후보 "
-                        "점수를 낮추면 검출되지만 전체 후보와 오탐이 늘어날 수 있습니다."
+                        "점수를 낮추면 점수 기준은 충족하지만 전체 후보와 오탐이 늘 수 있습니다."
                     ),
                     "risk_note": "모든 탐지기의 낮은 점수 후보가 함께 증가합니다.",
                 }
             )
-    elif candidate is None:
+    elif candidate is None and job["analysis"].get("module", "c2") == "c2":
         recommendations.append(
             {
                 "kind": (
@@ -129,21 +155,26 @@ def build_detection_guidance(
     return {
         "flow_id": requested_flow_id,
         "candidate_ip": candidate_ip,
-        "initially_detected": policy_candidate is not None and current_score >= minimum_score,
+        "actual_publication": saved,
+        "initially_detected_basis": "COUNTERFACTUAL_SCORE_THRESHOLD",
+        "recommendations_basis": "COUNTERFACTUAL_RESCORING",
+        "suppressed_by_policy_basis": "COUNTERFACTUAL_RESCORING",
+        "rescore_candidate_present": candidate is not None,
+        "initially_detected": survives and current_score >= minimum_score,
         "suppressed_by_policy": suppressed_by_policy,
         "current_score": current_score,
         "minimum_candidate_score": minimum_score,
         "score_gap": max(0, minimum_score - current_score),
         "conditions": conditions,
-        "adjustments": [asdict(item) for item in candidate.adjustments]
-        if candidate is not None
-        else [],
+        "adjustments": adjustments,
         "recommendations": recommendations,
         "recommended_reanalysis": {
             "minimum_candidate_score": recommended_minimum,
             "detector_weights": recommended_weights,
         },
         "warnings": [
+            "실제 게시는 IP 단위이며 이 Flow나 서비스의 C2 탐지 여부를 뜻하지 않습니다.",
+            "반사실 점수 기준 충족은 상위 후보 제한이나 통신 상태를 반영한 게시 결과가 아닙니다.",
             (
                 "추천 점수는 동일 데이터셋의 반사실 재평가 결과이며 미래 트래픽의 "
                 "탐지율을 보장하지 않습니다."

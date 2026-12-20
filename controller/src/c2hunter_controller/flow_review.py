@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import datetime
 from ipaddress import ip_address, ip_network
 from typing import Any, NamedTuple, TypedDict, Unpack
@@ -53,6 +53,46 @@ def flow_id(job_id: str, record: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()[:24]
 
 
+def latest_flow_label(labels: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
+    """Resolve one flow's verdict only when its latest instant is unambiguous."""
+    latest = None
+    current = None
+    for label in labels:
+        try:
+            stamp = instant(label["created_at"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if stamp[0].utcoffset() is None:
+            return None
+        if latest is None or stamp > latest:
+            latest, current = stamp, label
+        elif stamp == latest and current is not None:
+            if label.get("verdict") != current.get("verdict"):
+                current = None  # Only a strictly later instant can clear the conflict.
+            elif str(label.get("id")) > str(current.get("id")):
+                current = label  # Stable representative of an agreed verdict.
+    if current is None or current.get("verdict") not in ("C2", "BENIGN"):
+        return None
+    return current
+
+
+def _apply_public_labels(
+    items: list[dict[str, Any]], labels: Iterable[dict[str, Any] | None]
+) -> None:
+    """Project only on-page histories; no history and unresolved are distinct."""
+    histories: dict[str, list[dict[str, Any]]] = {item["flow_id"]: [] for item in items}
+    for label in labels:
+        if label is not None and (key := str(label.get("flow_id"))) in histories:
+            histories[key].append(label)
+    resolved = {key: latest_flow_label(rows) for key, rows in histories.items() if rows}
+    for item in items:
+        key = item["flow_id"]
+        if key in resolved:
+            item["current_label"] = resolved[key]
+            if resolved[key] is None:
+                item["current_label_unresolved"] = True
+
+
 def decorate_flow(
     job_id: str,
     record: dict[str, Any],
@@ -60,7 +100,9 @@ def decorate_flow(
     current_label: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     roles = _flow_roles(record, internal_networks)
-    return _decorate_flow(job_id, record, roles, current_label, identifier=None)
+    item = _decorate_flow(job_id, record, roles, None, identifier=None)
+    _apply_public_labels([item], [current_label])
+    return item
 
 
 class _Roles(NamedTuple):
@@ -232,14 +274,11 @@ def _time_order(stamp: str) -> tuple[int, datetime, int, str]:
 
 def _review_rows(
     job: dict[str, Any],
-    labels: list[dict[str, Any]] | None,
+    latest_labels: dict[str, dict[str, Any]],
     window: slice | None,
     filters: _FlowFilters,
 ) -> tuple[list[dict[str, Any]], int]:
     includes, excludes = _flow_filters(**filters)
-    latest_labels: dict[str, dict[str, Any]] = {}
-    for label in sorted(labels or [], key=lambda item: str(item.get("created_at", ""))):
-        latest_labels[str(label["flow_id"])] = label
     matches = _matching_flows(job, includes, excludes)
     total = None
     if window is not None:
@@ -258,13 +297,19 @@ def _review_rows(
     return items, total
 
 
+def _legacy_labels(labels: list[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    # Generic, unpaged callers accept date-only labels and the last row on ties.
+    ordered = sorted(labels or [], key=lambda item: str(item.get("created_at", "")))
+    return {str(label["flow_id"]): label for label in ordered}
+
+
 def filter_flows(
     job: dict[str, Any],
     *,
     labels: list[dict[str, Any]] | None = None,
     **filters: Unpack[_FlowFilters],
 ) -> list[dict[str, Any]]:
-    items, _ = _review_rows(job, labels, None, filters)
+    items, _ = _review_rows(job, _legacy_labels(labels), None, filters)
     return items
 
 
@@ -277,7 +322,8 @@ def flow_page(
     **filters: Unpack[_FlowFilters],
 ) -> dict[str, Any]:
     start = (page - 1) * page_size
-    items, total = _review_rows(job, labels, slice(start, start + page_size), filters)
+    items, total = _review_rows(job, {}, slice(start, start + page_size), filters)
+    _apply_public_labels(items, labels)
     return {"items": items, "page": page, "page_size": page_size, "total": total}
 
 

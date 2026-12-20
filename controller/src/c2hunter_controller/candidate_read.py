@@ -10,10 +10,8 @@ import logging
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from c2hunter_analysis.c2_input import select_target_records
-
 from .api_errors import ApiError
-from .jobs import summarize_candidate_traffic
+from .jobs import summarize_job_traffic
 from .observation_publication import candidate_fields
 
 if TYPE_CHECKING:
@@ -32,6 +30,14 @@ def _dict_list(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list | tuple):
         return []
     return [item for item in value if isinstance(item, dict)]
+
+
+def _retained_traffic(job: dict[str, Any], peer: str) -> dict[str, Any]:
+    raw = job.get("flow_records")
+    if not isinstance(raw, list):
+        raw = []
+    records = [item for item in raw if isinstance(item, dict)]
+    return summarize_job_traffic(records, job.get("analysis", {}), {peer}).get(peer, {})
 
 
 def _public_candidate(
@@ -54,18 +60,7 @@ def _public_candidate(
         "traffic_series": candidate.get("traffic_series") or [],
     }
     if include_traffic and not traffic["traffic_buckets"]:
-        raw_records = job.get("flow_records")
-        records: list[dict[str, Any]] = (
-            [item for item in raw_records if isinstance(item, dict)]
-            if isinstance(raw_records, list)
-            else []
-        )
-        traffic.update(
-            summarize_candidate_traffic(
-                select_target_records(records, job.get("analysis", {})),
-                {str(candidate.get("candidate_ip", ""))},
-            ).get(str(candidate.get("candidate_ip", "")), {})
-        )
+        traffic.update(_retained_traffic(job, str(candidate.get("candidate_ip", ""))))
     related_targets = (
         set(_string_list(candidate.get("related_attack_targets")))
         | set(_string_list(traffic.get("related_attack_targets")))

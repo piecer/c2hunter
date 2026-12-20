@@ -65,3 +65,34 @@ def test_ai_prefilter_context_uses_target_scoped_records():
     assert all(PEER in (flow.source_ip, flow.destination_ip) for flow in context.flows)
     assert {flow.direction for flow in context.flows} == {"INBOUND", "OUTBOUND"}
     assert job == before
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("service", [False, True])
+def test_service_traffic_counts_peer_aliases_without_rewriting_saved_rows(fallback, service):
+    peer, alias = "2001:db8::42", "2001:0db8:0:0::42"
+    job = request(peers=(peer,), target_ip="10.0.0.1")
+    if service:
+        job["analysis"]["c2_policy_version"] = "service-v1"
+        job.update(created_at=job["start_time"], allowlist=[])
+    rows = job["flow_records"]
+    original = len(rows)
+    rows.extend(
+        [
+            dict(rows[0], destination_ip=alias, destination_port=80),
+            dict(rows[1], source_ip=alias, source_port=80),
+            dict(rows[0], source_ip="10.0.0.2", destination_ip=alias, destination_port=81),
+        ]
+    )
+    before = deepcopy(rows)
+    if fallback:
+        candidate = _public_candidate({"candidate_ip": peer}, job, include_traffic=True)
+    else:
+        candidate = next(row for row in calculate(job) if row["candidate_ip"] == peer)
+    expected = before[: original + (2 if service else 0)]
+    assert candidate["flow_count"] == len(expected)
+    assert candidate["ports"] == ([80, 443] if service else [443])
+    assert candidate["packet_count"] == sum(row["packet_count"] for row in expected)
+    assert candidate["byte_count"] == sum(row["total_bytes"] for row in expected)
+    assert sum(bucket["flows"] for bucket in candidate["traffic_buckets"]) == len(expected)
+    assert rows == before

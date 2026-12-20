@@ -18,7 +18,8 @@ from .capture_publication import transition_capture
 from .capture_snapshot import drain_due
 from .config import Settings
 from .jobs import JobState, StateMachine
-from .observation_publication import admit_observations
+from .observation_publication import admit_observations, check_result_fields
+from .policy_publication import admit_policy, require_policy_pin
 from .queueing import ControllerQueue
 from .snapshot_dispatch import PendingDispatch, mark_started
 
@@ -37,24 +38,49 @@ def _incompatible_guidance(module: str, payload: object) -> bool:
     )
 
 
+def _check_result(module: str, payload: object) -> None:
+    if module == "c2":
+        return  # The pure admission step inspects the entire batch before selection.
+    check_result_fields(payload, c2=False)
+    if module == "network_anomaly":
+        report = payload.get(module) if isinstance(payload, dict) else None
+        if type(report) is not dict:
+            raise ValueError("invalid network report")
+        if "warnings" not in report:
+            # Legacy workers can send a flow-count summary without a warnings field.
+            summary = report.get("summary")
+            count = summary.get("flow_count") if type(summary) is dict else None
+            if type(count) is not int or count < 0:
+                raise ValueError("invalid network summary")
+            return
+        warnings = report["warnings"]
+        if type(warnings) is not list or any(type(code) is not str for code in warnings):
+            raise ValueError("invalid network warnings")
+
+
 def _admit_c2_fields(
     job: dict[str, Any], module: str, payload: dict[str, Any]
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Reject wrong-owner observations too; publish neither field on partial success."""
+    try:
+        _check_result(module, payload)
+    except ValueError:
+        return [], "worker returned misplaced C2 fields"
     if module != "c2":
-        if isinstance(payload, dict) and "c2_observations" in payload:
-            return [], "worker returned C2 observations for an incompatible module"
         return [], None
     try:
         observations = admit_observations(job, payload)
     except ValueError:
         return [], "worker returned invalid C2 observations"
     try:
+        require_policy_pin(job)
         candidates, selection = admit_c2_result(job.get("analysis", {}), payload, job["id"])
+        policy = admit_policy(job, payload, candidates, selection)
     except (TypeError, ValueError):
         return [], "worker returned an invalid C2 candidate selection"
     job["candidate_selection"] = selection
     job.update(observations)
+    job.update(policy)
     return candidates, None
 
 

@@ -211,8 +211,9 @@ _ReadinessPostgresRepository = PostgresRepository
 
 def _public_job(job: dict[str, Any]) -> dict[str, Any]:
     """Never return retained packets or detector snapshots in control-plane responses."""
-    from .observation_publication import private_observation_keys
+    from .observation_publication import private_observation_keys, public_job_fields
     from .pcap_attack_guidance_schema import project_job_guidance
+    from .policy_publication import private_policy_keys
 
     if "pcap_attack_guidance" in job or "pcap_attack_guidance_summary" not in job:
         job = project_job_guidance(job)
@@ -229,7 +230,8 @@ def _public_job(job: dict[str, Any]) -> dict[str, Any]:
         "ddos_request_binding",
         "reanalysis_request_binding",
     }
-    public = {key: value for key, value in job.items() if key not in private}
+    private.update(private_policy_keys(job))
+    public = public_job_fields({key: value for key, value in job.items() if key not in private})
     processing = public.get("processing")
     if isinstance(processing, dict):
         public_processing = dict(processing)

@@ -20,6 +20,45 @@ def _page(items: list[dict[str, Any]], page: int, page_size: int) -> dict[str, A
     }
 
 
+def _apply_exception(
+    repository: AllowlistOperations,
+    job_id: str,
+    candidates: list[dict[str, Any]],
+    policy: AllowlistEntry,
+    saved: dict[str, Any],
+    created_at: datetime,
+) -> bool:
+    """A retrospective edit can hide a peer, not rescore one of its services."""
+    scoped: bool | None = None
+    changed = False
+    for candidate in candidates:
+        peer = str(candidate["candidate_ip"])
+        metrics = [
+            item.get("metrics", {}) if isinstance(item, dict) else {}
+            for item in candidate.get("evidence", [])
+        ]
+        if not policy.matches_metrics(peer, metrics, created_at):
+            continue
+        if policy.type in {"DOMAIN_SUFFIX", "TLS_FINGERPRINT", "CERT_FINGERPRINT"}:
+            if scoped is None:
+                job = repository.get_job_summary(job_id)
+                if job is None:
+                    return False
+                scoped = job.get("analysis", {}).get("c2_policy_version") == "service-v1"
+            # Missing scope is not positive evidence that the exception applies.
+            if scoped and not all(policy.matches_metrics(peer, [m], created_at) for m in metrics):
+                continue
+        candidate.update(
+            excluded=True,
+            exclude_reason=f"Allowlist: {saved['description']}",
+            suppressed_at=created_at.isoformat(),
+            suppressed_by_allowlist_id=saved["id"],
+            updated_at=created_at.isoformat(),
+        )
+        changed = True
+    return changed
+
+
 def allowlist_router(repository: AllowlistOperations) -> APIRouter:
     """Build allowlist CRUD routes and candidate suppression side effects."""
     router = APIRouter(prefix="/api/v1/allowlist", tags=["allowlist"])
@@ -35,25 +74,7 @@ def allowlist_router(repository: AllowlistOperations) -> APIRouter:
         saved = repository.save_allowlist(entry)
         policy = AllowlistEntry.from_mapping(saved)
         for job_id, candidates in repository.list_candidate_sets().items():
-            changed = False
-            for candidate in candidates:
-                metrics = [
-                    evidence.get("metrics", {})
-                    for evidence in candidate.get("evidence", [])
-                    if isinstance(evidence, dict)
-                ]
-                if policy.matches_metrics(str(candidate["candidate_ip"]), metrics, created_at):
-                    candidate.update(
-                        {
-                            "excluded": True,
-                            "exclude_reason": f"Allowlist: {saved['description']}",
-                            "suppressed_at": created_at.isoformat(),
-                            "suppressed_by_allowlist_id": saved["id"],
-                            "updated_at": created_at.isoformat(),
-                        }
-                    )
-                    changed = True
-            if changed:
+            if _apply_exception(repository, job_id, candidates, policy, saved, created_at):
                 try:
                     repository.save_candidates(job_id, candidates)
                 except ValueError as error:

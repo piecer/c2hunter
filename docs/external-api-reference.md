@@ -14,6 +14,49 @@
 `truncated`를 제공한다. 기존 저장 후보는 변경하지 않으며 원본 flow는 유지한다.
 별도 AI/BEHAVIOR 발견 풀과 DDoS/Network 관찰 결과에는 이 선정 정책을 적용하지 않는다.
 
+## C2 정책 버전과 최초 게시 기록
+
+일반 분석·단계별 PCAP 등록 JSON의 `analysis.c2_policy_version`과 단일 요청 PCAP의
+`c2_policy_version` query는 생략하거나 `legacy`로 지정하면 기존 정책을 쓴다. 이때 저장·응답에
+버전 필드가 없을 수 있다. C2에서만 `service-v1`을 명시할 수 있다. 기본 최소 점수 0, 후보 100개,
+단일 호스트 옵션 OFF는 그대로다. 이 옵션은 해당 작업의 실제 후보 선정에 적용된다. 비교하려면
+원본을 보존하고 별도 키로 재분석한다. 기존 자동 조회 설정이 적용될 수 있으므로 격리 평가에서는
+외부 연동을 사용하지 않는다.
+
+- `command_correlation_window_seconds`: 1~30초, 기본 10. `service-v1`에서만 적용한다.
+  구형 작업은 저장된 요청값과 관계없이 기존 30초 의미를 유지한다.
+- 재분석은 두 값을 상속한다. 최상위 필드로 명시적으로 덮어쓸 수 있으며 창을 변경하려면
+  결과 정책이 `service-v1`이어야 한다. `null`로 상속을 요청할 수 없다.
+- 일반·PCAP의 C2 요청 중 한쪽이라도 `service-v1`이면 같은 키에 다른 정책이나 요청을
+  보낼 때 `409 C2_POLICY_IDEMPOTENCY_CONFLICT`가 발생한다. 기존 대상 IP·재분석 요청 충돌 검사가
+  우선한다. 두 요청 모두 `legacy`이고 별도 요청 식별 정보가 없으면 후보 수 등 일부 옵션을
+  바꿔도 기존 작업이 반환될 수 있다. 조건을 바꿔 비교하려면 새 키를 사용한다.
+- `service-v1`은 `non_well_known_port_exclusions`를 중복 포함 65,536개로 제한한다.
+  제외 포트와 대용량 감점 임계값 정수의 절댓값은 최대 4,096비트다. 요청에 포함된 흐름의
+  양쪽 주소는 영역 식별자 없는 IP여야 한다. 위 조건에 맞지 않는 새 입력은 `422`로 거부한다.
+  IPv6 표기가 달라도 분석에서는 같은 주소로 처리하며 저장된 원문과 Flow ID는 바꾸지 않는다.
+- `service-v1`에서 표준 표기로 변환해야 하는 IP는 양쪽 주소를 합쳐 데이터셋당 서로 다른
+  변환 결과 16,384개까지 허용한다. 이미 표준 표기인 주소는 세지 않으며 같은 결과는 한 번만
+  센다. 대상 IP나 흐름 필터로 잘라내기 전에 검사한다. 한도 초과나 잘못된 주소가 있으면
+  인라인 요청은 `422`, 보존 데이터를 사용한 재분석은 `409 REANALYSIS_SOURCE_INVALID`로
+  거부한다. 예약 후 Worker에서 확인된 경우 후보를 게시하지 않고 `ANALYSIS_EXECUTION_FAILED`로
+  실패한다. 앞부분만 분석한 결과로 대체하지 않는다.
+- 일반 요청의 `service-v1` 인라인 흐름 하나에 `tcp_flags` 키가 65,536개를 넘으면
+  요청 식별용 정렬 전에 `422 C2_POLICY_BINDING_LIMIT`로 거부한다. 작업이나 요청 키를
+  예약하지 않는다. 허용된 요청은 목록 순서와 원래 흐름 값을 모두 비교하며 일부만 비교하지 않는다.
+- 새 `service-v1` 작업의 설정과 저장된 허용 목록을 합친 결과가 게시 기록의 처리 한도를 넘거나
+  저장된 페이로드 서명 묶음을 검증할 수 없으면 `409 C2_POLICY_SNAPSHOT_INVALID`로 거부한다.
+  이때 작업이나 요청 키를 예약하지 않는다. 단계별 PCAP 업로드는 파일을 받기 전에 최종 데이터셋 ID,
+  센서 ID와 마이크로초 단위 시각이 차지할 최대 길이까지 계산한다. 패킷·바이트 제한이 있는
+  LIVE 수집은 조기 종료 시 Controller가 기록할 시각 길이까지 계산한다. 이전에 성공한 요청을
+  같은 조건으로 재시도할 때는 현재 설정으로 다시 평가하지 않는다.
+- 완료된 새 정책 작업 상세의 `c2_policy_coverage`는 버전, `traced_peer_count`, `scored_count`,
+  `eligible_count`, `selected_count`, `warnings`만 제공한다. `TRACE_TRUNCATED`이면 개별 누락
+  이유를 추정하지 않는다. `COMMAND_LEGACY_FALLBACK`과 `SERVICE_SCOPE_FALLBACK`은 각 단계에서
+  기존 방식을 사용했음을, `SERVICE_SCOPE_AMBIGUOUS`는 서비스 귀속이 불확실함을 나타낸다.
+  `SERVICE_POLICY_APPLIED`는 서비스별 채점 실행 표시이지 탐지 성공 표시가 아니다.
+  호환되지 않는 Worker 결과는 후보를 게시하지 않고 `INVALID_C2_RESULT`로 실패한다.
+
 ## Candidate 자동 위협 인텔리전스
 
 분석 결과에 C2 Candidate가 저장되면 Controller는 저장된 Integration settings에 따라
@@ -570,6 +613,10 @@ worker 결과 게시 실패는 `INVALID_DDOS_RESULT`와 FAILED 상태이며 해�
 }
 ```
 
+`current_label`은 시간대 오프셋을 반영한 실제 시각 기준으로 정한다. 같은 최신 시각의 판정이
+엇갈리거나 이력 중 시각을 해석할 수 없는 판정이 있으면 `current_label`은 `null`이고
+`current_label_unresolved: true`가 추가된다. 판정 이력이 없을 때는 이 표시가 없다.
+
 **Flow 필터**: `?direction=OUTBOUND&protocol=TCP&candidate_ip=203.0.113.50&destination_port=8443&page_size=100`
 
 `source_port`/`destination_port`는 개별 포트이며 범위 문자열을 받지 않는다.
@@ -666,6 +713,11 @@ Connection별 분석 예산을 초과하면 기존 C2 입력을 보존하고
 `2026-08-20T01:30:00Z`에 해당하는 UTC 시각으로 정규화된다. timezone 없는
 `2026-08-20T10:30`, 날짜만 있는 값, 이미 만료된 시각은 `422`로 거부된다.
 
+`DOMAIN_SUFFIX`는 입력의 대소문자·점 표기를 보존한다. 설정의 맨 앞 점 하나와 끝 점 하나는
+비교에서만 무시한다. 예를 들어 `.Example.test.`는 `example.test`와 `a.example.test`에는
+일치하지만 `notexample.test`에는 일치하지 않는다. 공백·빈 레이블·IP 주소·유효하지 않은
+IDN 표기는 거부한다. IDN은 표준 라이브러리로 손실 없이 왕복 가능한 제한된 문자만 지원한다.
+
 ---
 
 ### Payload 서명 (Payload Signatures)
@@ -718,7 +770,14 @@ Connection별 분석 예산을 초과하면 기존 C2 입력을 보존하고
 
 ### Detection Guidance (탐지 조정 가이드)
 
-수동으로 Flow를 C2로 판정한 경우, 현재 데이터셋에서 탐지가 실패한 이유와 최적화 추천을 제공된다.
+최신 수동 판정이 C2로 확정된 Flow에서만 조회한다. 미판정·판정 불명·BENIGN은
+`409 C2_LABEL_REQUIRED`다. `actual_publication`은 해당 IP가 최초에 후보로 게시됐는지를 나타내며,
+그 Flow나 서비스 자체를 탐지했다는 의미가 아니다. `initially_detected`는 저장된 상한을 적용하기
+전의 반사실 점수 조건이다. 실제 게시 여부는 이 값에서 유추하지 않는다.
+
+`rescore_candidate_present: false`이면 재평가 근거가 없다. 이때 `current_score`의 0과
+`score_gap`은 호환용 값으로, 실제 0점 후보나 기준 미달을 뜻하지 않는다. 정책 적용 전 후보만
+있으면 `rescore_candidate_present`와 `suppressed_by_policy`가 모두 `true`일 수 있다.
 
 | Method | Path | Status | 설명 |
 |--------|------|--------|------|
@@ -730,6 +789,14 @@ Connection별 분석 예산을 초과하면 기존 C2 입력을 보존하고
 {
   "flow_id": "0123456789abcdef01234567",
   "candidate_ip": "203.0.113.50",
+  "actual_publication": {
+    "scope": "IP", "status": "NOT_PUBLISHED", "reason": "BELOW_MINIMUM",
+    "retention": "NOT_RETAINED", "score": 5
+  },
+  "initially_detected_basis": "COUNTERFACTUAL_SCORE_THRESHOLD",
+  "recommendations_basis": "COUNTERFACTUAL_RESCORING",
+  "suppressed_by_policy_basis": "COUNTERFACTUAL_RESCORING",
+  "rescore_candidate_present": true,
   "initially_detected": false,
   "suppressed_by_policy": false,
   "conditions": [              // 실제 성립한 탐지 조건

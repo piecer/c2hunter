@@ -16,6 +16,7 @@ from .analysis_job_requests import (
     job_request_intent,
     request_binding,
     selected_ddos_reference,
+    service_binding,
 )
 from .api_errors import ApiError
 from .config import Settings
@@ -56,6 +57,19 @@ class CapturePublisher(JobReader, Protocol):
     def publish_job_capture(self, job: dict[str, Any], content: bytes) -> dict[str, Any] | None: ...
 
 
+def _prepared_scope_growth(job: dict[str, Any]) -> int:
+    if job["analysis"].get("c2_policy_version") != "service-v1":
+        return 0
+    # _apply_parsed_capture replaces these four strings together. One sensor stays
+    # one sensor. Parsed UTC timestamps use model_dump(mode="json"), not isoformat().
+    pending = sum(len(job[key]) for key in ("dataset_id", "start_time", "end_time"))
+    pending += len(job["sensor_ids"][0])
+    prepared = len("pcap:") + 2 * hashlib.sha256().digest_size
+    prepared += len("pcap-upload:") + 12
+    prepared += 2 * len("2000-01-01T00:00:00.000001Z")
+    return max(0, prepared - pending)
+
+
 def initiate_upload(
     repo: AdmissionReader,
     payload: PcapAnalysisJobCreate,
@@ -68,9 +82,14 @@ def initiate_upload(
     binding = (
         request_binding("initiate", job_request_intent(payload, inherit_detector_weights=False))
         if payload.analysis_module == "ddos_attack"
-        else None
+        else service_binding("initiate", payload)
     )
-    identity = RequestIdentity(binding, payload.ddos_normal_reference, payload.analysis.target_ip)
+    identity = RequestIdentity(
+        binding,
+        payload.ddos_normal_reference,
+        payload.analysis.target_ip,
+        service_policy=payload.analysis.c2_policy_version == "service-v1",
+    )
     replay = identity.replay(repo, payload.idempotency_key)
     if replay is not None:
         return replay
@@ -102,7 +121,9 @@ def initiate_upload(
     )
     job = admission.build_job(requested)
     job.update(observation_pin(config, payload.analysis_module))
-    admission.attach_snapshots(job, reference, binding=binding)
+    admission.attach_snapshots(
+        job, reference, binding=binding, scope_growth=_prepared_scope_growth(job)
+    )
     job["description"] = payload.description
     job["source"] = {
         "filename": payload.filename,

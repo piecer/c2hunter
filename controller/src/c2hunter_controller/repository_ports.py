@@ -362,7 +362,13 @@ class DashboardReader(SensorInventory, DashboardQueries, Protocol): ...
 
 
 class AllowlistOperations(
-    AllowlistStore, JobReader, JobMetadataWriter, CandidateInventory, CandidateReplacement, Protocol
+    AllowlistStore,
+    JobReader,
+    JobSummary,
+    JobMetadataWriter,
+    CandidateInventory,
+    CandidateReplacement,
+    Protocol,
 ): ...
 
 
