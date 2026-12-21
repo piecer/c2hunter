@@ -41,6 +41,8 @@
 | 단일 캡처 진단·출처·정책 경계 | `analysis/src/c2hunter_analysis/protocol_behavior.py`, `analysis/src/c2hunter_analysis/protocol_capture.py`, `analysis/src/c2hunter_analysis/_protocol_policy.py`, `analysis/src/c2hunter_analysis/protocol_types.py` | 운영 등록·저장·점수 변경, 집계에서 누락된 원본 복원 |
 | DNS 한 쌍과 질의 집단 | `analysis/src/c2hunter_analysis/_dns_message.py`, `analysis/src/c2hunter_analysis/detector_dns.py` | 외부 이름 조회, 리졸버 악성 판정 |
 | 첫 TCP 메시지와 반복 형태 | `analysis/src/c2hunter_analysis/_protocol_connections.py`, `analysis/src/c2hunter_analysis/_protocol_http.py`, `analysis/src/c2hunter_analysis/_protocol_tls.py`, `analysis/src/c2hunter_analysis/detector_protocol_behavior.py` | 복호화, 본문 해석, 협상·사용자 신원 추정 |
+| 작업별 서비스 관측·DNS 출처 | `analysis/src/c2hunter_analysis/_service_types.py`, `analysis/src/c2hunter_analysis/_service_dns.py`, `analysis/src/c2hunter_analysis/service_relations.py` | IP·인증서만으로 서비스 연결, 네트워크 조회 |
+| 승인 작업 간 시계열 비교 | `analysis/src/c2hunter_analysis/service_windows.py` | 수집 공백 보간, 작업 간 응답 귀속, 점수 변경 |
 | 가중치·정책 감점·volume cap·최종 정렬 | `analysis/src/c2hunter_analysis/scoring.py` | detector 실행, HTTP/schema 의존성 |
 | Web route/provider 조립과 기존 미분리 화면 | `web/src/App.tsx` | 분석 이력의 query/mutation 재구현 |
 | 분석 이력 화면/URL codec/결과 요약 | `web/src/AnalysisHistory.tsx` | 독립 QueryClient, 직접 fetch/XHR |
@@ -62,6 +64,8 @@
 | 오프라인 전용 SQLite 조립·publication 재조회 | `controller/src/c2hunter_controller/c2_evaluation_publication.py` | `replay_publication` | `controller/tests/test_c2_evaluation_publication.py` | `test_local_publication_reads_back_actual_production_admission` |
 | opt-in 탐지 단계 관측 | `controller/src/c2hunter_controller/jobs.py` | `evaluate_candidates` | `controller/tests/test_c2_evaluation_trace.py` | `test_observer_exposes_target_filter_before_detector_execution` |
 | 작업 내부 관측의 오프라인 동점 비교 | `controller/src/c2hunter_controller/beacon_shadow.py` | `compare_job` | `controller/tests/test_beacon_shadow.py` | `test_shadow_replays_one_snapshot_without_mutating_the_saved_selection` |
+| 승인 이력의 원본·세대 재검증 | `controller/src/c2hunter_controller/_service_admission.py` | `admit` | `controller/tests/test_service_history_sqlite.py` | `test_real_approval_readback_and_target_is_not_automatically_approved` |
+| 서비스 이력의 오프라인 비교 | `controller/src/c2hunter_controller/service_history.py` | `compare_service_history` | `controller/tests/test_service_history_sqlite.py` | `test_rotated_endpoint_is_not_a_new_tenant_or_a_baseline_write` |
 | C2 관측 모델과 요약 | `analysis/src/c2hunter_analysis/protocol_observations.py` | `summarize_observations` | `controller/tests/test_c2_observation_contract.py` | `test_summary_of_mixed_observations_preserves_unknown_and_sampled_counts` |
 | C2 데이터셋 관측 고정·결과 검증 | `controller/src/c2hunter_controller/observation_publication.py` | `admit_observations` | `controller/tests/test_observation_publication.py` | `test_forged_worker_summary_fails_before_candidate_publication` |
 | C2 최초 선정·상한·정책 결합 | `analysis/src/c2hunter_analysis/policy_trace.py` | `build_policy_trace` | `controller/tests/test_c2_policy_trace.py` | `test_trace_binds_job_and_saved_policy_not_just_counts` |
@@ -186,6 +190,10 @@ Analysis scoring → domain
 Offline protocol_behavior → protocol_capture / _protocol_policy / c2_input / tcp_sessions
   ├─ detector_dns → _dns_message
   └─ detector_protocol_behavior → _protocol_connections / _protocol_http / _protocol_tls
+Offline service_history → _service_admission → historical_ai_builder / historical_source / historical_generation
+  ├─ _service_dns → protocol_capture / _dns_message
+  ├─ service_relations → behavior_baseline / service_scoring / tcp_sessions
+  └─ service_windows → beacon_streams / beacon_windows
 
 Web App → AnalysisHistory
                ├─ api / authentication / existing navigation hooks
