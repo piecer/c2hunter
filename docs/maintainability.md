@@ -38,6 +38,9 @@
 | evidence 생성/그룹·역할 helper | `analysis/src/c2hunter_analysis/_detector_common.py` | registry 역참조, transport |
 | packet/directional/단일-host beacon | `analysis/src/c2hunter_analysis/detector_beacons.py` | 최종 candidate 점수/저장 |
 | 작업 내부 오프라인 burst 수집·시간창·유효 표본 | `analysis/src/c2hunter_analysis/beacon_streams.py`, `analysis/src/c2hunter_analysis/beacon_windows.py`, `analysis/src/c2hunter_analysis/beacon_features.py` | 실제 점수 변경·게시·작업 간 이력 조회 |
+| 단일 캡처 진단·출처·정책 경계 | `analysis/src/c2hunter_analysis/protocol_behavior.py`, `analysis/src/c2hunter_analysis/protocol_capture.py`, `analysis/src/c2hunter_analysis/_protocol_policy.py`, `analysis/src/c2hunter_analysis/protocol_types.py` | 운영 등록·저장·점수 변경, 집계에서 누락된 원본 복원 |
+| DNS 한 쌍과 질의 집단 | `analysis/src/c2hunter_analysis/_dns_message.py`, `analysis/src/c2hunter_analysis/detector_dns.py` | 외부 이름 조회, 리졸버 악성 판정 |
+| 첫 TCP 메시지와 반복 형태 | `analysis/src/c2hunter_analysis/_protocol_connections.py`, `analysis/src/c2hunter_analysis/_protocol_http.py`, `analysis/src/c2hunter_analysis/_protocol_tls.py`, `analysis/src/c2hunter_analysis/detector_protocol_behavior.py` | 복호화, 본문 해석, 협상·사용자 신원 추정 |
 | 가중치·정책 감점·volume cap·최종 정렬 | `analysis/src/c2hunter_analysis/scoring.py` | detector 실행, HTTP/schema 의존성 |
 | Web route/provider 조립과 기존 미분리 화면 | `web/src/App.tsx` | 분석 이력의 query/mutation 재구현 |
 | 분석 이력 화면/URL codec/결과 요약 | `web/src/AnalysisHistory.tsx` | 독립 QueryClient, 직접 fetch/XHR |
@@ -180,6 +183,9 @@ Analysis detector registry
   ├─ detector_beacons → _detector_common → domain / tcp_sessions
   └─ other detectors
 Analysis scoring → domain
+Offline protocol_behavior → protocol_capture / _protocol_policy / c2_input / tcp_sessions
+  ├─ detector_dns → _dns_message
+  └─ detector_protocol_behavior → _protocol_connections / _protocol_http / _protocol_tls
 
 Web App → AnalysisHistory
                ├─ api / authentication / existing navigation hooks
