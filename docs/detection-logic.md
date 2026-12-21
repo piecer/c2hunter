@@ -508,6 +508,80 @@ Severity는 `0–39 LOW`, `40–59 MEDIUM`, `60–79 HIGH`, `80–100 CRITICAL`�
 - 결과는 관련 host, sensor, 시간, detector/version, 입력 지표, contribution, confidence/warning, 관련 PCAP과 attack target을 제공한다.
 - 데이터 손실, 일부 센서 실패, clock skew, PCAP 만료를 결과 warning에 포함한다.
 
+### 단일 캡처의 오프라인 프로토콜 진단 (`protocol-review-v1`)
+
+`c2hunter_analysis.protocol_behavior.analyze_protocol_capture`는 별도로 호출하는
+Python 함수다. 탐지기 등록, 점수, 후보, 게시, API, 저장, 전송 기본값은 바꾸지 않는다.
+`supported=True`는 반복 형태가 관측됐다는 뜻이다. 정상 업데이트·CDN도 같은 결과를
+낼 수 있어 `BENIGN_REPETITION_POSSIBLE`을 표시한다. `False`는 관측한 표본이 조건에
+맞지 않았다는 뜻이지 안전 판정이 아니다. `None`은 관측 부족 또는 판단 보류다.
+
+```python
+from c2hunter_analysis.protocol_behavior import analyze_protocol_capture
+
+review = analyze_protocol_capture(
+    content,  # 한 인터페이스에서 확보한 원본 bytes
+    sensor_id=sensor_id,
+    internal_networks=tuple(internal_cidrs),
+    as_of=snapshot_time,  # 시간대가 있는 정책 기준 시각
+    allowlist=tuple(entries),  # 당시 AllowlistEntry 목록
+    source_complete=None,
+)
+```
+
+- 단일 센서·인터페이스와 수집 완전성은 호출자가 확인한다. PCAP 자체가 증명하지 않는다.
+  `source_complete`가 명시적 `True`가 아니면 관측값은 보존하되 일치·불일치 판정을 모두
+  보류한다. `review.streams`별 `scope`는 센서·내부 호스트·상대 IP·전송 프로토콜·상대
+  포트다. `evidence.signals`의 `ordinals`는 원본의 0부터 시작하는 최초 송신 데이터
+  패킷 번호다. `samples`와 `span_us`는 양 끝을 포함한 60초 구간 중 표본이 가장 많은
+  첫 구간을 나타낸다. `dict(signal.metrics)["total_samples"]`는 그 그룹 전체 표본 수다.
+  관측 신호에는 이름·경로·UA 원문, 본문, 응답 주소 목록, 원문 해시를 남기지 않는다.
+- 마이크로초 classic PCAP 2.4, 태그 없는 Ethernet, 기본 IPv4/IPv6 및 TCP/UDP만 대상으로
+  한다. 캡처 1 MiB, 전체 4,096패킷, 상대 IP 256개, IP당 8개·전체 2,048개 스트림,
+  스트림당 양방향 제어 포함 128패킷, TCP 튜플 1,024개, 초기 SYN 256개, 정책·내부망
+  각각 128개 이하로 제한한다. 잘림·시간 역전·지원하지 않는 프레이밍·전체 한도 위반은
+  부분 결과 대신 `ValueError`로 거부한다. 내부↔내부 등 범위 밖 패킷은 별도 집계한다.
+  프레임 길이 확인은 체크섬이나 캡처 무손실 증명이 아니다.
+- `service-v1` 기본 연결 검증과 제어 행 억제를 전체 범위에 먼저 적용한다. IP/CIDR은
+  상대 전체, 이름 예외는 그룹화 전 질의 또는 연결에만 적용한다. 활성 TLS·인증서 지문
+  정책과 비교할 수 없으면 TLS 판정을 보류한다. `excluded_packets`는 IP 단위 제외 건수,
+  `evidence.excluded`는 제외한 질의 또는 연결 수다. `unavailable`에는 응답이 없지만
+  송신 정보가 남은 표본도 포함되므로 표본 수와 더하지 않는다. 경고는 `review.warnings`에 모인다.
+- DNS는 UDP/53의 단일 IN 질문과 동일한 클라이언트 포트·ID·이름·유형의 역방향 응답
+  데이터그램 하나를 짝짓는다. 재사용·중복은 보류한다. A/AAAA/TXT와 NOERROR/NXDOMAIN의
+  제한된 형식만 처리한다. 권한·추가 섹션, 복잡한 압축 등은 미지원이다. 응답 RR은 최대
+  64개이며 TTL은 IP TTL이 아니다. RR이 없으면 TTL은 미상이다. 세 레이블 이상에서만
+  맨 왼쪽을 뺀 문자열로 묶으며 등록 도메인·소유권을 추정하지 않는다. `TRUSTED_DNS`는
+  리졸버 역할만 표시한다. 리졸버 IP 자체를 의심 대상으로 내보내지 않는다.
+  5건 이상 전부 응답이 있고, 고유 레이블 비율과 길이 24 이상이면서 엔트로피 3.5비트
+  이상인 비율이 각각 80% 이상이며 NXDOMAIN 또는 비어 있지 않은 TXT 응답 중 한 종류가
+  전체의 80% 이상일 때만 형태 일치다. 이름의 모양만으로 판정하지 않는다.
+- TCP는 최초 송신 SYN과 후속 송신 ACK가 관측된 튜플별로 첫 메시지만 비교한다. 포트로
+  프로토콜을 단정하지 않는다. 순서가 연속된 첫 송신 구간만 최대 16 KiB, 유휴 10초까지
+  처리한다. 재사용·중복·누락·종료 경계를 넘어 붙이지 않는다. HTTP/1.1 origin-form의
+  Host와 메서드·경로 깊이·처음 8개 구간 유형·UA 범주, 또는 TLS의 첫 ClientHello에서
+  관측한 SNI·확장 구조·ALPN 제안 형태를 비교한다. TLS 레코드는 최대 16개, 암호군 256개,
+  확장 128개, ALPN 항목 32개다. 이 형태는 JA3/JA4나 기기 식별자가 아니다. ECH 표식이
+  있으면 이름으로 묶지 않는다. 협상 결과·암호화된 본문·DoH 질의·프로세스는 추정하지 않는다.
+  이름과 프로토콜이 같은 5개 이상 튜플 중 80% 이상이 최빈 형태, 후속 역방향 데이터,
+  두 방향별 중앙값의 ±20% 범위를 함께 만족해야 한다. 크기는 첫 헤더/인사에 소비된 바이트와
+  첫 역방향 페이로드의 바이트다. 양 프로토콜 모두 지연은 0초 초과 10초 이하다. TCP 시작점은
+  첫 메시지 완성 시각이며 역방향 데이터는 애플리케이션 응답의 증명이 아니다.
+
+`controller/tests/test_protocol_capture_replay.py`는 같은 입력을 Go 오프라인 리더·집계·배치
+인코딩/디코딩·전송 본문 검증과 Python 패킷 분석에 넣는다. 양쪽에 있는 카운트·방향·시간·
+첫 헤더만 비교한다. `c2-observation-v1`의 `COMPLETE`도 개별 DNS 거래나 TCP 재조립의
+완전성을 보장하지 않는다. 이 시험은 디스크 재개방이나 실제 LIVE 실행이 아니다.
+
+비교 대상은 자체 구현과 기존 Zeek JSON 로그 두 가지다. 자체 구현은 이 저장소의 Apache-2.0
+코드로 별도 데몬이 필요 없지만 원본 재해석 비용과 위의 형식 제한이 있다. Zeek 로그는
+수집 설정·필드 누락·문자열 잘림·시간 및 연결 식별자 정합성을 별도 관리해야 한다. Book of Zeek
+9.0.2의 `DNS::Info`에는 선택적 `trans_id`, `query`, `qtype`, `rcode`, `rtt`, `TTLs`가
+있으나 개별 패킷의 경계를 대신하지 못한다. `HTTP::Info`의 본문 길이는 로컬 헤더 길이와
+다르고 `SSL::Info.next_protocol`은 서버 선택으로 클라이언트 제안과 다르다. Zeek의
+`COPYING`은 세 조건의 BSD 계열이며 파일별 고지는 별도다. Zeek 코드를 포함하지 않는다.
+승인된 동일 입력의 로그가 없어 실제 가져오기, 두 방식 간 성능 및 관측률 비교는 미검증이다.
+
 ## 6. 합성 시나리오의 판정 oracle
 
 | 시나리오 | 필수 판정 |
