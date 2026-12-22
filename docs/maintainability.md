@@ -47,6 +47,7 @@
 | Web route/provider 조립과 기존 미분리 화면 | `web/src/App.tsx` | 분석 이력의 query/mutation 재구현 |
 | 분석 이력 화면/URL codec/결과 요약 | `web/src/AnalysisHistory.tsx` | 독립 QueryClient, 직접 fetch/XHR |
 | 후보 상세 route와 해당 AI/enrichment/evidence 표시 | `web/src/CandidateDetail.tsx` | App/provider 조립, 새 인증 소유자 |
+| 수동 조사 목록과 페이지 간 일관성 검증 | `web/src/DiscoveryQueue.tsx`, `web/src/discoveryQueue.ts` | 자동 조회·생성, 원래 후보와의 병합, 숨겨진 점수 추정 |
 | Job/candidate flow 검토와 retained operation owner | `web/src/FlowReview.tsx` | presentation history를 operation owner로 대체, 새 transport |
 | 공유 Job 타입/종료 상태 | `web/src/analysis.ts` | React 컴포넌트, API 요청 |
 | 목록 envelope, 기존 formatting, query 표시 | `web/src/listData.ts`, `viewFormatting.ts`, `AsyncState.tsx` | 페이지 업무 규칙, 인증 상태 |
@@ -66,6 +67,13 @@
 | 작업 내부 관측의 오프라인 동점 비교 | `controller/src/c2hunter_controller/beacon_shadow.py` | `compare_job` | `controller/tests/test_beacon_shadow.py` | `test_shadow_replays_one_snapshot_without_mutating_the_saved_selection` |
 | 승인 이력의 원본·세대 재검증 | `controller/src/c2hunter_controller/_service_admission.py` | `admit` | `controller/tests/test_service_history_sqlite.py` | `test_real_approval_readback_and_target_is_not_automatically_approved` |
 | 서비스 이력의 오프라인 비교 | `controller/src/c2hunter_controller/service_history.py` | `compare_service_history` | `controller/tests/test_service_history_sqlite.py` | `test_rotated_endpoint_is_not_a_new_tenant_or_a_baseline_write` |
+| 로컬 IOC 파일 및 승인 해시 | `controller/src/c2hunter_controller/_discovery_feed.py` | `load_feed` | `controller/tests/test_discovery_feed.py` | `test_review_reads_only_the_configured_local_snapshot` |
+| 수동 조사 대상 및 저장 정책 | `controller/src/c2hunter_controller/_discovery_scope.py` | `review_scope` | `controller/tests/test_discovery_scope_input.py` | `test_sparse_observation_survives_without_rule_or_behavior` |
+| 동일 예산 비교 | `controller/src/c2hunter_controller/_discovery_selection.py` | `select_review` | `controller/tests/test_discovery_selection.py` | `test_one_slot_is_shared_and_each_arm_can_only_use_its_own_evidence` |
+| 수동 조사 결과의 원본 결속 | `controller/src/c2hunter_controller/_discovery_storage.py` | `publish_review` | `controller/tests/test_discovery_storage.py` | `test_sqlite_durable_compare_publish_replay` |
+| 재조회 및 공개 범위 | `controller/src/c2hunter_controller/_discovery_document.py` | `decode` | `controller/tests/test_discovery_document.py` | `test_all_256_rows_reachable_with_bounded_body_and_fixed_summary` |
+| 수동 조사 조립 | `controller/src/c2hunter_controller/c2_discovery_queue.py` | `manual_review` | `controller/tests/test_c2_discovery_queue.py` | `test_analyst_sees_pre_rule_hits_without_ai_or_rule_publication` |
+| 수동 조사 API | `controller/src/c2hunter_controller/discovery_api.py` | `discovery_router` | `controller/tests/test_discovery_api.py` | `test_discovery_refuses_unauthenticated_development_and_rate_limits_creation` |
 | C2 관측 모델과 요약 | `analysis/src/c2hunter_analysis/protocol_observations.py` | `summarize_observations` | `controller/tests/test_c2_observation_contract.py` | `test_summary_of_mixed_observations_preserves_unknown_and_sampled_counts` |
 | C2 데이터셋 관측 고정·결과 검증 | `controller/src/c2hunter_controller/observation_publication.py` | `admit_observations` | `controller/tests/test_observation_publication.py` | `test_forged_worker_summary_fails_before_candidate_publication` |
 | C2 최초 선정·상한·정책 결합 | `analysis/src/c2hunter_analysis/policy_trace.py` | `build_policy_trace` | `controller/tests/test_c2_policy_trace.py` | `test_trace_binds_job_and_saved_policy_not_just_counts` |
@@ -417,6 +425,12 @@ npm --prefix web run test:unit -- \
   tests/ResultNavigation.test.tsx \
   tests/Stage5HistoryInput.test.tsx \
   tests/Stage5HistoryProducer.test.tsx
+
+# 수동 조사: 응답 검증·화면·실제 Python 응답과의 대조(web/tests/discovery_review_fixture.py)
+npm --prefix web run test:unit -- \
+  tests/discoveryQueue.test.ts \
+  tests/DiscoveryQueue.test.tsx \
+  tests/DiscoveryReviewParity.test.ts
 
 # 독립 flow/detail 컴포넌트와 실제 App의 소유권/탐색 회귀
 npm --prefix web run test:unit -- \

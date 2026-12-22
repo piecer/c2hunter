@@ -131,6 +131,7 @@ from .controller_http import _request_id as _request_id
 from .controller_http import install_http_boundary
 from .controller_metrics import bind_metrics
 from .dev_login_api import dev_login_router
+from .discovery_api import discovery_router
 from .enrollments_api import enrollments_router
 from .integration_policy import IntegrationPolicy, bind_integrations
 from .integration_settings_api import settings_read_router, settings_write_router
@@ -711,6 +712,11 @@ def _initial_integrations(
     return threat_intel, misp, virustotal_key, abuseipdb_key, misp_key
 
 
+def _job_result_routes(app: FastAPI, repo: Repository, config: Settings) -> None:
+    app.include_router(job_candidates_router(repo))
+    app.include_router(discovery_router(repo, config))
+
+
 def _candidate_routes(
     app: FastAPI,
     repo: Repository,
@@ -995,7 +1001,7 @@ def create_app(
         )
     )
     app.include_router(job_reanalysis)
-    app.include_router(job_candidates_router(repo))
+    _job_result_routes(app, repo, config)
     _candidate_routes(
         app,
         repo,

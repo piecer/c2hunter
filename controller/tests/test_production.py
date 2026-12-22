@@ -342,6 +342,7 @@ class DeleteJobConnection(FakeConnection):
         return DeleteJobCursor(self)
 
     def commit(self) -> None:
+        super().commit()
         self.commit_count += 1
 
 
@@ -595,6 +596,7 @@ def test_delete_job_cascades_ai_ledgers_before_run(monkeypatch: Any) -> None:
         "DELETE FROM controller_objects WHERE kind='job'"
     )
     assert connection.commit_count >= 2
+    assert connection.info.transaction_status == TransactionStatus.IDLE
     assert deleted == ["exports/job-1.zip", "captures/job-1.pcap"]
 
 

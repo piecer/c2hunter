@@ -44,11 +44,42 @@ def _error(
     )
 
 
+def _review_path(path: str) -> bool:
+    return (
+        path.endswith("/discovery-queue")
+        and path.startswith("/api/v1/analysis-jobs/")
+        and path.count("/") == 5
+    )
+
+
 def _metrics_path(path: str) -> str:
-    prefix = "/api/v1/sensor-enrollments/"
-    if path.startswith(prefix) and path.endswith("/claim"):
+    if _review_path(path):
+        return "/api/v1/analysis-jobs/{job_id}/discovery-queue"
+    if _claim_path(path):
         return "/api/v1/sensor-enrollments/{token}/claim"
     return path
+
+
+def _claim_path(path: str) -> bool:
+    return path.startswith("/api/v1/sensor-enrollments/") and path.endswith("/claim")
+
+
+def _require_auth(path: str, baseline_page: bool, config: Settings) -> None:
+    if config.api_auth_required:
+        return
+    if _review_path(path):
+        raise SecurityError(403, "REVIEW_AUTH_REQUIRED", "인증이 필요합니다")
+    if path.startswith("/api/v1/historical-baselines/") or baseline_page:
+        raise SecurityError(403, "BASELINE_AUTH_REQUIRED", "인증이 필요합니다")
+
+
+def _limit_creation(
+    path: str, subject: str, limiter: FixedWindowRateLimiter, config: Settings
+) -> None:
+    if _review_path(path):
+        limiter.check("manual-review", subject, config.analysis_job_rate_limit)
+    if path in {"/api/v1/analysis-jobs", "/api/v1/pcap-analysis-jobs", "/api/v1/pcap-exports"}:
+        limiter.check("analysis-job", subject, config.analysis_job_rate_limit)
 
 
 def install_http_boundary(
@@ -82,10 +113,7 @@ def install_http_boundary(
             config.trusted_proxy_networks,
         )
         try:
-            if (
-                path.startswith("/api/v1/historical-baselines/") or baseline_page
-            ) and not config.api_auth_required:
-                raise SecurityError(403, "BASELINE_AUTH_REQUIRED", "인증이 필요합니다")
+            _require_auth(path, baseline_page, config)
             if request.method == "POST" and path == "/api/v1/auth/dev-login":
                 rate_limiter.check("dev-login", client_key, config.dev_login_rate_limit)
             if is_enrollment_claim(request.method, path):
@@ -108,14 +136,8 @@ def install_http_boundary(
                 if not getattr(request.state, "account_boundary_verified", False):
                     require_role(principal, minimum_role)
                 request.state.principal = principal
-                if request.method == "POST" and path in {
-                    "/api/v1/analysis-jobs",
-                    "/api/v1/pcap-analysis-jobs",
-                    "/api/v1/pcap-exports",
-                }:
-                    rate_limiter.check(
-                        "analysis-job", principal.subject, config.analysis_job_rate_limit
-                    )
+                if request.method == "POST":
+                    _limit_creation(path, principal.subject, rate_limiter, config)
         except SecurityError as exc:
             response = _error(request, exc.status, exc.code, exc.message)
             if exc.retry_after is not None:

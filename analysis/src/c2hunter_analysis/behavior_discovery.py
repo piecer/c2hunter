@@ -282,8 +282,22 @@ def _retained_streams(context: AnalysisContext, rows: list[Flow]) -> _Streams:
     return streams
 
 
+class AggregateShadowFlow(ShadowFlow):
+    """Explicit aggregate metadata overrides singleton shape in manual review."""
+
+    __slots__ = ()
+
+
+def _packet_sample(flow: Flow) -> bool:
+    return (
+        flow.packet_count == 1
+        and flow.duration_seconds == 0
+        and not isinstance(flow, AggregateShadowFlow)
+    )
+
+
 def _packet_intervals(outbound: list[Flow], warnings: set[str]) -> tuple[bool, list[float]]:
-    packet_level = all(flow.packet_count == 1 and flow.duration_seconds == 0 for flow in outbound)
+    packet_level = all(_packet_sample(flow) for flow in outbound)
     times = sorted({flow.timestamp.timestamp() for flow in outbound}) if packet_level else []
     intervals = [right - left for left, right in zip(times, times[1:], strict=False)]
     if not packet_level:
@@ -346,6 +360,18 @@ def _cohort_baselines(cohort: list[_Profile]) -> list[_Baseline]:
         center = median(values)
         scale = max(DISPERSION_FLOOR, 1.4826 * median(abs(v - center) for v in values))
         baselines.append((attribute, center, scale, len(values)))
+    return baselines
+
+
+def _scoring_baselines(
+    cohort: list[_Profile], warnings: set[str], *, multistream: bool, omit_recurrence: bool
+) -> list[_Baseline]:
+    # A capture-quality veto limits scoring, not the observed sample population.
+    baselines = _cohort_baselines(cohort)
+    if multistream and len(baselines) < 3:
+        warnings.add("INSUFFICIENT_FEATURE_COHORT")
+    if omit_recurrence:
+        return [baseline for baseline in baselines if baseline[0] != "recurrence"]
     return baselines
 
 
@@ -499,6 +525,7 @@ class BehaviorScope:
     grouped: dict[str, list[Flow]]
     warnings: set[str]
     multistream: bool
+    omit_recurrence: bool = False
 
     def rank(self) -> BehaviorDiscoveryResult:
         profiles: list[_Profile] = []
@@ -510,7 +537,14 @@ class BehaviorScope:
                 profiles.extend(
                     _peer_profiles(peer, streams, warnings, self.multistream, remaining)
                 )
-        return _rank_profiles(self.context, profiles, len(self.grouped), warnings, self.multistream)
+        return _rank_profiles(
+            self.context,
+            profiles,
+            len(self.grouped),
+            warnings,
+            self.multistream,
+            omit_recurrence=self.omit_recurrence,
+        )
 
 
 def discovery_parameters(parameters: dict[str, Any], *, multistream: bool) -> dict[str, Any]:
@@ -528,6 +562,7 @@ def prepare_behavior_scope(
     trusted_peers: set[str] | None = None,
     exclude_peer: Callable[[str], bool] | None = None,
     exclude_row: Callable[[Flow], bool] | None = None,
+    _review_protected: frozenset[int] = frozenset(),
 ) -> BehaviorScope | BehaviorDiscoveryResult:
     failure = _admission_failure(context)
     if failure is not None:
@@ -558,7 +593,7 @@ def prepare_behavior_scope(
             (), 0, total, tuple(sorted(warnings | {"SUPPRESSION_UNAVAILABLE"}))
         )
     grouped = _peer_rows(context, multistream)
-    _suppress_peer_rows(context, grouped, warnings, retry_duplicates)
+    _suppress_peer_rows(context, grouped, warnings, retry_duplicates, _review_protected)
     _apply_exclusions(grouped, warnings, trusted_peers, exclude_peer, exclude_row)
     retained = [f for rows in grouped.values() for f in rows]
     return BehaviorScope(replace(context, flows=retained), grouped, warnings, multistream)
@@ -569,10 +604,13 @@ def _suppress_peer_rows(
     grouped: dict[str, list[Flow]],
     warnings: set[str],
     retry_duplicates: set[int],
+    review_protected: frozenset[int],
 ) -> None:
     for peer, rows in grouped.items():
         # Portless and excepted observations still inform peer-wide suppression.
-        suppressed = outbound_control_flood_flow_ids(context, rows)
+        # Manual review can attest to facts absent from Flow. Protect only
+        # that occurrence's disposition, not peer totals or the retry gate.
+        suppressed = outbound_control_flood_flow_ids(context, rows) - review_protected
         kept = [f for f in rows if id(f) not in suppressed and id(f) not in retry_duplicates]
         if len(kept) != len(rows):
             warnings.add("SUPPRESSED_CONTROL_OR_RETRY_ROWS")
@@ -612,6 +650,8 @@ def _rank_profiles(
     total: int,
     warnings: set[str],
     multistream: bool,
+    *,
+    omit_recurrence: bool = False,
 ) -> BehaviorDiscoveryResult:
     scope = "MULTISTREAM_BEST_ONLY" if multistream else "PRIMARY_STREAM_ONLY"
     examined = len({profile.peer for profile in profiles})
@@ -625,9 +665,9 @@ def _rank_profiles(
         if len({profile.peer for profile in cohort}) < MIN_COHORT_PEERS:
             warnings.add("INSUFFICIENT_SERVICE_COHORT")
             continue
-        baselines = _cohort_baselines(cohort)
-        if multistream and len(baselines) < 3:
-            warnings.add("INSUFFICIENT_FEATURE_COHORT")
+        baselines = _scoring_baselines(
+            cohort, warnings, multistream=multistream, omit_recurrence=omit_recurrence
+        )
         for profile in cohort:
             factors = _relative_factors(profile, baselines)
             if len(factors) < 2:

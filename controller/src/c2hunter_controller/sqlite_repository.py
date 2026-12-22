@@ -717,22 +717,41 @@ class SQLiteJobStorage(SQLiteObjectStore, PostingIndexQueueRepositoryMixin):
             ).fetchall()
             return [json.loads(row[0]) for row in rows]
 
+    def _delete_connection(self) -> sqlite3.Connection:
+        # Called under _lock, before entering a context that can roll back on error.
+        if self.connection.in_transaction or self.connection.autocommit is True:
+            raise sqlite3.OperationalError("job deletion requires an idle connection")
+        return self.connection
+
+    def _delete_job_objects(self, job_id: str) -> None:
+        self.connection.execute(
+            "DELETE FROM objects WHERE kind='c2-manual-review-v1' AND id=?", (job_id,)
+        )
+        self.connection.execute("DELETE FROM objects WHERE kind='job' AND id=?", (job_id,))
+        if self.connection.execute(
+            "SELECT 1 FROM objects WHERE kind IN ('job','c2-manual-review-v1') AND id=?",
+            (job_id,),
+        ).fetchone():
+            raise sqlite3.IntegrityError("incomplete job deletion")
+
+    def _can_delete_job_locked(self, job_id: str) -> bool:
+        if self.get_job(job_id) is None:
+            return False
+        row = self.connection.execute(
+            "SELECT 1 FROM pcap_export_jobs "
+            "WHERE (json_extract(data,'$.job_id')=? "
+            "OR json_extract(data,'$.source_job_id')=? "
+            "OR EXISTS (SELECT 1 FROM json_each(data,'$.provenance_job_ids') "
+            "WHERE value=?)) "
+            "AND status IN ('QUEUED','RUNNING') LIMIT 1",
+            (job_id, job_id, job_id),
+        ).fetchone()
+        return row is None
+
     def delete_job(self, job_id: str) -> bool:
-        with self._lock, self.connection:
+        with self._lock, self._delete_connection():
             self.connection.execute("BEGIN IMMEDIATE")
-            job = self.get_job(job_id)
-            if job is None:
-                return False
-            active_export = self.connection.execute(
-                "SELECT 1 FROM pcap_export_jobs "
-                "WHERE (json_extract(data,'$.job_id')=? "
-                "OR json_extract(data,'$.source_job_id')=? "
-                "OR EXISTS (SELECT 1 FROM json_each(data,'$.provenance_job_ids') "
-                "WHERE value=?)) "
-                "AND status IN ('QUEUED','RUNNING') LIMIT 1",
-                (job_id, job_id, job_id),
-            ).fetchone()
-            if active_export is not None:
+            if not self._can_delete_job_locked(job_id):
                 return False
             run_rows = self.connection.execute(
                 "SELECT run_id,data FROM ai_analysis_runs WHERE analysis_job_id=?", (job_id,)
@@ -806,11 +825,9 @@ class SQLiteJobStorage(SQLiteObjectStore, PostingIndexQueueRepositoryMixin):
             self.connection.execute(
                 "DELETE FROM pcap_export_jobs WHERE json_extract(data,'$.job_id')=?", (job_id,)
             )
-            cursor = self.connection.execute(
-                "DELETE FROM objects WHERE kind='job' AND id=?", (job_id,)
-            )
+            self._delete_job_objects(job_id)
             self.connection.commit()
-            return cursor.rowcount > 0
+            return True
 
     def _delete_live_sources_locked(self, job_id: str) -> None:
         self.connection.execute("DELETE FROM objects WHERE kind=?", (delivery_kind(job_id),))

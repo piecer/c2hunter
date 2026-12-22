@@ -141,6 +141,13 @@ Stage 11 posting lifecycle도 공개 analysis/export job이 아니라 내부 der
 
 Evidence `metrics`에는 detector 입력값을 machine-readable 형태로 보존한다. 최종 점수만 저장해 계산 근거를 잃지 않는다.
 
+수동 조사 결과는 `candidates`와 별개로 작업당 하나다. 메모리는 전용 사전, SQLite `objects`와
+PostgreSQL `controller_objects`는 `kind=c2-manual-review-v1`, `id=job_id`를 사용한다. 최대 256 KiB의
+결과 문서(승인 해시 포함), 결과 해시와 원본 결속 해시를 한 레코드에 보관한다. 원본 결속은 계보
+메타데이터, 순서가 있는 흐름과 보존 후보·위치를 포함한다. 발행 직전과 조회 시 다시 검사하며
+결속이 달라지면 기존 결과를 덮어쓰거나 표시하지 않는다. 원시 지표 목록이나 패킷은 복사해 저장하지
+않는다. SQL에서는 작업 삭제와 같은 트랜잭션에서 지운다. 조사 문서에는 판정·전송용 후보 ID가 없다.
+
 ### 2.5 분석가 Flow 판정과 Payload signature
 
 | 엔터티 | 핵심 필드/제약 |

@@ -159,6 +159,16 @@ def is_enrollment_claim(method: str, path: str) -> bool:
     )
 
 
+def _read_role(parts: list[str]) -> Role:
+    if parts[0] == "analysis-jobs" and len(parts) == 3 and parts[-1] == "discovery-queue":
+        return Role.ANALYST
+    if parts[0] == "integration-settings":
+        return Role.ADMIN
+    if parts[0] == "ai-assessments" and parts[-1] == "evidence-bundle":
+        return Role.ANALYST
+    return Role.VIEWER
+
+
 def required_role(method: str, path: str) -> Role | None:
     """Return the minimum human role, or None for health and sensor-authenticated routes."""
     if path in {"/api/v1/health", "/api/v1/ready", "/api/v1/metrics", "/api/v1/auth/dev-login"}:
@@ -183,11 +193,7 @@ def required_role(method: str, path: str) -> Role | None:
         return Role.ANALYST if method == "POST" and parts[-1] == "preview" else Role.ADMIN
 
     if method == "GET":
-        if parts[0] == "integration-settings":
-            return Role.ADMIN
-        if parts[0] == "ai-assessments" and parts[-1] == "evidence-bundle":
-            return Role.ANALYST
-        return Role.VIEWER
+        return _read_role(parts)
     if method == "POST" and parts[0] == "candidates" and parts[-1] == "misp-exports":
         return Role.ADMIN
     if parts[0] in {
