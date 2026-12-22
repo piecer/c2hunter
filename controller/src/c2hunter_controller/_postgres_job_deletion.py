@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import AbstractContextManager
 from datetime import UTC, datetime
 
 from ._capture_delivery_rows import delivery_kind
@@ -11,8 +12,20 @@ from ._postgres_session import _AI_TERMINAL_STATUSES, PostgresBlobKeys, Postgres
 
 
 class PostgresJobDeletion(PostgresSession, PostgresBlobKeys, PostgresPostingRows):
+    def _deletion_guard(self) -> AbstractContextManager[None]:
+        from psycopg.pq import TransactionStatus
+
+        # Check under the facade lock *before* installing a rollback handler.
+        connection = self.connection
+        info = getattr(connection, "info", None)
+        if connection.autocommit or (
+            info is not None and info.transaction_status != TransactionStatus.IDLE
+        ):
+            raise RuntimeError("job deletion requires an idle connection")
+        return self._rollback_on_error()
+
     def delete_job(self, job_id: str) -> bool:
-        with self._lock, self._rollback_on_error(), self.connection.cursor() as cursor:
+        with self._lock, self._deletion_guard(), self.connection.cursor() as cursor:
             cursor.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                 ("pcap-export-admission",),
@@ -197,9 +210,17 @@ class PostgresJobDeletion(PostgresSession, PostgresBlobKeys, PostgresPostingRows
                 )
             cursor.execute("DELETE FROM job_idempotency WHERE job_id=%s", (job_id,))
             cursor.execute("DELETE FROM controller_objects WHERE kind=%s", (delivery_kind(job_id),))
+            cursor.execute(
+                "DELETE FROM controller_objects WHERE kind='c2-manual-review-v1' AND id=%s",
+                (job_id,),
+            )
             cursor.execute("DELETE FROM controller_objects WHERE kind='job' AND id=%s", (job_id,))
             self._audit("job-delete", job_id, {"id": job_id})
             self.connection.commit()
+        self._cleanup_deleted_job(cleanup)
+        return True
+
+    def _cleanup_deleted_job(self, cleanup: list[tuple[str, str]]) -> None:
         for cleanup_id, object_key in cleanup:
             try:
                 self.blob_store.delete(object_key)
@@ -210,7 +231,7 @@ class PostgresJobDeletion(PostgresSession, PostgresBlobKeys, PostgresPostingRows
                 )
                 continue
             try:
-                with self._lock, self.connection.cursor() as cursor:
+                with self._lock, self._deletion_guard(), self.connection.cursor() as cursor:
                     cursor.execute(
                         "DELETE FROM controller_objects WHERE kind='pcap_export_cleanup' AND id=%s "
                         "AND data->>'object_key'=%s",
@@ -218,14 +239,11 @@ class PostgresJobDeletion(PostgresSession, PostgresBlobKeys, PostgresPostingRows
                     )
                     self.connection.commit()
             except Exception:
-                with self._lock:
-                    self.connection.rollback()
                 logger.warning(
                     "Failed to acknowledge blob cleanup %s after job deletion",
                     object_key,
                     exc_info=True,
                 )
-        return True
 
     def delete_retained_source(self, job_id: str) -> bool:
         return self.delete_job(job_id)

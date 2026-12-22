@@ -5202,6 +5202,409 @@
         "title": "ReanalysisTrafficSelection",
         "type": "object"
       },
+      "ReviewArm": {
+        "additionalProperties": false,
+        "properties": {
+          "displaced": {
+            "items": {
+              "maxLength": 39,
+              "type": "string"
+            },
+            "maxItems": 5,
+            "title": "Displaced",
+            "type": "array"
+          },
+          "gained": {
+            "items": {
+              "maxLength": 39,
+              "type": "string"
+            },
+            "maxItems": 5,
+            "title": "Gained",
+            "type": "array"
+          },
+          "name": {
+            "enum": [
+              "RULE",
+              "BEHAVIOR",
+              "IOC",
+              "COMBINED"
+            ],
+            "title": "Name",
+            "type": "string"
+          },
+          "pool": {
+            "maximum": 256.0,
+            "minimum": 0.0,
+            "title": "Pool",
+            "type": "integer"
+          },
+          "selected": {
+            "items": {
+              "maxLength": 39,
+              "type": "string"
+            },
+            "maxItems": 5,
+            "title": "Selected",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "pool",
+          "selected",
+          "gained",
+          "displaced"
+        ],
+        "title": "ReviewArm",
+        "type": "object"
+      },
+      "ReviewErrorDetail": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "details": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Details"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "outcome": {
+            "const": "unknown",
+            "title": "Outcome",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "ReviewErrorDetail",
+        "type": "object"
+      },
+      "ReviewFailure": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ReviewErrorDetail"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "title": "ReviewFailure",
+        "type": "object"
+      },
+      "ReviewItem": {
+        "additionalProperties": false,
+        "properties": {
+          "behavior_score": {
+            "anyOf": [
+              {
+                "maximum": 100.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Behavior Score"
+          },
+          "distinct": {
+            "maximum": 2048.0,
+            "minimum": 0.0,
+            "title": "Distinct",
+            "type": "integer"
+          },
+          "kinds": {
+            "items": {
+              "enum": [
+                "CERT_SHA256",
+                "DOMAIN",
+                "IP"
+              ],
+              "type": "string"
+            },
+            "maxItems": 3,
+            "title": "Kinds",
+            "type": "array"
+          },
+          "peer": {
+            "maxLength": 39,
+            "title": "Peer",
+            "type": "string"
+          },
+          "priority": {
+            "enum": [
+              "BOTH",
+              "IOC",
+              "BEHAVIOR"
+            ],
+            "title": "Priority",
+            "type": "string"
+          },
+          "reason": {
+            "enum": [
+              "DISCOVERY_RESERVED",
+              "RANKED",
+              "BUDGET_LIMIT"
+            ],
+            "title": "Reason",
+            "type": "string"
+          },
+          "rule_score": {
+            "anyOf": [
+              {
+                "maximum": 100.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rule Score"
+          },
+          "timing": {
+            "title": "Timing",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "peer",
+          "rule_score",
+          "behavior_score",
+          "timing",
+          "kinds",
+          "distinct",
+          "priority",
+          "reason"
+        ],
+        "title": "ReviewItem",
+        "type": "object"
+      },
+      "ReviewPage": {
+        "additionalProperties": false,
+        "properties": {
+          "arms": {
+            "items": {
+              "$ref": "#/components/schemas/ReviewArm"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "title": "Arms",
+            "type": "array"
+          },
+          "budget": {
+            "const": 5,
+            "title": "Budget",
+            "type": "integer"
+          },
+          "excluded_peers": {
+            "maximum": 256.0,
+            "minimum": 0.0,
+            "title": "Excluded Peers",
+            "type": "integer"
+          },
+          "external_ti": {
+            "const": "NOT_QUERIED",
+            "title": "External Ti",
+            "type": "string"
+          },
+          "history": {
+            "const": "NOT_EVALUATED",
+            "title": "History",
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ReviewItem"
+            },
+            "maxItems": 20,
+            "title": "Items",
+            "type": "array"
+          },
+          "job_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Job Id",
+            "type": "string"
+          },
+          "manual_only": {
+            "const": true,
+            "title": "Manual Only",
+            "type": "boolean"
+          },
+          "observation_count": {
+            "maximum": 8192.0,
+            "minimum": 0.0,
+            "title": "Observation Count",
+            "type": "integer"
+          },
+          "omitted_count": {
+            "maximum": 256.0,
+            "minimum": 0.0,
+            "title": "Omitted Count",
+            "type": "integer"
+          },
+          "page": {
+            "maximum": 13.0,
+            "minimum": 1.0,
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "const": 20,
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "reviewed_at": {
+            "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d{6})?Z$",
+            "title": "Reviewed At",
+            "type": "string"
+          },
+          "selected_count": {
+            "maximum": 5.0,
+            "minimum": 0.0,
+            "title": "Selected Count",
+            "type": "integer"
+          },
+          "snapshot": {
+            "$ref": "#/components/schemas/ReviewSnapshot"
+          },
+          "total": {
+            "maximum": 256.0,
+            "minimum": 0.0,
+            "title": "Total",
+            "type": "integer"
+          },
+          "version": {
+            "const": "manual-review-v1",
+            "title": "Version",
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 32,
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "version",
+          "job_id",
+          "reviewed_at",
+          "manual_only",
+          "history",
+          "external_ti",
+          "budget",
+          "total",
+          "selected_count",
+          "omitted_count",
+          "observation_count",
+          "excluded_peers",
+          "snapshot",
+          "warnings",
+          "arms",
+          "page",
+          "page_size",
+          "items"
+        ],
+        "title": "ReviewPage",
+        "type": "object"
+      },
+      "ReviewSnapshot": {
+        "additionalProperties": false,
+        "properties": {
+          "approved_at": {
+            "anyOf": [
+              {
+                "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d{6})?Z$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approved At"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d{6})?Z$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "outside_count": {
+            "maximum": 8192.0,
+            "minimum": 0.0,
+            "title": "Outside Count",
+            "type": "integer"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "state": {
+            "enum": [
+              "READY",
+              "MISSING",
+              "EXPIRED",
+              "FUTURE"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "revision",
+          "approved_at",
+          "expires_at",
+          "outside_count"
+        ],
+        "title": "ReviewSnapshot",
+        "type": "object"
+      },
       "SensorConfigurationResponse": {
         "properties": {
           "capture_jobs": {
@@ -8292,6 +8695,134 @@
           }
         },
         "summary": "Get Candidate"
+      }
+    },
+    "/api/v1/analysis-jobs/{job_id}/discovery-queue": {
+      "get": {
+        "operationId": "read_discovery_queue_api_v1_analysis_jobs__job_id__discovery_queue_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "maximum": 13,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewFailure"
+                }
+              }
+            },
+            "description": "Invalid review request"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewFailure"
+                }
+              }
+            },
+            "description": "Access, source or request error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewFailure"
+                }
+              }
+            },
+            "description": "Busy or unavailable"
+          }
+        },
+        "summary": "Read Discovery Queue"
+      },
+      "post": {
+        "operationId": "create_discovery_queue_api_v1_analysis_jobs__job_id__discovery_queue_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewFailure"
+                }
+              }
+            },
+            "description": "Invalid review request"
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewFailure"
+                }
+              }
+            },
+            "description": "Access, source or request error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewFailure"
+                }
+              }
+            },
+            "description": "Busy or unavailable"
+          }
+        },
+        "summary": "Create Discovery Queue"
       }
     },
     "/api/v1/analysis-jobs/{job_id}/flow-labels": {

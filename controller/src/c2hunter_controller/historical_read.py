@@ -7,7 +7,10 @@ key uniqueness. Stored byte bounds are not database-engine RSS/CPU bounds.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import json
+import sys
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from typing import Any, Literal, cast
@@ -45,6 +48,44 @@ class _Acquired:
     metadata: list[dict[str, Any]]
     flows: list[dict[str, Any]]
     candidates: list[tuple[int, dict[str, Any]]]
+
+
+def _expanded_size(value: object) -> int:
+    # Count each occurrence even when a borrowed value or decoded key is shared.
+    size = sys.getsizeof(value)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            size += sys.getsizeof(key) + _expanded_size(item)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            size += _expanded_size(item)
+    return size
+
+
+@dataclass(slots=True)
+class _ImageBudget:
+    """Optional manual-review limit, in addition to historical JSON admission."""
+
+    remaining: int
+
+    def spend(self, size: int) -> None:
+        self.remaining -= size
+        if self.remaining < 0:
+            raise HistoricalReadError("BASELINE_SOURCE_LIMIT")
+
+    def charge(self, value: object, *, replacing: object = None) -> None:
+        previous = 0 if replacing is None else _expanded_size(replacing)
+        self.spend(_expanded_size(value) - previous)
+
+
+def _retain[T](rows: list[T], value: T, review: _ImageBudget | None) -> None:
+    if review is None:
+        rows.append(value)
+        return
+    review.charge(value)
+    before = sys.getsizeof(rows)
+    rows.append(value)
+    review.spend(sys.getsizeof(rows) - before)
 
 
 class HistoricalReadSnapshot(h.FrozenDTO):
@@ -164,18 +205,27 @@ def _metadata(raw: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in raw.items() if k not in {"flow_records", "payload_signatures"}}
 
 
-def _chain(job_id: str, get: Callable[[str], dict[str, Any] | None]) -> list[dict[str, Any]]:
+def _check_lineage_edge(current: object, seen: set[str], review: _ImageBudget | None) -> None:
+    if type(current) is not str or not 1 <= len(current) <= 200 or current in seen:
+        raise HistoricalReadError("BASELINE_SOURCE_LINEAGE_INVALID")
+    if len(seen) == 16:
+        # Only a well-formed, unseen next edge exhausts the review limit.
+        # Do not look up node 17 or change other historical clients' errors.
+        raise HistoricalReadError(
+            "BASELINE_SOURCE_LIMIT" if review is not None else "BASELINE_SOURCE_LINEAGE_INVALID"
+        )
+
+
+def _chain(
+    job_id: str,
+    get: Callable[[str], dict[str, Any] | None],
+    review: _ImageBudget | None = None,
+) -> list[dict[str, Any]]:
     nodes: list[dict[str, Any]] = []
     seen: set[str] = set()
     current: Any = job_id
     while current is not None:
-        if (
-            type(current) is not str
-            or not 1 <= len(current) <= 200
-            or current in seen
-            or len(nodes) == 16
-        ):
-            raise HistoricalReadError("BASELINE_SOURCE_LINEAGE_INVALID")
+        _check_lineage_edge(current, seen, review)
         seen.add(current)
         node = get(current)
         if node is None:
@@ -184,7 +234,7 @@ def _chain(job_id: str, get: Callable[[str], dict[str, Any] | None]) -> list[dic
             )
         if node.get("id") != current or "parent_job_id" not in node:
             raise HistoricalReadError("BASELINE_SOURCE_LINEAGE_INVALID")
-        nodes.append(node)
+        _retain(nodes, node, review)
         current = node["parent_job_id"]
     return nodes
 
@@ -213,6 +263,36 @@ def _admit_rows(rows: object, *, candidates: bool = False) -> list[dict[str, Any
     return cast("list[dict[str, Any]]", rows)
 
 
+def _memory_flows(raw: object, review: _ImageBudget | None) -> list[dict[str, Any]]:
+    if review is None:
+        return _admit_rows(raw)
+    if type(raw) is not list:
+        raise HistoricalReadError()
+    if len(raw) > FLOW_COUNT:
+        raise HistoricalReadError("BASELINE_SOURCE_LIMIT")
+    # The empty lane is already charged. Borrow its actual capacity and stop
+    # at the first excessive row, before validating or copying any later row.
+    review.spend(sys.getsizeof(raw) - sys.getsizeof([]))
+    admission = _RowAdmission()
+    flows = cast("list[dict[str, Any]]", raw)
+    for row in flows:
+        if type(row) is not dict:
+            raise HistoricalReadError()
+        admission.admit(row)
+        review.charge(row)
+    return flows
+
+
+def _memory_candidates(
+    rows: list[dict[str, Any]],
+    review: _ImageBudget | None,
+    inline: Callable[[list[dict[str, Any]]], list[tuple[int, dict[str, Any]]]] | None,
+) -> list[tuple[int, dict[str, Any]]]:
+    if review is not None and inline is not None:
+        return inline(rows)
+    return list(enumerate(_admit_rows(rows, candidates=True)))
+
+
 @_safe
 def _memory_acquire(
     jobs: Mapping[str, dict[str, Any]],
@@ -221,17 +301,19 @@ def _memory_acquire(
     purpose: Purpose,
     *,
     structural: bool = False,
+    review: _ImageBudget | None = None,
+    inline: Callable[[list[dict[str, Any]]], list[tuple[int, dict[str, Any]]]] | None = None,
 ) -> _Acquired:
     """Caller owns the complete fence and transaction; never changes custody."""
-    metadata = _chain(job_id, lambda key: _metadata(jobs[key]) if key in jobs else None)
+    metadata = _chain(job_id, lambda key: _metadata(jobs[key]) if key in jobs else None, review)
     _state(metadata[0], "COMPARISON" if structural else purpose)
-    flows = _admit_rows(jobs[job_id].get("flow_records"))
+    flows = _memory_flows(jobs[job_id].get("flow_records"), review)
     candidates = (
-        _admit_rows(candidate_sets.get(job_id, []), candidates=True)
+        _memory_candidates(candidate_sets.get(job_id, []), review, inline)
         if purpose == "COMPARISON"
         else []
     )
-    return _Acquired(metadata, flows, list(enumerate(candidates)))
+    return _Acquired(metadata, flows, candidates)
 
 
 @_safe
@@ -266,7 +348,7 @@ def memory_ai_target(
 
 
 class _RowAdmission:
-    """Charge decoded SQL rows before retention; at most one overflow row parses."""
+    """Meter each decoded or borrowed row before advancing to the next one."""
 
     def __init__(self, *, candidates: bool = False) -> None:
         self.candidates = candidates
@@ -293,13 +375,27 @@ class _RowAdmission:
         self.count += 1
 
 
-def _decode_flow_rows(cursor: Any) -> list[dict[str, Any]]:
+def _decode_flow_rows(cursor: Any, review: _ImageBudget | None = None) -> list[dict[str, Any]]:
     admission = _RowAdmission()
-    rows = []
-    for row in _batches(cursor):
+    rows: list[dict[str, Any]] = []
+    for row in _batches(cursor, review):
         value = _decode(row[0], max_bytes=ROW_BYTES)
         admission.admit(value)
-        rows.append(value)
+        _retain(rows, value, review)
+    return rows
+
+
+def _decode_candidate_rows(
+    cursor: Any, review: _ImageBudget | None
+) -> list[tuple[int, dict[str, Any]]]:
+    rows: list[tuple[int, dict[str, Any]]] = []
+    admission = _RowAdmission(candidates=True)
+    for position, candidate_id, raw in _batches(cursor, review):
+        value = _decode(raw, max_bytes=ROW_BYTES)
+        if value.get("id") != candidate_id:
+            raise HistoricalReadError()
+        admission.admit(value)
+        _retain(rows, (position, value), review)
     return rows
 
 
@@ -312,12 +408,51 @@ def _decode(raw: str, *, max_bytes: int = METADATA_BYTES) -> dict[str, Any]:
     return value
 
 
-def _batches(cursor: Any) -> Any:
-    while batch := cursor.fetchmany(BATCH):
+def _batches(cursor: Any, review: _ImageBudget | None = None) -> Iterator[Any]:
+    # Four pairs of 64 KiB text cells, even widened to four bytes/character,
+    # need at most 2 MiB of text storage. Retire the batch before the next fetch.
+    return _fetch_rows(cursor, BATCH if review is None else 4)
+
+
+def _fetch_rows(cursor: Any, size: int) -> Iterator[Any]:
+    while batch := cursor.fetchmany(size):
         yield from batch
+        del batch
 
 
-def _sqlite_metadata(connection: Any, job_id: str) -> dict[str, Any] | None:
+def _review_metadata(raw: str) -> dict[str, Any]:
+    # Keep decode_original_json's byte, uniqueness and original-value checks,
+    # but never retain a second frozen tree for a dense 256 KiB overflow cell.
+    if type(raw) is not str:
+        raise HistoricalReadError()
+    if len(raw) > METADATA_BYTES or len(raw.encode()) > METADATA_BYTES:
+        raise HistoricalReadError("BASELINE_SOURCE_LIMIT")
+
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise HistoricalReadError()
+        return obj
+
+    value = json.loads(raw, object_pairs_hook=unique)
+    h._validate_original(value, max_bytes=METADATA_BYTES)
+    if type(value) is not dict:
+        raise HistoricalReadError()
+    return value
+
+
+def _decode_metadata(raw: str, review: _ImageBudget | None) -> dict[str, Any]:
+    value = _decode(raw) if review is None else _review_metadata(raw)
+    # Initializers migrate these. A residual embedded legacy array is explicitly
+    # unsupported, even if small: never select an arbitrary competing source.
+    if "flow_records" in value or "payload_signatures" in value:
+        raise HistoricalReadError()
+    return value
+
+
+def _sqlite_metadata(
+    connection: Any, job_id: str, review: _ImageBudget | None = None
+) -> dict[str, Any] | None:
     size = connection.execute(
         "SELECT length(CAST(data AS BLOB)),typeof(data) FROM objects WHERE kind='job' AND id=?",
         (job_id,),
@@ -331,15 +466,32 @@ def _sqlite_metadata(connection: Any, job_id: str) -> dict[str, Any] | None:
     raw = connection.execute(
         "SELECT data FROM objects WHERE kind='job' AND id=?", (job_id,)
     ).fetchone()
-    value = _decode(raw[0])
-    # Initializers migrate these. A residual embedded legacy array is explicitly
-    # unsupported, even if small: never select an arbitrary competing source.
-    if "flow_records" in value or "payload_signatures" in value:
-        raise HistoricalReadError()
-    return value
+    return _decode_metadata(raw[0], review)
 
 
-def _sqlite_flows(connection: Any, job_id: str) -> list[dict[str, Any]]:
+@contextmanager
+def _sqlite_stream(executor: Any, cursor: Any) -> Iterator[None]:
+    """Connection.execute creates a cursor; Cursor.execute returns the caller's cursor."""
+    complete = False
+    try:
+        yield
+        complete = True
+    finally:
+        # An unread SELECT in a retained traceback can block writers past rollback.
+        try:
+            if cursor is not executor:
+                cursor.close()
+            elif not complete:
+                # Reset a borrowed cursor without fetching the rejected tail or closing it.
+                cursor.execute("SELECT 1 WHERE 0", ())
+        except Exception:
+            if complete:
+                raise
+
+
+def _sqlite_flows(
+    connection: Any, job_id: str, review: _ImageBudget | None = None
+) -> list[dict[str, Any]]:
     size = connection.execute(
         "SELECT length(CAST(data AS BLOB)),typeof(data) FROM job_flow_records WHERE job_id=?",
         (job_id,),
@@ -378,10 +530,27 @@ def _sqlite_flows(connection: Any, job_id: str) -> list[dict[str, Any]]:
         "WHERE f.job_id=? ORDER BY j.key",
         (job_id,),
     )
-    return _decode_flow_rows(cursor)
+    with _sqlite_stream(connection, cursor):
+        return _decode_flow_rows(cursor, review)
 
 
-def _sqlite_candidates(connection: Any, job_id: str) -> list[tuple[int, dict[str, Any]]]:
+def _check_sqlite_candidate_keys(connection: Any, job_id: str) -> None:
+    # A corrupt side column is not bounded by the size of its JSON cell.
+    largest_id, bad_key = connection.execute(
+        "SELECT COALESCE(max(length(CAST(candidate_id AS BLOB))),0),"
+        "COALESCE(sum(typeof(position)!='integer' OR typeof(candidate_id)!='text'),0) "
+        "FROM candidate_records WHERE job_id=?",
+        (job_id,),
+    ).fetchone()
+    if bad_key:
+        raise HistoricalReadError()
+    if largest_id > ROW_BYTES:
+        raise HistoricalReadError("BASELINE_CANDIDATE_LIMIT")
+
+
+def _sqlite_candidates(
+    connection: Any, job_id: str, review: _ImageBudget | None = None
+) -> list[tuple[int, dict[str, Any]]]:
     # Residual pre-migration candidate arrays cannot silently become an empty set.
     if connection.execute("SELECT 1 FROM candidates WHERE job_id=?", (job_id,)).fetchone():
         raise HistoricalReadError()
@@ -395,20 +564,20 @@ def _sqlite_candidates(connection: Any, job_id: str) -> list[tuple[int, dict[str
         raise HistoricalReadError()
     if count > CANDIDATE_COUNT or total > CANDIDATE_BYTES or largest > ROW_BYTES:
         raise HistoricalReadError("BASELINE_CANDIDATE_LIMIT")
+    if review is not None:
+        _check_sqlite_candidate_keys(connection, job_id)
     cursor = connection.execute(
         "SELECT position,candidate_id,data FROM candidate_records WHERE job_id=? "
         "ORDER BY position,candidate_id",
         (job_id,),
     )
-    rows = []
-    admission = _RowAdmission(candidates=True)
-    for position, candidate_id, raw in _batches(cursor):
-        value = _decode(raw, max_bytes=ROW_BYTES)
-        if value.get("id") != candidate_id:
-            raise HistoricalReadError()
-        admission.admit(value)
-        rows.append((position, value))
-    return rows
+    with _sqlite_stream(connection, cursor):
+        return _decode_candidate_rows(cursor, review)
+
+
+def _review_options(review: _ImageBudget | None) -> dict[str, _ImageBudget]:
+    # Retain the original call shape for historical readers without review metering.
+    return {} if review is None else {"review": review}
 
 
 @_safe
@@ -418,12 +587,16 @@ def _sqlite_acquire(
     purpose: Purpose,
     *,
     structural: bool = False,
+    review: _ImageBudget | None = None,
 ) -> _Acquired:
     """Caller owns the complete fence and transaction; never changes custody."""
-    metadata = _chain(job_id, lambda key: _sqlite_metadata(connection, key))
+    options = _review_options(review)
+    metadata = _chain(job_id, lambda key: _sqlite_metadata(connection, key, **options), review)
     _state(metadata[0], "COMPARISON" if structural else purpose)
-    flows = _sqlite_flows(connection, job_id)
-    candidates = _sqlite_candidates(connection, job_id) if purpose == "COMPARISON" else []
+    flows = _sqlite_flows(connection, job_id, **options)
+    candidates = (
+        _sqlite_candidates(connection, job_id, **options) if purpose == "COMPARISON" else []
+    )
     return _Acquired(metadata, flows, candidates)
 
 
@@ -456,7 +629,9 @@ def sqlite_ai_target(
     )
 
 
-def _pg_metadata(cursor: Any, job_id: str) -> dict[str, Any] | None:
+def _pg_metadata(
+    cursor: Any, job_id: str, review: _ImageBudget | None = None
+) -> dict[str, Any] | None:
     cursor.execute(
         "SELECT octet_length(data::text) FROM controller_objects WHERE kind='job' AND id=%s",
         (job_id,),
@@ -476,13 +651,10 @@ def _pg_metadata(cursor: Any, job_id: str) -> dict[str, Any] | None:
     row = cursor.fetchone()
     if row is None:
         raise HistoricalReadError("BASELINE_SOURCE_CHANGED")
-    value = _decode(row[0])
-    if "flow_records" in value or "payload_signatures" in value:
-        raise HistoricalReadError()
-    return value
+    return _decode_metadata(row[0], review)
 
 
-def _pg_flows(cursor: Any, job_id: str) -> list[dict[str, Any]]:
+def _pg_flows(cursor: Any, job_id: str, review: _ImageBudget | None = None) -> list[dict[str, Any]]:
     cursor.execute(
         "SELECT chunk_no FROM job_flow_record_chunks WHERE job_id=%s ORDER BY chunk_no LIMIT 65",
         (job_id,),
@@ -536,10 +708,12 @@ def _pg_flows(cursor: Any, job_id: str) -> list[dict[str, Any]]:
             f"WHERE f.job_id=%s ORDER BY {order}",
             (job_id,),
         )
-        return _decode_flow_rows(payload)
+        return _decode_flow_rows(payload, review)
 
 
-def _pg_candidates(cursor: Any, job_id: str) -> list[tuple[int, dict[str, Any]]]:
+def _pg_candidates(
+    cursor: Any, job_id: str, review: _ImageBudget | None = None
+) -> list[tuple[int, dict[str, Any]]]:
     cursor.execute("SELECT 1 FROM job_candidates WHERE job_id=%s", (job_id,))
     if cursor.fetchone():
         raise HistoricalReadError()
@@ -551,21 +725,45 @@ def _pg_candidates(cursor: Any, job_id: str) -> list[tuple[int, dict[str, Any]]]
     count, total, largest = cursor.fetchone()
     if count > CANDIDATE_COUNT or total > CANDIDATE_BYTES or largest > ROW_BYTES:
         raise HistoricalReadError("BASELINE_CANDIDATE_LIMIT")
+    if review is not None:
+        cursor.execute(
+            "SELECT 1 FROM candidate_records WHERE job_id=%s AND octet_length(candidate_id)>%s "
+            "LIMIT 1",
+            (job_id, ROW_BYTES),
+        )
+        if cursor.fetchone():
+            raise HistoricalReadError("BASELINE_CANDIDATE_LIMIT")
     with cursor.connection.cursor(name="h4_candidates") as payload:
         payload.execute(
             "SELECT position,candidate_id,data::text FROM candidate_records WHERE job_id=%s "
             "ORDER BY position,candidate_id",
             (job_id,),
         )
-        rows = []
-        admission = _RowAdmission(candidates=True)
-        for position, candidate_id, raw in _batches(payload):
-            value = _decode(raw, max_bytes=ROW_BYTES)
-            if value.get("id") != candidate_id:
-                raise HistoricalReadError()
-            admission.admit(value)
-            rows.append((position, value))
-    return rows
+        return _decode_candidate_rows(payload, review)
+
+
+def _locked_pg_lineage(
+    cursor: Any, job_id: str, review: _ImageBudget | None
+) -> list[dict[str, Any]]:
+    options = _review_options(review)
+    metadata = _chain(job_id, lambda key: _pg_metadata(cursor, key, **options), review)
+    # Job rows precede candidate reads. Never chase a changed edge after locks.
+    for key in sorted(node["id"] for node in metadata):
+        cursor.execute(
+            "SELECT id FROM controller_objects WHERE kind='job' AND id=%s FOR UPDATE", (key,)
+        )
+        if cursor.fetchone() is None:
+            raise HistoricalReadError("BASELINE_SOURCE_CHANGED")
+    # Replace in place after comparing under lock. Never hold two expanded
+    # lineages while reading the next cell or streaming the payload cursors.
+    for index in range(len(metadata)):
+        current = _pg_metadata(cursor, metadata[index]["id"], **options)
+        if current != metadata[index]:
+            raise HistoricalReadError("BASELINE_SOURCE_CHANGED")
+        if review is not None:
+            review.charge(current, replacing=metadata[index])
+        metadata[index] = current
+    return metadata
 
 
 @_safe
@@ -575,25 +773,14 @@ def _postgres_acquire(
     purpose: Purpose,
     *,
     structural: bool = False,
+    review: _ImageBudget | None = None,
 ) -> _Acquired:
     """Caller owns the complete fence and transaction; never changes custody."""
-    discovered = _chain(job_id, lambda key: _pg_metadata(cursor, key))
-    # Job rows precede candidate reads. Never chase a changed edge after locks.
-    for key in sorted(node["id"] for node in discovered):
-        cursor.execute(
-            "SELECT id FROM controller_objects WHERE kind='job' AND id=%s FOR UPDATE", (key,)
-        )
-        if cursor.fetchone() is None:
-            raise HistoricalReadError("BASELINE_SOURCE_CHANGED")
-    metadata = []
-    for old in discovered:
-        current = _pg_metadata(cursor, old["id"])
-        if current != old:
-            raise HistoricalReadError("BASELINE_SOURCE_CHANGED")
-        metadata.append(current)
+    options = _review_options(review)
+    metadata = _locked_pg_lineage(cursor, job_id, review)
     _state(metadata[0], "COMPARISON" if structural else purpose)
-    flows = _pg_flows(cursor, job_id)
-    candidates = _pg_candidates(cursor, job_id) if purpose == "COMPARISON" else []
+    flows = _pg_flows(cursor, job_id, **options)
+    candidates = _pg_candidates(cursor, job_id, **options) if purpose == "COMPARISON" else []
     return _Acquired(metadata, flows, candidates)
 
 

@@ -382,6 +382,18 @@ RULES: tuple[RouteRule, ...] = (
     ),
     RouteRule(
         "GET",
+        "/api/v1/analysis-jobs/{job_id}/discovery-queue",
+        "principal",
+        Role.ANALYST,
+    ),
+    RouteRule(
+        "POST",
+        "/api/v1/analysis-jobs/{job_id}/discovery-queue",
+        "principal",
+        Role.ANALYST,
+    ),
+    RouteRule(
+        "GET",
         "/api/v1/analysis-jobs/{job_id}/flow-labels",
         "principal",
         Role.VIEWER,

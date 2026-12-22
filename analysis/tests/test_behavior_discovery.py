@@ -525,6 +525,53 @@ def test_factor_population_counts_only_peers_with_that_observation() -> None:
     assert factors["RELATIVE_RECORD_SIZE_STABILITY"].metrics["cohort_peers"] == 9
 
 
+@pytest.mark.parametrize(
+    ("offsets", "clock_warning"),
+    [({}, "CAPTURE_CLOCK_UNOBSERVED"), ({"s1": 2300.0}, "CAPTURE_CLOCK_UNCERTAINTY")],
+)
+@pytest.mark.parametrize("sample", ["complete", "tied", "bidirectional", "reply"])
+def test_recurrence_veto_changes_scoring_not_feature_coverage(
+    sample: str, offsets: dict[str, float], clock_warning: str
+) -> None:
+    from c2hunter_analysis.behavior_discovery import BehaviorScope, prepare_behavior_scope
+
+    outlier = stream(OUTLIER, unusual=True)
+    rows = population()[:-8] + outlier
+    assert len(rows) == 64
+    warnings = {clock_warning}
+    if sample == "tied":
+        rows[1] = replace(rows[1], timestamp=rows[0].timestamp)
+        warnings.update(("INSUFFICIENT_DISTINCT_TIMESTAMPS", "INSUFFICIENT_FEATURE_COHORT"))
+    elif sample == "bidirectional":
+        rows[0] = replace(rows[0], bidirectional=True)
+        warnings.add("INSUFFICIENT_FEATURE_COHORT")
+    elif sample == "reply":
+        rows.append(inbound(outlier[-1], sum(row.total_bytes for row in outlier)))
+
+    ctx = context(rows, clock_offsets_ms=offsets, parameters={"c2_policy_version": "service-v1"})
+    scope = prepare_behavior_scope(ctx, multistream=True)
+    assert isinstance(scope, BehaviorScope)
+    ordinary = scope.rank()
+    vetoed = replace(scope, omit_recurrence=True).rank()
+    assert ordinary.examined_peer_count == vetoed.examined_peer_count == 8
+    assert ordinary.warnings == tuple(sorted(warnings))
+    assert vetoed.warnings == ordinary.warnings
+
+    if sample == "tied":
+        assert ordinary.candidates == ()
+    else:
+        (candidate,) = ordinary.candidates
+        assert candidate.candidate_ip == OUTLIER
+        assert candidate.factors[0].name == "RELATIVE_RECURRENCE"
+    if sample == "reply":
+        (retained,) = vetoed.candidates
+        assert retained.candidate_ip == OUTLIER
+        assert retained.factors == ordinary.candidates[0].factors[1:]
+        assert retained.anomaly_score == sum(factor.points for factor in retained.factors)
+    else:
+        assert vetoed.candidates == ()  # Size alone cannot qualify.
+
+
 def test_overlong_flag_name_is_not_admitted_to_shared_suppression() -> None:
     ctx, _ = rule_free_fixture()
     malformed = replace(ctx.flows[-1], tcp_flags={"x" * 257: 1})

@@ -94,6 +94,7 @@ class MemoryJobStorage:
         self.jobs: dict[str, dict[str, Any]] = {}
         self._pending_dispatch: OrderedDict[str, None] = OrderedDict()
         self._capture_delivery: dict[str, dict[str, dict[str, Any]]] = {}
+        self._manual_reviews: dict[str, str] = {}
         self.idempotency_keys: dict[str, str] = {}
         self.candidates: dict[str, list[dict[str, Any]]] = {}
         self.ai_runs: dict[str, dict[str, Any]] = {}
@@ -629,6 +630,12 @@ class MemoryJobStorage:
             if job.get("mode") == "LIVE" and job.get("status") in {"CAPTURING", "UPLOADING"}
         ]
 
+    def _active_analysis_for_job(self, job_id: str) -> bool:
+        return any(
+            run.get("analysis_job_id") == job_id and run.get("status") not in _AI_TERMINAL_STATUSES
+            for run in self.ai_runs.values()
+        )
+
     def delete_job(self, job_id: str) -> bool:
         with self._lock:
             lifecycle_jobs = getattr(self, "pcap_export_jobs", {})
@@ -642,15 +649,12 @@ class MemoryJobStorage:
                 for export in lifecycle_jobs.values()
             ):
                 return False
-            if any(
-                run.get("analysis_job_id") == job_id
-                and run.get("status") not in _AI_TERMINAL_STATUSES
-                for run in self.ai_runs.values()
-            ):
+            if self._active_analysis_for_job(job_id):
                 return False
             job = self.jobs.pop(job_id, None)
             if job is None:
                 return False
+            self._manual_reviews.pop(job_id, None)
             run_ids = {
                 run_id
                 for run_id, run in self.ai_runs.items()

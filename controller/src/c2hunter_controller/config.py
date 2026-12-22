@@ -155,6 +155,9 @@ class Settings(BaseSettings):
     enrollment_claim_rate_limit: int = Field(default=10, gt=0)
     analysis_job_rate_limit: int = Field(default=30, gt=0)
     trusted_proxy_cidrs: str = ""
+    # Operator-provisioned only. No upload, URL or per-request override.
+    c2_review_snapshot_path: str | None = Field(default=None, exclude=True, repr=False)
+    c2_review_snapshot_sha256: str | None = Field(default=None, exclude=True, repr=False)
     ai_analysis_enabled: bool = False
     # Opt-in application-owned investigation supervisor; legacy AI queue is unchanged.
     ai_investigation_inline_enabled: bool = False
