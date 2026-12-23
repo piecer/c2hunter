@@ -101,6 +101,25 @@ def _actual(job: dict[str, Any], rows: list[dict[str, Any]], number: int) -> dic
     )["actual_publication"]
 
 
+def test_original_review_settings_only_accompany_a_verified_publication() -> None:
+    job, rows = _service(limit=1)
+    identifier = _flow(job, 4)
+    guidance = build_detection_guidance(job, identifier, retained_candidates=rows)
+    assert guidance["actual_publication"]["reason"] == "TOP_N_CAP"
+    assert guidance.get("publication_policy") == {
+        "version": "service-v1",
+        "minimum_candidate_score": 10,
+        "limit": 1,
+        "single_host_detection_enabled": False,
+        "target_ip": None,
+    }
+    # Wrong selection or no validated snapshot cannot explain a historical miss.
+    job["candidate_selection"]["limit"] = 2
+    damaged = build_detection_guidance(job, identifier, retained_candidates=rows)
+    assert damaged["actual_publication"]["status"] == "UNKNOWN"
+    assert damaged.get("publication_policy") is None
+
+
 def test_latest_c2_label_only_exposes_this_ips_saved_result_not_the_trace() -> None:
     job, rows = _service(limit=2)
     repo = MemoryRepository()

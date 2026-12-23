@@ -9,15 +9,17 @@ from typing import Annotated, Any, Protocol
 
 from c2hunter_analysis.c2_input import select_target_records
 from c2hunter_analysis.pcap import PcapParseError, find_pcap_record
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 
 from . import repository_domain_ports as domain
 from . import repository_ports as ports
 from .api_errors import ApiError
-from .api_pagination import _page
 from .config import Settings
+from .development_feedback import Reviewer, review_author, review_page, reviewed_label
 from .flow_review import filter_flows, flow_id, flow_page, label_snapshot, payload_ascii
 from .schemas import FlowLabelCreate
+
+_UNATTRIBUTED = Reviewer()
 
 
 class FlowOperations(
@@ -30,9 +32,12 @@ class FlowOperations(
 ): ...
 
 
-def _check_signature_conflict(repo: ports.FlowLabelStore, selected: dict[str, Any]) -> None:
+def _latest_signature_decisions(repo: ports.FlowLabelStore) -> list[dict[str, Any]]:
     latest: dict[tuple[str, str], dict[str, Any]] = {}
     for stored_label in repo.list_flow_labels():
+        # An abstention retires detection guidance but cannot reverse a benign hold.
+        if stored_label.get("verdict") == "UNKNOWN":
+            continue
         key = (
             str(stored_label["job_id"]),
             str(stored_label["flow_id"]),
@@ -41,10 +46,14 @@ def _check_signature_conflict(repo: ports.FlowLabelStore, selected: dict[str, An
             latest.get(key, {}).get("created_at", "")
         ):
             latest[key] = stored_label
+    return list(latest.values())
+
+
+def _check_signature_conflict(repo: ports.FlowLabelStore, selected: dict[str, Any]) -> None:
     conflict = next(
         (
             label
-            for label in latest.values()
+            for label in _latest_signature_decisions(repo)
             if label.get("verdict") == "BENIGN"
             and label.get("flow_snapshot", {}).get("payload_hash") == selected.get("payload_hash")
         ),
@@ -200,14 +209,18 @@ def job_flows_router(
         job_id: str,
         page: int = Query(1, ge=1),
         page_size: int = Query(50, ge=1, le=200),
+        development_only: bool = False,
     ) -> dict[str, Any]:
         if repo.get_job_summary(job_id) is None:
             raise ApiError(404, "JOB_NOT_FOUND", "분석 작업을 찾을 수 없습니다")
-        labels = repo.list_flow_labels(job_id)
-        return _page(labels, page, page_size)
+        return review_page(repo.list_flow_labels(job_id), job_id, page, page_size, development_only)
 
     @app.post("/api/v1/analysis-jobs/{job_id}/flow-labels", status_code=201)
-    def create_flow_label(job_id: str, payload: FlowLabelCreate) -> dict[str, Any]:
+    def create_flow_label(
+        job_id: str,
+        payload: FlowLabelCreate,
+        reviewer: Annotated[Reviewer, Depends(review_author)] = _UNATTRIBUTED,
+    ) -> dict[str, Any]:
         job = repo.get_job(job_id)
         if job is None:
             raise ApiError(404, "JOB_NOT_FOUND", "분석 작업을 찾을 수 없습니다")
@@ -230,19 +243,20 @@ def job_flows_router(
         if payload.create_signature:
             _check_signature_conflict(repo, selected)
         now = timestamp()
-        label = repo.save_flow_label(
-            {
-                "id": str(uuid.uuid4()),
-                "job_id": job_id,
-                "flow_id": payload.flow_id,
-                "verdict": payload.verdict,
-                "confidence": payload.confidence,
-                "note": payload.note,
-                "flow_snapshot": label_snapshot(selected),
-                "created_by": "analyst",
-                "created_at": now,
-            }
-        )
+        record = {
+            "id": str(uuid.uuid4()),
+            "job_id": job_id,
+            "flow_id": payload.flow_id,
+            "verdict": payload.verdict,
+            "confidence": payload.confidence,
+            "note": payload.note,
+            "flow_snapshot": label_snapshot(selected),
+            "dataset_id": job.get("dataset_id"),
+            "created_by": reviewer.subject,
+            "review_source": reviewer.source,
+            "created_at": now,
+        }
+        label = repo.save_flow_label(reviewed_label(record, payload, job))
         signature = None
         if payload.create_signature:
             feature_fields = (
@@ -270,7 +284,7 @@ def job_flows_router(
                 "length_tolerance_ratio": 0.15,
                 "entropy_tolerance": 0.75,
                 "simhash_max_distance": 8,
-                "created_by": "analyst",
+                "created_by": reviewer.subject,
                 "created_at": now,
                 "updated_at": now,
                 **{

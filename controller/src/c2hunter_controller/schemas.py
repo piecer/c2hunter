@@ -2354,12 +2354,26 @@ class DetectorWeightPresetUpdate(BaseModel):
 class FlowLabelCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     flow_id: str = Field(pattern=r"^[0-9a-f]{24}$")
-    verdict: str = Field(pattern=r"^(C2|BENIGN)$")
+    verdict: str = Field(pattern=r"^(C2|BENIGN|UNKNOWN)$")
+    development_review: Literal["OFF", "LABEL", "LABEL_AND_SIGNATURE"] = "OFF"
     confidence: str = Field(pattern=r"^(CONFIRMED|HIGH|MEDIUM)$")
     note: str = Field(min_length=1, max_length=5000)
     create_signature: bool = False
     signature_name: str | None = Field(default=None, min_length=1, max_length=200)
     signature_description: str = Field(default="", max_length=2000)
+
+    @model_validator(mode="after")
+    def validate_development_approval(self) -> FlowLabelCreate:
+        if not self.note.strip():
+            raise ValueError("include the evidence for this review")
+        if self.development_review != "OFF":
+            if self.confidence != "CONFIRMED" or self.verdict == "UNKNOWN":
+                raise ValueError("development samples need a confirmed human decision")
+            if self.create_signature:
+                raise ValueError("development samples never activate a signature")
+            if self.development_review == "LABEL_AND_SIGNATURE" and self.verdict != "C2":
+                raise ValueError("only confirmed C2 evidence can include a signature")
+        return self
 
     @model_validator(mode="after")
     def signature_requires_c2_verdict(self) -> FlowLabelCreate:

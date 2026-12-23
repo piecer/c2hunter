@@ -1,4 +1,5 @@
 import { formatValue, humanize } from './viewFormatting';
+import type { ReportLanguage } from './reportLanguageContext';
 import { singleHostEvidenceWarningLabels } from './singleHostEvidenceWarningLabels';
 
 export const detectorDefinitions = [
@@ -69,9 +70,11 @@ export const metricLabel = (name: string) => metricLabels[name] ?? humanize(name
 
 export const evidenceWarningLabel = (warning: string) => Object.hasOwn(singleHostEvidenceWarningLabels, warning) ? singleHostEvidenceWarningLabels[warning].join(' / ') : warning;
 
-export const adjustmentLabel = (value: unknown) => {
-  const kind = String(value ?? '');
-  return kind.startsWith('DETECTOR_WEIGHT_') ? `${evidenceLabel(kind.replace('DETECTOR_WEIGHT_', ''))} 가중치` : adjustmentLabels[kind] ?? '점수 조정';
+export const adjustmentLabel = (kind: unknown, language: ReportLanguage = 'ko') => {
+  if (typeof kind !== 'string' || !kind.trim()) return language === 'ko' ? '점수 조정' : 'Score adjustment';
+  if (language === 'en') return kind === 'CDN_CLOUD' ? 'CDN / Cloud' : humanize(kind.toLowerCase());
+  if (kind.startsWith('DETECTOR_WEIGHT_')) return `${evidenceLabel(kind.replace('DETECTOR_WEIGHT_', ''))} 가중치`;
+  return Object.hasOwn(adjustmentLabels, kind) ? adjustmentLabels[kind] : '점수 조정';
 };
 
 export const localizedMetricValue = (value: unknown) => {

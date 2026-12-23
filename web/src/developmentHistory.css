@@ -1,0 +1,6 @@
+.development-approval, .development-history { min-width: 0; overflow-wrap: anywhere; margin-block: .75rem; }
+.development-approval select { width: 100%; min-width: 0; max-width: 100%; }
+.development-history ol { padding-inline-start: 1.5rem; }
+.development-history li { border-top: 1px solid var(--border); padding: .6rem .25rem; }
+.development-history code { white-space: normal; overflow-wrap: anywhere; }
+.development-history li p { white-space: pre-wrap; }

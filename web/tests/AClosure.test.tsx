@@ -71,6 +71,25 @@ it.each([200, 204, 503])('gives each deferred write an independent response body
   }
 });
 
+it('records an explicit unknown with its evidence and never requests a signature or a rescore', async () => {
+  const { requests, user, release } = setup();
+  await user.click(await screen.findByRole('button', { name: 'Flow review' }));
+  await user.click(await screen.findByRole('button', { name: 'Inspect flow flow-a' }));
+  await user.click(screen.getByRole('button', { name: 'Mark unknown flow-a' }));
+  expect(screen.queryByText('Create payload signature')).not.toBeInTheDocument();
+  const note = screen.getByLabelText('Analyst note');
+  await user.type(note, '   ');
+  expect(screen.getByRole('button', { name: 'Save UNKNOWN label' })).toBeDisabled();
+  await user.type(note, 'Only one observation');
+  await user.click(screen.getByRole('button', { name: 'Save UNKNOWN label' }));
+  await waitFor(() => expect(requests.filter(r => r.method === 'POST')).toHaveLength(1));
+  const body = requests.find(r => r.method === 'POST')?.body;
+  expect(body).toEqual({ flow_id: 'flow-a', verdict: 'UNKNOWN', confidence: 'HIGH', note: '   Only one observation', create_signature: false, signature_description: '' });
+  await act(async () => release(Response.json({ label: { ...body as object, id: 'unknown', job_id: 'job-a', created_at: '2026-11-16T00:00:00Z' } })));
+  expect(await screen.findByText('UNKNOWN label saved.')).toBeVisible();
+  expect(requests.filter(r => r.path.includes('detection-guidance'))).toHaveLength(0);
+});
+
 async function draft(user: ReturnType<typeof userEvent.setup>) {
   await user.click(await screen.findByRole('button', { name: 'Flow review' }));
   await user.click(await screen.findByRole('button', { name: 'Inspect flow flow-a' }));

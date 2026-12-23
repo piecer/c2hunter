@@ -1,0 +1,39 @@
+.c2-comparison {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.c2-comparison p { margin-block: .65rem; }
+.c2-comparison .row-actions { flex-wrap: wrap; }
+.c2-comparison button, .c2-comparison a, .c2-comparison code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.c2-comparison .c2-comparison-table {
+  min-width: 0;
+  max-width: 100%;
+  margin-block: .75rem;
+  overflow-x: auto;
+}
+.c2-comparison-table:focus-visible { outline: 3px solid var(--accent); }
+.c2-comparison-table table {
+  width: 100%;
+  min-width: 17rem;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+.c2-comparison-table :is(th, td) {
+  padding: .4rem .5rem;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--border);
+}
+.c2-comparison-table th:first-child { width: 36%; }
+.c2-comparison-table th[scope="row"] { text-transform: none; letter-spacing: normal; }
+@media (max-width: 480px) {
+  .c2-comparison-table :is(th, td) { padding-inline: .25rem; }
+  .c2-comparison-table th { letter-spacing: normal; }
+}
