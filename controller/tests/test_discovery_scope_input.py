@@ -618,7 +618,8 @@ def test_inline_selection_uses_raw_counts_but_reviews_published_rows(
         assert _acquire(repo, key) == saved
 
 
-@pytest.fixture(scope="module", params=["legacy", "service-v1"])
+# Module-scoped parameters regroup tests by policy after CI records collection order.
+@pytest.fixture(params=["legacy", "service-v1"])
 def selected_cuts(request: pytest.FixtureRequest) -> dict[str, historical_read._Acquired]:
     rows = [
         _row(f"203.0.113.{i}", destination_port=port, domain=f"lab{i}.test", packet_count=count)
@@ -873,7 +874,8 @@ def test_real_worker_cut_and_selected_descendants_use_their_own_parts(
             review_scope(subset)
 
 
-@pytest.fixture(scope="module", params=["legacy", "service-v1"])
+# Keep policy parameters function-scoped here for the same shard ordering guarantee.
+@pytest.fixture(params=["legacy", "service-v1"])
 def frozen_captures(request: pytest.FixtureRequest) -> dict[str, historical_read._Acquired]:
     from tests import test_live_delivery_http as delivery
 
