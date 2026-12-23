@@ -143,6 +143,18 @@ def _owns_pcap_preparation(
     return expiry > now
 
 
+def _export_descriptors(
+    canonical: dict[str, Any] | None,
+    segments: list[dict[str, Any]],
+    source_id: str,
+    primary_sensor: str,
+) -> list[dict[str, Any]]:
+    if canonical is None:
+        return segments
+    # Match ExportSource.descriptors: nested metadata cannot override the resolved job.
+    return [{**canonical, "id": source_id, "sensor_id": primary_sensor}]
+
+
 def _pcap_export_snapshot(
     repository: Any,
     job_id: str,
@@ -203,11 +215,7 @@ def _pcap_export_snapshot(
         source_job = parent
     source_id = str(source_job["id"])
     sensor_ids = source_job.get("sensor_ids") or ["uploaded"]
-    descriptors = (
-        [{"id": source_id, "sensor_id": str(sensor_ids[0]), **canonical}]
-        if canonical is not None
-        else segments
-    )
+    descriptors = _export_descriptors(canonical, segments, source_id, str(sensor_ids[0]))
     manifest: list[dict[str, Any]] = []
     for order, descriptor in enumerate(descriptors):
         size = descriptor.get("size_bytes")

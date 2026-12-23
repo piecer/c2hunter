@@ -27,9 +27,12 @@ from .pcap_offset_index import (
 from .pcap_posting_index import PostingIndexAvailability, PostingIndexIdentity
 from .pcap_posting_selection import (
     PostingSelectionRepository,
+    _index_owners_match,
     _PostingSelectionPlan,
     _PostingSelectionSourceProof,
     _select_analysis_posting_plan_from_snapshot,
+    _source_matches_manifest,
+    _SourceOwner,
 )
 
 _MAX_I64 = (1 << 63) - 1
@@ -592,6 +595,7 @@ class IndexedSourceIdentityProof:
     source: CaptureSourceVersion
     parent_identity: StructuralIndexIdentity
     posting_identity: PostingIndexIdentity
+    owner: _SourceOwner
 
 
 @dataclass(frozen=True)
@@ -712,16 +716,8 @@ def _fence_indexed_source_proofs(
         source = _current_source(repository, proof.source.source_kind, proof.source.source_id)
         if source is None or _source_identity(source) != _source_identity(proof.source):
             raise IndexedFallback(IndexedFallbackReason.OWNERSHIP_CHANGED)
-        parent = repository.get_structural_index_identity(source)
-        if (
-            parent.availability is not IndexAvailability.READY
-            or parent.identity != proof.parent_identity
-        ):
-            raise IndexedFallback(IndexedFallbackReason.OWNERSHIP_CHANGED)
-        posting = repository.get_posting_index_identity(source, proof.parent_identity)
-        if (
-            posting.availability is not PostingIndexAvailability.READY
-            or posting.identity != proof.posting_identity
+        if not _index_owners_match(
+            repository, source, proof.parent_identity, proof.posting_identity, proof.owner
         ):
             raise IndexedFallback(IndexedFallbackReason.OWNERSHIP_CHANGED)
         _run_checks(check_cancelled, check_deadline)
@@ -764,6 +760,7 @@ def _validate_manifest_proofs(
     manifest: list[Any],
     expected_source_kind: str,
     selection_plan: _PostingSelectionPlan,
+    source_job_id: object,
 ) -> None:
     for source_order, (descriptor_value, proof) in enumerate(
         zip(manifest, selection_plan.source_proofs, strict=True)
@@ -776,11 +773,9 @@ def _validate_manifest_proofs(
         ):
             raise IndexedFallback(IndexedFallbackReason.UNSUPPORTED_SOURCE)
         if (
-            proof.source.source_kind != expected_source_kind
-            or proof.source.source_id != descriptor_value.get("id")
-            or proof.source.source_version_id != descriptor_value.get("version_id")
-            or proof.source.source_size_bytes != descriptor_value.get("size_bytes")
-            or proof.source.source_sha256 != descriptor_value.get("sha256")
+            proof.owner.job_id != source_job_id
+            or proof.owner.sensor_id != descriptor_value.get("sensor_id")
+            or not _source_matches_manifest(proof.source, descriptor_value, expected_source_kind)
         ):
             raise IndexedFallback(IndexedFallbackReason.OWNERSHIP_CHANGED)
 
@@ -816,7 +811,7 @@ def _current_planning_source(
     selection_plan: _PostingSelectionPlan,
     source_order: int,
     descriptor_value: object,
-) -> tuple[Mapping[str, Any], _PostingSelectionSourceProof, CaptureSourceVersion]:
+) -> tuple[_PostingSelectionSourceProof, CaptureSourceVersion]:
     # Revalidate after the cooperative check; do not reuse the admission-time binding.
     if not isinstance(descriptor_value, Mapping) or descriptor_value.get("order") != source_order:
         raise IndexedFallback(IndexedFallbackReason.UNSUPPORTED_SOURCE)
@@ -829,12 +824,11 @@ def _current_planning_source(
     if (
         source is None
         or _source_identity(source) != _source_identity(proof.source)
-        or source.source_version_id != descriptor.get("version_id")
-        or source.source_size_bytes != descriptor.get("size_bytes")
-        or source.source_sha256 != descriptor.get("sha256")
+        or descriptor.get("sensor_id") != proof.owner.sensor_id
+        or not _source_matches_manifest(source, descriptor, proof.source.source_kind)
     ):
         raise IndexedFallback(IndexedFallbackReason.OWNERSHIP_CHANGED)
-    return descriptor, proof, source
+    return proof, source
 
 
 def _verify_index_identities(
@@ -900,7 +894,7 @@ def _plan_indexed_reads(
     )
     for source_order, descriptor_value in enumerate(manifest):
         _run_checks(check_cancelled, check_deadline)
-        descriptor, proof, source = _current_planning_source(
+        proof, source = _current_planning_source(
             repository, selection_plan, source_order, descriptor_value
         )
         parent = _verify_index_identities(repository, source, proof)
@@ -937,7 +931,7 @@ def _plan_indexed_reads(
         ):
             raise IndexedRangeFallback("resource_limit")
         identity_proof = IndexedSourceIdentityProof(
-            source, proof.parent_identity, proof.posting_identity
+            source, proof.parent_identity, proof.posting_identity, proof.owner
         )
         request.planned_sources.append(
             _PlannedIndexedSource(
@@ -945,7 +939,7 @@ def _plan_indexed_reads(
                 parent,
                 located,
                 plan,
-                str(descriptor.get("sensor_id", "")),
+                proof.owner.sensor_id,
                 request.scanned_packets,
                 identity_proof,
             )
@@ -1037,7 +1031,9 @@ def collect_indexed_matches(
     manifest, source_kind = _indexed_manifest(
         source_snapshot, selection_plan, scan_max_bytes, scan_max_packets
     )
-    _validate_manifest_proofs(manifest, source_kind, selection_plan)
+    _validate_manifest_proofs(
+        manifest, source_kind, selection_plan, source_snapshot.get("source_job_id")
+    )
     selected_by_source = _selected_ordinals(manifest, source_kind, selection_plan)
 
     from .pcap_stream import MatchedPacketRecord

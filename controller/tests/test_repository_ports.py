@@ -36,7 +36,7 @@ def test_signature_router_consumes_only_the_four_signature_operations():
 def test_repository_methods_are_implemented_not_just_inherited_stubs(backend):
     contract = operations(Repository)
     actual = operations(backend)
-    assert len(contract) == 164
+    assert len(contract) == 165
     assert not contract.keys() - actual.keys()
     for name, method in contract.items():
         assert actual[name] is not method, name
@@ -134,6 +134,7 @@ EXPECTED = {
         "open_job_capture",
         "get_capture_source_version",
         "get_live_capture_source_version",
+        "get_live_segment_index_metadata",
         "read_capture_range",
         "get_job_capture",
         "save_sensor_pcap",

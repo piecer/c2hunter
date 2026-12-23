@@ -51,11 +51,36 @@ class AnalysisPostingCandidateSet:
     candidates: tuple[PostingPacketCandidate, ...]
 
 
+class _SourceOwner(NamedTuple):
+    job_id: str
+    sensor_id: str
+
+    def matches(
+        self, repository: PostingSelectionRepository, kind: PostingSourceKind, source_id: str
+    ) -> bool:
+        if kind == "PCAP_UPLOAD":
+            if source_id != self.job_id:
+                return False
+            job = repository.get_job_summary(source_id)
+            if job is None or job.get("id") != source_id:
+                return False
+            sensors = job.get("sensor_ids") or ["uploaded"]
+            return isinstance(sensors, list) and self.sensor_id == sensors[0]
+        segment = repository.get_live_segment_index_metadata(source_id)
+        return (
+            segment is not None
+            and segment.get("id") == source_id
+            and segment.get("analysis_job_id") == self.job_id
+            and segment.get("sensor_id") == self.sensor_id
+        )
+
+
 class _PostingSelectionSourceProof(NamedTuple):
     source: CaptureSourceVersion
     parent: StructuralIndexSnapshot
     parent_identity: StructuralIndexIdentity
     posting_identity: PostingIndexIdentity
+    owner: _SourceOwner
 
 
 class _PostingSelectionPlan(NamedTuple):
@@ -79,10 +104,12 @@ class PostingSelectionRepository(Protocol):
 
     def get_live_capture_source_version(self, source_id: str, /) -> CaptureSourceVersion | None: ...
 
+    def get_live_segment_index_metadata(self, source_id: str, /) -> dict[str, Any] | None: ...
+
     def get_structural_index(self, binding: SourceIndexBinding) -> StructuralIndexLookup: ...
 
     def get_structural_index_identity(
-        self, source_version: CaptureSourceVersion
+        self, source_version: CaptureSourceVersion, /
     ) -> StructuralIndexIdentityLookup: ...
 
     def get_posting_index(
@@ -99,15 +126,28 @@ class PostingSelectionRepository(Protocol):
     ) -> PostingIndexIdentityLookup: ...
 
 
+def _matches_manifest_version(source: CaptureSourceVersion, version: object) -> bool:
+    # A content-only admission precedes optional LIVE index publication. Never change
+    # its generation when a provider binding appears. The plan still pins the exact
+    # provider key and version for every subsequent identity check and range read.
+    current = source.source_version_id
+    if version == current:
+        return True
+    if version != f"sha256:{source.source_sha256}":
+        return False
+    namespace, _, value = current.partition(":")
+    return namespace in {"etag", "s3-version"} and value.strip().lower() not in {"", "null"}
+
+
 def _source_matches_manifest(
     source: CaptureSourceVersion,
     descriptor: Mapping[str, Any],
-    source_kind: PostingSourceKind,
+    source_kind: str,
 ) -> bool:
     return bool(
         source.source_kind == source_kind
         and source.source_id == descriptor.get("id")
-        and source.source_version_id == descriptor.get("version_id")
+        and _matches_manifest_version(source, descriptor.get("version_id"))
         and source.source_size_bytes == descriptor.get("size_bytes")
         and source.source_sha256 == descriptor.get("sha256")
     )
@@ -175,6 +215,48 @@ def _source_identity(source: CaptureSourceVersion) -> tuple[object, ...]:
     )
 
 
+def _index_owners_match(
+    repository: PostingSelectionRepository,
+    source: CaptureSourceVersion,
+    parent_identity: StructuralIndexIdentity,
+    posting_identity: PostingIndexIdentity,
+    owner: _SourceOwner,
+) -> bool:
+    parent = repository.get_structural_index_identity(source)
+    if parent.availability is not IndexAvailability.READY or parent.identity != parent_identity:
+        return False
+    posting = repository.get_posting_index_identity(source, parent_identity)
+    return (
+        posting.availability is PostingIndexAvailability.READY
+        and posting.identity == posting_identity
+        and owner.matches(repository, source.source_kind, source.source_id)
+    )
+
+
+def _proof_is_current(
+    repository: PostingSelectionRepository,
+    proof: _PostingSelectionSourceProof,
+    descriptor: Mapping[str, Any],
+    source_kind: PostingSourceKind,
+) -> bool:
+    source_id = proof.source.source_id
+    current = (
+        repository.get_capture_source_version(source_id)
+        if source_kind == "PCAP_UPLOAD"
+        else repository.get_live_capture_source_version(source_id)
+    )
+    if (
+        current is None
+        or _source_identity(current) != _source_identity(proof.source)
+        or not _source_matches_manifest(current, descriptor, source_kind)
+        or proof.owner.sensor_id != descriptor.get("sensor_id")
+    ):
+        return False
+    return _index_owners_match(
+        repository, current, proof.parent_identity, proof.posting_identity, proof.owner
+    )
+
+
 def _select_analysis_posting_plan_from_snapshot(
     repository: PostingSelectionRepository,
     settings: Settings,
@@ -221,14 +303,10 @@ def _select_analysis_posting_plan_from_snapshot(
         return None
     global_result_limit = settings.pcap_posting_index_query_max_result_ordinals
     selected: list[PostingPacketCandidate] = []
-    observed: list[
-        tuple[
-            tuple[object, ...],
-            StructuralIndexSnapshot,
-            StructuralIndexIdentity,
-            PostingIndexIdentity,
-        ]
-    ] = []
+    job_id = snapshot.get("source_job_id")
+    if not isinstance(job_id, str) or not job_id:
+        return None
+    observed: list[_PostingSelectionSourceProof] = []
     for source_order, descriptor_value in enumerate(manifest):
         limits = allocated_limits[source_order]
         if not isinstance(descriptor_value, Mapping):
@@ -238,6 +316,12 @@ def _select_analysis_posting_plan_from_snapshot(
             return None
         source_id = descriptor.get("id")
         if not isinstance(source_id, str) or not source_id:
+            return None
+        sensor_id = descriptor.get("sensor_id")
+        if not isinstance(sensor_id, str) or not sensor_id:
+            return None
+        owner = _SourceOwner(job_id, sensor_id)
+        if not owner.matches(repository, source_kind, source_id):
             return None
         source = (
             repository.get_capture_source_version(source_id)
@@ -260,7 +344,7 @@ def _select_analysis_posting_plan_from_snapshot(
         ordinals = select_posting_candidates(
             posting.generation,
             predicate,
-            sensor_id=str(descriptor.get("sensor_id", "")),
+            sensor_id=owner.sensor_id,
             limits=limits,
         )
         if ordinals is None:
@@ -278,54 +362,24 @@ def _select_analysis_posting_plan_from_snapshot(
         if len(selected) > global_result_limit:
             return None
         observed.append(
-            (
-                _source_identity(source),
+            _PostingSelectionSourceProof(
+                source,
                 parent,
                 structural_index_identity(parent),
                 posting_index_identity(posting),
+                owner,
             )
         )
 
-    final_sources: list[CaptureSourceVersion] = []
-    # Re-read canonical ownership after all bounded queries so replacements or
-    # deletion observed during selection invalidate the whole candidate view.
-    for source_order, identities in enumerate(observed):
-        descriptor = cast(Mapping[str, Any], manifest[source_order])
-        source_identity, _parent, parent_identity, posting_identity = identities
-        source_id = cast(str, source_identity[1])
-        current_source = (
-            repository.get_capture_source_version(source_id)
-            if source_kind == "PCAP_UPLOAD"
-            else repository.get_live_capture_source_version(source_id)
-        )
-        if (
-            current_source is None
-            or _source_identity(current_source) != source_identity
-            or not _source_matches_manifest(current_source, descriptor, source_kind)
-        ):
+    # Recheck the immutable plan after all queries, including exact-empty sources.
+    for descriptor, proof in zip(manifest, observed, strict=True):
+        if not _proof_is_current(repository, proof, descriptor, source_kind):
             return None
-        current_parent = repository.get_structural_index_identity(current_source)
-        if (
-            current_parent.availability is not IndexAvailability.READY
-            or current_parent.identity != parent_identity
-        ):
-            return None
-        current_posting = repository.get_posting_index_identity(current_source, parent_identity)
-        if (
-            current_posting.availability is not PostingIndexAvailability.READY
-            or current_posting.identity != posting_identity
-        ):
-            return None
-        final_sources.append(current_source)
 
     unique = tuple(sorted(set(selected), key=lambda item: (item.source_order, item.packet_index)))
-    proofs = tuple(
-        _PostingSelectionSourceProof(source, identities[1], identities[2], identities[3])
-        for source, identities in zip(final_sources, observed, strict=True)
-    )
     return _PostingSelectionPlan(
         AnalysisPostingCandidateSet(str(snapshot.get("source_generation", "")), unique),
-        proofs,
+        tuple(observed),
     )
 
 

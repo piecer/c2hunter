@@ -517,6 +517,21 @@ class PostgresIndexStorage(PostgresSession, PostgresPostingRows):
             parser_contract_version=int(row[7]),
         )
 
+    @staticmethod
+    def _structural_packets(
+        cursor: Cursor[tuple[Any, ...]], build_id: str
+    ) -> tuple[StructuralPacketEntry, ...]:
+        cursor.execute(
+            "SELECT packet_index,record_offset,data_offset,captured_length,original_length,"
+            "framed_length,section_index,interface_id,interface_ordinal,raw_timestamp_ticks "
+            "FROM pcap_offset_index_packets WHERE build_id=%s ORDER BY packet_index",
+            (build_id,),
+        )
+        # NUMERIC(20,0) ticks arrive as Decimal. Preserve all 64 bits for the JSON digest.
+        return tuple(
+            StructuralPacketEntry(*(int(value) for value in row)) for row in cursor.fetchall()
+        )
+
     @classmethod
     def _load_structural_snapshot(
         cls, cursor: Any, build_id: str
@@ -539,27 +554,7 @@ class PostgresIndexStorage(PostgresSession, PostgresPostingRows):
             (build_id,),
         )
         interfaces = tuple(StructuralInterfaceEntry(*row) for row in cursor.fetchall())
-        cursor.execute(
-            "SELECT packet_index,record_offset,data_offset,captured_length,original_length,"
-            "framed_length,section_index,interface_id,interface_ordinal,raw_timestamp_ticks "
-            "FROM pcap_offset_index_packets WHERE build_id=%s ORDER BY packet_index",
-            (build_id,),
-        )
-        packets = tuple(
-            StructuralPacketEntry(
-                int(row[0]),
-                int(row[1]),
-                int(row[2]),
-                int(row[3]),
-                int(row[4]),
-                int(row[5]),
-                int(row[6]),
-                int(row[7]),
-                int(row[8]),
-                int(row[9]),
-            )
-            for row in cursor.fetchall()
-        )
+        packets = cls._structural_packets(cursor, build_id)
         if generation[10] is None or generation[11] is None:
             raise ValueError("ready structural index counts are missing")
         if int(generation[10]) != len(packets) or int(generation[11]) != len(interfaces):
@@ -656,13 +651,7 @@ class PostgresIndexStorage(PostgresSession, PostgresPostingRows):
             ):
                 self.connection.rollback()
                 return False
-            cursor.execute(
-                "SELECT packet_index,record_offset,data_offset,captured_length,original_length,"
-                "framed_length,section_index,interface_id,interface_ordinal,raw_timestamp_ticks "
-                "FROM pcap_offset_index_packets WHERE build_id=%s ORDER BY packet_index",
-                (build_id,),
-            )
-            packets = tuple(StructuralPacketEntry(*row) for row in cursor.fetchall())
+            packets = self._structural_packets(cursor, build_id)
             snapshot = StructuralIndexSnapshot(
                 build_id,
                 binding,
@@ -905,15 +894,7 @@ class PostgresIndexStorage(PostgresSession, PostgresPostingRows):
             (build_id,),
         )
         count_row = cursor.fetchone()
-        cursor.execute(
-            "SELECT packet_index,record_offset,data_offset,captured_length,original_length,"
-            "framed_length,section_index,interface_id,interface_ordinal,raw_timestamp_ticks "
-            "FROM pcap_offset_index_packets WHERE build_id=%s ORDER BY packet_index",
-            (build_id,),
-        )
-        packets = tuple(
-            StructuralPacketEntry(*(int(value) for value in row)) for row in cursor.fetchall()
-        )
+        packets = self._structural_packets(cursor, build_id)
         snapshot = StructuralIndexSnapshot(
             build_id,
             binding,
