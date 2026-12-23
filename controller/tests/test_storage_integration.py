@@ -28,7 +28,9 @@ from c2hunter_controller.pcap_export_queue import (
 from c2hunter_controller.pcap_export_service import (
     PcapExportDependencies,
     PcapExportExecutor,
+    build_async_job,
 )
+from c2hunter_controller.pcap_export_worker import create_pcap_export_worker
 from c2hunter_controller.pcap_indexed_export import (
     CaptureByteRange,
     CaptureRangeMissing,
@@ -292,9 +294,11 @@ def test_postgres_minio_clickhouse_and_redis_durable_vertical_path() -> None:
         username=os.getenv("C2HUNTER_CLICKHOUSE_USER", "default"),
         password=os.getenv("C2HUNTER_CLICKHOUSE_PASSWORD", ""),
     )
+    # Stay within the table's rolling TTL even after background merges.
+    observed = datetime.now(UTC).replace(microsecond=0)
     record = {
         "sensor_id": suffix,
-        "timestamp": "2026-07-20T00:00:00+00:00",
+        "timestamp": observed.isoformat(),
         "source_ip": "10.0.0.1",
         "destination_ip": "203.0.113.1",
         "protocol": "TCP",
@@ -304,13 +308,7 @@ def test_postgres_minio_clickhouse_and_redis_durable_vertical_path() -> None:
     }
     assert flow_store.ingest_batch(suffix, "batch-1", [record]) == (True, 1)
     assert flow_store.ingest_batch(suffix, "batch-1", [record]) == (False, 1)
-    from datetime import datetime
-
-    snapshot = flow_store.snapshot(
-        [suffix],
-        datetime.fromisoformat("2026-07-20T00:00:00+00:00"),
-        datetime.fromisoformat("2026-07-20T00:01:00+00:00"),
-    )
+    snapshot = flow_store.snapshot([suffix], observed, observed + timedelta(minutes=1))
     assert snapshot.records == (record,)
 
     jobs_key = f"c2hunter:test:{suffix}:jobs"
@@ -656,13 +654,22 @@ def test_real_postgres_minio_live_segment_index_lease_recovery_publication_and_j
 
         admission = repository.admit_live_segment_index(segment_id, capacity=1, max_attempts=3)
         assert admission.value == "QUEUED"
-        first_now = datetime.now(UTC) + timedelta(seconds=1)
-        abandoned = repository.claim_live_segment_index(now=first_now, lease_seconds=1)
+        abandoned = repository.claim_live_segment_index(lease_seconds=120)
         assert abandoned is not None and abandoned.attempt == 1 and abandoned.lease_token
-        assert repository.recover_live_segment_indexes(now=first_now + timedelta(seconds=2)) == 1
-        claimed = repository.claim_live_segment_index(
-            now=first_now + timedelta(seconds=2), lease_seconds=120
-        )
+        assert abandoned.spec.source_id == segment_id
+        # PostgreSQL owns the lease clock. Expire only this attempt, not unrelated jobs.
+        assert repository.recover_live_segment_indexes() == 0
+        with repository.connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE pcap_offset_index_jobs SET lease_expires_at=clock_timestamp()-"
+                "interval '1 second' WHERE source_kind='LIVE_SEGMENT' AND source_id=%s "
+                "AND status='RUNNING' AND attempt=%s AND lease_token=%s",
+                (segment_id, abandoned.attempt, abandoned.lease_token),
+            )
+            assert cursor.rowcount == 1
+        repository.connection.commit()
+        assert repository.recover_live_segment_indexes() == 1
+        claimed = repository.claim_live_segment_index(lease_seconds=120)
         assert claimed is not None and claimed.attempt == 2 and claimed.lease_token
         assert claimed.lease_token != abandoned.lease_token
 
@@ -1035,35 +1042,31 @@ def test_real_stage11_postgres_minio_posting_lifecycle_is_fenced_and_cascading()
 
         executor = ThreadPoolExecutor(max_workers=1)
         publication = None
-        source_lock_acquired = False
-        try:
-            with first.connection.cursor() as cursor:
-                cursor.execute(
-                    "SELECT source_id FROM pcap_capture_source_versions "
-                    "WHERE source_kind=%s AND source_id=%s FOR UPDATE",
-                    (upload_source.source_kind, upload_source.source_id),
-                )
-                assert cursor.fetchone() == (upload_id,)
-            source_lock_acquired = True
-            assert source_lock_acquired
+        lock_sources = first._lock_posting_lifecycle_for_sources
+
+        def publish_after_lock(cursor: Any, kind: str, ids: list[str]) -> None:
+            nonlocal publication
+            assert kind == "PCAP_UPLOAD" and ids == [upload_id] and publication is None
+            lock_sources(cursor, kind, ids)
             publication = executor.submit(publish_while_deleting)
             assert publication_started.wait(timeout=5)
             deadline = time.monotonic() + 5
-            blocked_on_lock = False
             while time.monotonic() < deadline:
-                with first.connection.cursor() as cursor:
-                    cursor.execute(
-                        "SELECT wait_event_type FROM pg_stat_activity WHERE pid=%s",
-                        (second_backend_pid,),
-                    )
-                    activity = cursor.fetchone()
-                if activity == ("Lock",):
-                    blocked_on_lock = True
-                    break
+                cursor.execute(
+                    "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))", (second_backend_pid,)
+                )
+                if cursor.fetchone() == (True,):
+                    return
                 time.sleep(0.02)
-            assert blocked_on_lock, "publication never blocked behind the canonical source lock"
-            assert first.delete_retained_source(upload_id)
+            pytest.fail("publication never blocked behind the deleting transaction")
+
+        try:
+            # Deletion must start idle and acquire its own real source locks.
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(first, "_lock_posting_lifecycle_for_sources", publish_after_lock)
+                assert first.delete_retained_source(upload_id)
             created_upload = False
+            assert publication is not None
             assert publication.result(timeout=10) is False
         finally:
             _release_and_drain_publication_probe(
@@ -1209,6 +1212,21 @@ def test_real_stage12_postgres_minio_immutable_upload_and_live_exact_ranges() ->
             require_open_job=True,
         )
         assert status == "OK" and segment is not None
+        # The source version becomes authoritative only at structural publication.
+        assert repository.get_live_capture_source_version(segment_id) is None
+        admission = repository.admit_live_segment_index(segment_id, capacity=1, max_attempts=3)
+        assert admission.value == "QUEUED"
+        claim = repository.claim_live_segment_index(lease_seconds=120)
+        assert claim and claim.spec.source_id == segment_id and claim.lease_token
+        assert build_live_segment_index(
+            repository,
+            segment_id,
+            max_packets=10,
+            max_interfaces=4,
+            batch_size=2,
+            attempt=claim.attempt,
+            lease_token=claim.lease_token,
+        )
         live = repository.get_live_capture_source_version(segment_id)
         assert live is not None
         assert live.object_key.startswith(f"sensor-pcaps/{sensor_id}/{segment_id}/")
@@ -1295,9 +1313,9 @@ def test_real_stage12_postgres_minio_active_factory_executor_parity_and_fallback
         claim = repository.claim_posting_index(lease_seconds=120)
         assert claim is not None and claim.lease_token
         source = (
-            repository.get_capture_source_version(claim.source_id)
-            if claim.source_kind == "PCAP_UPLOAD"
-            else repository.get_live_capture_source_version(claim.source_id)
+            repository.get_capture_source_version(claim.spec.source_id)
+            if claim.spec.source_kind == "PCAP_UPLOAD"
+            else repository.get_live_capture_source_version(claim.spec.source_id)
         )
         assert source is not None
         binding = SourceIndexBinding(
@@ -1355,6 +1373,27 @@ def test_real_stage12_postgres_minio_active_factory_executor_parity_and_fallback
         pcap_export_scan_max_bytes=1 << 20,
         pcap_export_scan_max_packets=1_000,
     )
+
+    def observe_sparse_reads(guard: pytest.MonkeyPatch) -> list[tuple[str, int, int]]:
+        read = repository.read_capture_range
+        ranges: list[tuple[str, int, int]] = []
+
+        def reject_full(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("successful indexed path performed a full source read")
+
+        def bounded(source: Any, byte_range: CaptureByteRange) -> bytes:
+            assert byte_range.offset >= 0 and 0 < byte_range.length < source.source_size_bytes
+            content = read(source, byte_range)
+            assert len(content) == byte_range.length
+            ranges.append((source.source_id, byte_range.offset, byte_range.length))
+            return content
+
+        for name in ("open_job_capture", "open_sensor_pcap", "get_job_capture", "get_sensor_pcap"):
+            guard.setattr(repository, name, reject_full)
+        guard.setattr(blob, "get", reject_full)
+        guard.setattr(blob, "open", reject_full)
+        guard.setattr(repository, "read_capture_range", bounded)
+        return ranges
 
     def active_settings(max_gap: int = 1) -> Settings:
         return Settings(
@@ -1463,6 +1502,22 @@ def test_real_stage12_postgres_minio_active_factory_executor_parity_and_fallback
             )
             assert status == "OK" and stored is not None
             source_keys.add(str(stored["object_key"]))
+        repository.save_job_metadata({**live_job, "status": "COMPLETED"})
+        # A derived index may appear before admission or while an export is queued.
+        request = {"job_id": live_job_id, "include_filters": [{"source_port": 40_000}]}
+        admitted = repository.snapshot_pcap_export_source(live_job_id, request, {})
+        assert admitted is not None and len(admitted["source_manifest"]) == 2
+        pending = build_async_job(
+            settings=base_settings,
+            principal_scope=suffix,
+            requested_job_id=live_job_id,
+            snapshot=admitted,
+            candidate_id=None,
+            idempotency_key=suffix,
+        )
+        export_ids.append(pending["id"])
+        for segment_id in segments:
+            assert repository.get_live_capture_source_version(segment_id) is None
             assert (
                 repository.admit_live_segment_index(segment_id, capacity=8, max_attempts=3).value
                 == "QUEUED"
@@ -1481,9 +1536,28 @@ def test_real_stage12_postgres_minio_active_factory_executor_parity_and_fallback
                 posting_queue_capacity=8,
                 posting_max_attempts=3,
             )
-        repository.save_job_metadata({**live_job, "status": "COMPLETED"})
+            assert repository.get_live_capture_source_version(segment_id) is not None
+            assert repository.snapshot_pcap_export_source(live_job_id, request, {}) == admitted
+            if segment_id == segments[0]:
+                _, created = repository.enqueue_pcap_export_job(
+                    pending, capacity=8, per_principal_limit=1
+                )
+                assert created
+        assert repository.validate_pcap_export_admission(pending)
         for _ in range(3):
             publish_next()
+
+        with monkeypatch.context() as guard:
+            worker_ranges = observe_sparse_reads(guard)
+            assert create_pcap_export_worker(repository, active_settings()).run_once()
+        assert [source_id for source_id, _, _ in worker_ranges] == [
+            entry["id"] for entry in admitted["source_manifest"]
+        ]
+        completed = repository.get_pcap_export_job(pending["id"])
+        assert completed and completed["status"] == "COMPLETED"
+        assert completed["source_generation"] == admitted["source_generation"]
+        stored_export = repository.get_export(pending["id"])
+        assert stored_export and stored_export[0]["exported_packet_count"] == 2
 
         for name, filters, gap in (
             ("sparse", [{"source_port": 40_000}, {"source_port": 40_005}], 1),
@@ -1494,55 +1568,24 @@ def test_real_stage12_postgres_minio_active_factory_executor_parity_and_fallback
                 live_job_id, payload.model_dump(mode="json", exclude_none=True), {}
             )
             assert snapshot is not None and len(snapshot["source_manifest"]) == 2
+            assert snapshot["source_manifest"] == admitted["source_manifest"]
             sequential, sequential_bytes = execute(
                 payload, snapshot, f"stage12-{name}-sequential-{suffix}", active=False
             )
-            forbidden = (
-                "open_job_capture",
-                "open_sensor_pcap",
-                "get_job_capture",
-                "get_sensor_pcap",
-            )
-            originals = {item: getattr(repository, item) for item in forbidden}
-            original_get, original_open = blob.get, blob.open
-            original_range = repository.read_capture_range
-            ranges: list[tuple[str, int, int]] = []
-
-            def reject_full(*_args: Any, **_kwargs: Any) -> Any:
-                raise AssertionError("successful indexed path performed a full source read")
-
-            def bounded(
-                source: Any,
-                byte_range: CaptureByteRange,
-                _ranges: list[tuple[str, int, int]] = ranges,
-                _read: Callable[[Any, CaptureByteRange], bytes] = original_range,
-            ) -> bytes:
-                assert byte_range.offset >= 0 and 0 < byte_range.length < source.source_size_bytes
-                _ranges.append((source.source_id, byte_range.offset, byte_range.length))
-                return _read(source, byte_range)
-
-            for item in forbidden:
-                monkeypatch.setattr(repository, item, reject_full)
-            monkeypatch.setattr(blob, "get", reject_full)
-            monkeypatch.setattr(blob, "open", reject_full)
-            monkeypatch.setattr(repository, "read_capture_range", bounded)
             settings = active_settings(gap)
             indexed_export_id = f"stage12-{name}-indexed-{suffix}"
             export_ids.append(indexed_export_id)
-            indexed = PcapExportExecutor(
-                repository,
-                settings,
-                PcapExportDependencies(
-                    indexed_match_factory=create_indexed_match_factory_from_settings(
-                        repository, settings
-                    )
-                ),
-            ).execute(payload, {}, export_id=indexed_export_id, source_snapshot=snapshot)
-            for item, original in originals.items():
-                monkeypatch.setattr(repository, item, original)
-            monkeypatch.setattr(blob, "get", original_get)
-            monkeypatch.setattr(blob, "open", original_open)
-            monkeypatch.setattr(repository, "read_capture_range", original_range)
+            with monkeypatch.context() as guard:
+                ranges = observe_sparse_reads(guard)
+                indexed = PcapExportExecutor(
+                    repository,
+                    settings,
+                    PcapExportDependencies(
+                        indexed_match_factory=create_indexed_match_factory_from_settings(
+                            repository, settings
+                        )
+                    ),
+                ).execute(payload, {}, export_id=indexed_export_id, source_snapshot=snapshot)
             stored_indexed = repository.get_export(indexed_export_id)
             assert stored_indexed is not None
             metadata, indexed_bytes = stored_indexed
@@ -1600,6 +1643,7 @@ def test_real_stage12_postgres_minio_active_factory_executor_parity_and_fallback
             upload_id, upload_payload.model_dump(mode="json", exclude_none=True), {}
         )
         assert stale is not None
+        assert stale["source_manifest"][0]["version_id"] == f"sha256:{upload_source.source_sha256}"
         repository.save_job_capture(upload_id, upload_capture)
         replacement = repository.get_capture_source_version(upload_id)
         assert replacement is not None and replacement.object_key not in source_keys
@@ -1610,7 +1654,7 @@ def test_real_stage12_postgres_minio_active_factory_executor_parity_and_fallback
         fresh = repository.snapshot_pcap_export_source(
             upload_id, upload_payload.model_dump(mode="json", exclude_none=True), {}
         )
-        assert fresh is not None
+        assert fresh == stale
         sequential, sequential_bytes = execute(
             upload_payload, fresh, f"stage12-replaced-sequential-{suffix}", active=False
         )

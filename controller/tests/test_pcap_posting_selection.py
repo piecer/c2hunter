@@ -92,13 +92,15 @@ class _VersionedCapture(io.BytesIO):
         self.version_id = version_id
 
 
-def _indexed_source(source_kind: str, source_id: str, capture: bytes) -> _IndexedSource:
+def _indexed_source(
+    source_kind: str, source_id: str, capture: bytes, *, provider_version: str | None = None
+) -> _IndexedSource:
     digest = hashlib.sha256(capture).hexdigest()
     version = CaptureSourceVersion(
         source_kind,
         source_id,
         f"objects/{source_id}.pcap",
-        f"version:{source_id}",
+        provider_version or f"version:{source_id}",
         len(capture),
         digest,
     )
@@ -135,6 +137,17 @@ class _FacadeRepository:
         self.jobs = {str(job["id"]): job}
         self.sources = {item.version.source_id: item for item, _sensor in sources}
         self.sensors = {item.version.source_id: sensor for item, sensor in sources}
+        self.segment_metadata = {
+            item.version.source_id: {
+                "analysis_job_id": job["id"],
+                "id": item.version.source_id,
+                "sensor_id": sensor,
+                "size_bytes": item.version.source_size_bytes,
+                "sha256": item.version.source_sha256,
+            }
+            for item, sensor in sources
+            if item.version.source_kind == "LIVE_SEGMENT"
+        }
         self.candidates: dict[str, tuple[str, dict[str, Any]]] = {}
         self.snapshot_calls: list[tuple[str, dict[str, Any], dict[str, int]]] = []
         self.source_lookup_calls = 0
@@ -164,6 +177,9 @@ class _FacadeRepository:
             ),
             "source_manifest": manifest,
         }
+
+    def get_live_segment_index_metadata(self, source_id: str) -> dict[str, Any] | None:
+        return self.segment_metadata.get(source_id)
 
     def get_job_summary(self, job_id: str) -> dict[str, Any] | None:
         return self.jobs.get(job_id)
@@ -575,6 +591,7 @@ def test_historical_and_reanalysis_depth_two_use_retained_ancestor_without_child
     for mode in ("HISTORICAL", "REANALYSIS"):
         requested = {**_job(f"child-{mode}"), "mode": mode, "parent_job_id": "middle"}
         repository = _FacadeRepository(requested, [(source, "uploaded")])
+        repository.jobs["ancestor"] = _job("ancestor")
         repository.snapshot.update(
             {
                 "source_job_id": "ancestor",
@@ -720,6 +737,64 @@ def test_missing_stale_corrupt_and_unsupported_structural_or_posting_fall_back_w
         )
         is None
     )
+
+
+@pytest.mark.parametrize("field", ["id", "sensor_id"])
+def test_upload_plan_requires_resolved_owner_before_index_lookup(field: str) -> None:
+    capture = _capture(_udp_packet("10.0.0.1", "203.0.113.8", 50_000, 443))
+    job = {**_job(), "sensor_ids": ["primary", "secondary"]}
+    source = _indexed_source("PCAP_UPLOAD", "upload", capture, provider_version="etag:abc")
+    repository = _FacadeRepository(job, [(source, "primary")])
+    repository.sources["secondary"] = _indexed_source(
+        "PCAP_UPLOAD", "secondary", capture, provider_version="etag:abc"
+    )
+    descriptor = repository.snapshot["source_manifest"][0]
+    assert isinstance(descriptor, dict)
+    descriptor["version_id"] = f"sha256:{source.version.source_sha256}"
+    descriptor[field] = "secondary"
+    result = select_analysis_posting_candidates(
+        repository, Settings(environment="test"), job_id="upload", canonical_request={}
+    )
+    assert result is None
+    assert repository.source_lookup_calls == 0
+    assert not repository.structural_lookup_calls
+
+
+@pytest.mark.parametrize("kind", ["PCAP_UPLOAD", "LIVE_SEGMENT"])
+@pytest.mark.parametrize("provider", ["etag:abc", "s3-version:abc", "etag:", "s3-version:null"])
+def test_digest_manifest_keeps_provider_binding_separate(kind: str, provider: str) -> None:
+    source = _indexed_source(
+        kind,
+        "upload",
+        _capture(_udp_packet("10.0.0.1", "203.0.113.8", 50_000, 443)),
+        provider_version=provider,
+    )
+    job = _job()
+    if kind == "LIVE_SEGMENT":
+        job["mode"] = "LIVE"
+    repository = _FacadeRepository(job, [(source, "uploaded")])
+    descriptor = repository.snapshot["source_manifest"][0]
+    assert isinstance(descriptor, dict)
+    for identity in ("etag:other", "s3-version:other", "sha256:" + "0" * 64):
+        descriptor["version_id"] = identity
+        assert (
+            select_analysis_posting_candidates(
+                repository, Settings(environment="test"), job_id="upload", canonical_request={}
+            )
+            is None
+        )
+    identity = f"sha256:{source.version.source_sha256}"
+    descriptor["version_id"] = identity
+    result = select_analysis_posting_candidates(
+        repository, Settings(environment="test"), job_id="upload", canonical_request={}
+    )
+    assert descriptor["version_id"] == identity
+    if provider in {"etag:abc", "s3-version:abc"}:
+        assert result is not None and len(result.candidates) == 1
+        assert result.source_generation == repository.snapshot["source_generation"]
+        assert repository.structural_lookup_calls[0].source_version_id == provider
+    else:
+        assert result is None
 
 
 @pytest.mark.parametrize("field", ["version_id", "size_bytes", "sha256"])

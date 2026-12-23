@@ -6,6 +6,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -98,6 +99,10 @@ class RecordingCursor:
                 return self.connection.ready_generation_row
             if "state='STAGING' FOR UPDATE" in query:
                 return ("build-1",)
+            if "state='STAGING'" in query and "FROM pcap_offset_index_generations" in query:
+                return self.connection.staging_generation_row
+            if query.startswith("SELECT COUNT(*) FROM pcap_offset_index_packets"):
+                return (len(self.connection.packets),)
             if "COALESCE(MAX(packet_index)+1,0)" in query:
                 return (self.connection.next_packet_index,)
         return None
@@ -126,6 +131,7 @@ class RecordingConnection(_TransactionState):
         self.job_data: dict[str, Any] | None = None
         self.source_version_row: tuple[Any, ...] | None = None
         self.owner_build_id: str | None = None
+        self.staging_generation_row: tuple[Any, ...] | None = None
         self.ready_generation_row: tuple[Any, ...] | None = None
         self.structural_identity_row: tuple[Any, ...] | None = None
         self.interfaces: list[tuple[Any, ...]] = []
@@ -803,6 +809,38 @@ def test_postgres_staging_locks_generation_then_appends_two_contiguous_batches()
         assert "FOR UPDATE" not in queries[offset + 1]
     assert connection.next_packet_index == 2
     assert connection.commits == 2
+
+
+@pytest.mark.parametrize("ticks", [1_700_000_000_000_123, (1 << 64) - 1])
+def test_postgres_upload_publishes_exact_numeric_timestamp_ticks(ticks: int) -> None:
+    binding = _binding()
+    interface = StructuralInterfaceEntry(0, 0, 0, 1, 65_535, 1, 1_000_000, 0)
+    packet = StructuralPacketEntry(0, 24, 40, 3, 3, 19, 0, 0, 0, ticks)
+    connection = RecordingConnection()
+    connection.job_data = _job(binding)
+    connection.source_version_row = _source_version_row(binding)
+    connection.staging_generation_row = (
+        binding.source_kind,
+        binding.source_id,
+        binding.source_version_id,
+        binding.source_size_bytes,
+        binding.source_sha256,
+        binding.capture_format,
+        binding.schema_version,
+        binding.parser_contract_version,
+        datetime(2026, 8, 25, tzinfo=UTC),
+    )
+    # psycopg decodes the NUMERIC(20,0) column as Decimal, not int.
+    connection.packets = [(0, 24, 40, 3, 3, 19, 0, 0, 0, Decimal(ticks))]
+    repository = _repository(connection)
+    assert repository.publish_structural_index("build-1", binding, (interface,), 1)
+    expected = structural_index_digest(binding, (interface,), (packet,))
+    assert [
+        params
+        for sql, params in connection.calls
+        if sql.startswith("UPDATE pcap_offset_index_generations SET state='READY'")
+    ] == [(1, 1, expected, "build-1")]
+    assert connection.commits == 1
 
 
 def test_postgres_publication_revalidates_durable_version_before_replacing_owner() -> None:

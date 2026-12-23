@@ -227,6 +227,93 @@ def _collect_live_case(
     )
 
 
+@pytest.mark.parametrize("field", ["sensor_id", "analysis_job_id"])
+@pytest.mark.parametrize("when", ["selection", "before", "during"])
+def test_live_owner_drift_with_same_physical_binding(
+    monkeypatch: pytest.MonkeyPatch, field: str, when: str
+) -> None:
+    packet = _raw_ipv4_udp_packet(b"aa")
+    repository, plan, job = _live_two_source_case(packet, packet)
+    metadata = repository.segment_metadata["aggregate-first"]
+    if when == "selection":
+        metadata[field] = "changed"
+        assert (
+            _select_analysis_posting_plan_from_snapshot(
+                repository,
+                Settings(environment="test"),
+                requested_job=job,
+                source_snapshot=repository.snapshot,
+                canonical_request={},
+                candidate_id=None,
+            )
+            is None
+        )
+        return
+    read = repository.read_capture_range
+
+    def change_early_owner_on_last_read(source: object, byte_range: object) -> bytes:
+        content = read(source, byte_range)
+        if len(repository.range_calls) == 2:
+            metadata[field] = "changed"
+        return content
+
+    if when == "before":
+        metadata[field] = "changed"
+    monkeypatch.setattr(repository, "read_capture_range", change_early_owner_on_last_read)
+    with pytest.raises(IndexedFallback) as caught:
+        _collect_live_case(repository, plan, job, _limits())
+    assert caught.value.reason is IndexedFallbackReason.OWNERSHIP_CHANGED
+    assert metadata[field] == "changed"
+    assert len(repository.range_calls) == (0 if when == "before" else 2)
+
+
+@pytest.mark.parametrize("field", ["sensor_id", "source_job_id"])
+def test_manifest_owner_cannot_replace_selection_proof(field: str) -> None:
+    packet = _raw_ipv4_udp_packet(b"aa")
+    repository, plan, job = _live_two_source_case(packet, packet)
+    if field == "sensor_id":
+        descriptor = repository.snapshot["source_manifest"][0]
+        assert isinstance(descriptor, dict)
+        descriptor[field] = "changed"
+        repository.segment_metadata["aggregate-first"][field] = "changed"
+    else:
+        repository.snapshot[field] = "changed"
+        for segment in repository.segment_metadata.values():
+            segment["analysis_job_id"] = "changed"
+    with pytest.raises(IndexedFallback) as caught:
+        _collect_live_case(repository, plan, job, _limits())
+    assert caught.value.reason is IndexedFallbackReason.OWNERSHIP_CHANGED
+    assert repository.range_calls == []
+
+
+def test_upload_owner_is_rechecked_after_range_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    packet = _raw_ipv4_udp_packet(b"aa")
+    source = _indexed_source("PCAP_UPLOAD", "upload", _raw_ip_capture(packet))
+    job = _job()
+    repository = _RangeRepository(job, [(source, "uploaded")])
+    plan = _select_analysis_posting_plan_from_snapshot(
+        repository,
+        Settings(environment="test"),
+        requested_job=job,
+        source_snapshot=repository.snapshot,
+        canonical_request={},
+        candidate_id=None,
+    )
+    assert plan is not None
+    read = repository.read_capture_range
+
+    def change_primary(source: object, byte_range: object) -> bytes:
+        content = read(source, byte_range)
+        job["sensor_ids"] = ["changed"]
+        return content
+
+    monkeypatch.setattr(repository, "read_capture_range", change_primary)
+    with pytest.raises(IndexedFallback) as caught:
+        _collect_live_case(repository, plan, job, _limits())
+    assert caught.value.reason is IndexedFallbackReason.OWNERSHIP_CHANGED
+    assert len(repository.range_calls) == 1
+
+
 @pytest.mark.parametrize(("max_ranges", "accepted"), [(2, True), (1, False)])
 def test_request_wide_max_ranges_accepts_exact_two_and_rejects_plus_one_before_any_read(
     max_ranges: int, accepted: bool
