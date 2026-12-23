@@ -83,7 +83,7 @@ for (const seed of ['initial', 'returned']) for (const held of [false, true]) {
       fireEvent.click(work);
       await open(sibling);
       await waitFor(() => expect(guides).toBe(1));
-      const outcome = '실제 게시 결과: 확인 불가';
+      const outcome = 'Actual publication: Unknown';
       if (!held) await waitFor(() => expect(panel(sibling)).toHaveTextContent(outcome));
       await act(async () => { deliver.release(); await queue; answer.release(); });
       expect(client.getQueryData(key)).toEqual(phases[seed].queue);
@@ -167,7 +167,7 @@ for (const order of ['list-first', 'preview-first', 'before-work-refresh', 'open
         expect(flows).toBe(0);
         fireEvent.click(screen.getByRole('button', { name: 'Work information' }));
         await open(sibling);
-        const unknown = '실제 게시 결과: 확인 불가';
+        const unknown = 'Actual publication: Unknown';
         await waitFor(() => expect(panel(sibling)).toHaveTextContent(unknown));
         if (order === 'open-early') await deliverList();
         if (order !== 'detail') await refresh();
@@ -181,7 +181,7 @@ for (const order of ['list-first', 'preview-first', 'before-work-refresh', 'open
         await waitFor(() => expect(reads).toEqual([upper.sibling, sibling]));
         let captured: (() => void) | undefined;
         if (!held) {
-          await waitFor(() => expect(panel(sibling)).toHaveTextContent('실제 게시 결과: 미게시'));
+          await waitFor(() => expect(panel(sibling)).toHaveTextContent('Actual publication: Not published'));
           captured = (Object.entries(send(sibling)).find(([key]) => key.startsWith('__reactProps$'))?.[1] as { onClick: () => void }).onClick;
         }
         current = renewed;
@@ -198,7 +198,7 @@ for (const order of ['list-first', 'preview-first', 'before-work-refresh', 'open
         await waitFor(() => expect(client.isMutating()).toBe(0));
         expect(screen.getByLabelText('Analyst note')).toHaveValue('Preserved draft');
         if (order === 'unobserved') {
-          expect(panel(sibling)).toHaveTextContent('실제 게시 결과: 미게시');
+          expect(panel(sibling)).toHaveTextContent('Actual publication: Not published');
           expect(send(sibling)).toBeEnabled();
           return;
         }
@@ -304,7 +304,7 @@ function mount(count: number, first: string, next: string, preview?: string) {
   };
 }
 
-const retention = { initial: '현재 보존 중', full: '현재 보존 중', excluded: '게시 후 제외', gone: '게시 후 미보존' };
+const retention = { initial: 'Currently retained', full: 'Currently retained', excluded: 'Excluded after publication', gone: 'No longer retained' };
 for (const held of [false, true]) {
   const mode = held ? 'held' : 'live';
   for (const phase of ['bad', 'upper']) {
@@ -315,10 +315,10 @@ for (const held of [false, true]) {
         expect(current.winner.actual_publication.status).toBe('UNKNOWN');
         if (!held) route.winner.release();
         await route.start();
-        if (!held) await waitFor(() => expect(panel(current.winner)).toHaveTextContent('실제 게시 결과: 확인 불가'));
+        if (!held) await waitFor(() => expect(panel(current.winner)).toHaveTextContent('Actual publication: Unknown'));
         await route.confirm();
         await route.finish();
-        await waitFor(() => expect(panel(current.winner)).toHaveTextContent('실제 게시 결과: 확인 불가'));
+        await waitFor(() => expect(panel(current.winner)).toHaveTextContent('Actual publication: Unknown'));
         expect(route.reads).toEqual([current.winner]);
       } finally { route.close(); }
     });
@@ -355,13 +355,13 @@ for (const held of [false, true]) {
       try {
         if (!held) route.winner.release();
         const work = await route.start();
-        if (!held) await screen.findByText(/현재 보존 중/);
+        if (!held) await screen.findByText(/Currently retained/);
         await route.confirm(order === 'after' ? undefined : () => route.preview(work), order === 'matching');
         if (order === 'after') await route.preview(work);
         await route.finish();
         expect(panel(route.current.winner)).toBeFalsy();
         await open(route.current.winner);
-        await screen.findByText(/게시 후 미보존/);
+        await screen.findByText(/No longer retained/);
       } finally { route.close(); }
     });
   }
@@ -377,7 +377,7 @@ for (const held of [false, true]) {
         await waitFor(() => expect(reads).toEqual([phases.initial.winner, phases.upper.sibling]));
         let captured: (() => void) | undefined;
         if (!held) {
-          await waitFor(() => expect(panel(current.sibling)).toHaveTextContent('실제 게시 결과: 확인 불가'));
+          await waitFor(() => expect(panel(current.sibling)).toHaveTextContent('Actual publication: Unknown'));
           const button = send(current.sibling);
           expect(button).toBeEnabled();
           captured = (Object.entries(button).find(([key]) => key.startsWith('__reactProps$'))?.[1] as { onClick: () => void }).onClick;
@@ -391,7 +391,7 @@ for (const held of [false, true]) {
         expect(posts).toEqual([]);
         expect(panel(current.sibling)).toBeFalsy();
         await open(current.sibling);
-        await waitFor(() => expect(panel(current.sibling)).toHaveTextContent('실제 게시 결과: 미게시'));
+        await waitFor(() => expect(panel(current.sibling)).toHaveTextContent('Actual publication: Not published'));
         fireEvent.click(send(current.sibling));
         await screen.findByText('Intercepted locally');
         expect(posts).toEqual([{ idempotency_key: expect.any(String), ...current.sibling.recommended_reanalysis }]);

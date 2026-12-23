@@ -90,7 +90,7 @@ async function exercise(name: string, seed: Phase, guide: Phase, retry: Phase,
   const label = `탐지 조정 가이드 ${old.flow_id}`;
   const panel = () => document.getElementById(`detection-guidance-${old.flow_id}`)?.closest('section');
   const send = () => within(panel()!).getByRole('button', { name: '추천 설정으로 재분석' });
-  const check = (value: Guide) => expect(panel()).toHaveTextContent(`실제 게시 결과: ${value.actual_publication.status === 'UNKNOWN' ? '확인 불가' : '미게시'}`);
+  const check = (value: Guide) => expect(panel()).toHaveTextContent(`Actual publication: ${value.actual_publication.status === 'UNKNOWN' ? 'Unknown' : 'Not published'}`);
   try {
     const work = await screen.findByRole('button', { name: 'Work information' });
     if (cold) {
@@ -125,7 +125,7 @@ async function exercise(name: string, seed: Phase, guide: Phase, retry: Phase,
       fireEvent.click(first);
       await requested.promise;
       if (confirm.deferWinner) await waitFor(() => expect(first).toBeDisabled());
-      else await screen.findByText(/당시 점수 60점/);
+      else await screen.findByText(/Original score 60/);
     }
     const opener = await screen.findByLabelText(label);
     fireEvent.click(opener);

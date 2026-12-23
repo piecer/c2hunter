@@ -5,6 +5,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from typing import Any
 
+from c2hunter_analysis.c2_input import normalize_target_ip
 from c2hunter_analysis.domain import service_address
 from c2hunter_analysis.scoring import CAPS, MAX_DETECTOR_WEIGHT
 
@@ -44,6 +45,39 @@ def _rescore(
     return policy or raw, policy is not None, suppressed
 
 
+def _rescore_detail(
+    candidate: Any, job: dict[str, Any]
+) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
+    if candidate is None:
+        # Preserve the legacy numeric fields; rescore_candidate_present distinguishes zero.
+        return 0, [], []
+    return (
+        int(candidate.score),
+        _condition_breakdown(candidate, job),
+        [asdict(item) for item in candidate.adjustments],
+    )
+
+
+def _publication_policy(job: dict[str, Any], saved: dict[str, Any]) -> dict[str, Any] | None:
+    # Only a validated original selection carries its cap. Never borrow current settings.
+    if saved["status"] == "UNKNOWN":
+        return None
+    policy = job["analysis"]
+    minimum = policy.get("minimum_candidate_score")
+    single = policy.get("single_host_detection_enabled")
+    if type(minimum) is not int or not 0 <= minimum <= 100:
+        return None
+    if single is not None and type(single) is not bool:
+        return None
+    return {
+        "version": policy.get("c2_policy_version", "legacy"),
+        "minimum_candidate_score": minimum,
+        "limit": job["candidate_selection"]["limit"],
+        "single_host_detection_enabled": single,
+        "target_ip": normalize_target_ip(policy.get("target_ip")),
+    }
+
+
 def build_detection_guidance(
     job: dict[str, Any],
     requested_flow_id: str,
@@ -60,13 +94,7 @@ def build_detection_guidance(
     scoring_ip = _scoring_address(job, candidate_ip)
     candidate, survives, suppressed_by_policy = _rescore(job, scoring_ip, allowlist)
     minimum_score = int(job["analysis"]["minimum_candidate_score"])
-    if candidate is not None:
-        current_score = int(candidate.score)
-        conditions = _condition_breakdown(candidate, job)
-        adjustments = [asdict(item) for item in candidate.adjustments]
-    else:
-        # Keep the legacy numeric fields, but distinguish absence from a scored zero.
-        current_score, conditions, adjustments = 0, [], []
+    current_score, conditions, adjustments = _rescore_detail(candidate, job)
     recommendations: list[dict[str, Any]] = []
     recommended_weights = {
         str(name): float(weight)
@@ -156,6 +184,7 @@ def build_detection_guidance(
         "flow_id": requested_flow_id,
         "candidate_ip": candidate_ip,
         "actual_publication": saved,
+        "publication_policy": _publication_policy(job, saved),
         "initially_detected_basis": "COUNTERFACTUAL_SCORE_THRESHOLD",
         "recommendations_basis": "COUNTERFACTUAL_RESCORING",
         "suppressed_by_policy_basis": "COUNTERFACTUAL_RESCORING",

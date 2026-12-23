@@ -860,20 +860,36 @@ IDN 표기는 거부한다. IDN은 표준 라이브러리로 손실 없이 왕�
 
 | Method | Path | Status | 설명 |
 |--------|------|--------|------|
-| `GET` | `/api/v1/analysis-jobs/{job_id}/flow-labels` | 200 | job의 flow label 목록 |
-| `POST` | `/api/v1/analysis-jobs/{job_id}/flow-labels` | 201 | Flow에 C2/BENIGN 라벨 추가 |
+| `GET` | `/api/v1/analysis-jobs/{job_id}/flow-labels` | 200 | 작업별 판정 이력. `development_only=true`이면 검토자가 승인한 개발용 버전만 조회 |
+| `POST` | `/api/v1/analysis-jobs/{job_id}/flow-labels` | 201 | Flow에 C2/BENIGN/UNKNOWN 판정 추가 |
 
 **Request body (`FlowLabelCreate`)**:
 
 ```jsonc
 {
   "flow_id": "0123456789abcdef01234567", // Flow 조회에서 받은 24자리 소문자 hex ID
-  "verdict": "C2",                   // C2 또는 BENIGN
+  "verdict": "C2",                   // C2 / BENIGN / UNKNOWN(판정 보류)
   "confidence": "HIGH",             // CONFIRMED/HIGH/MEDIUM
   "note": "반복 payload와 통신 패턴을 검토함", // 비어 있지 않은 메모
-  "create_signature": false
+  "create_signature": false,
+  "development_review": "OFF"         // 기본값 OFF. LABEL 또는 LABEL_AND_SIGNATURE는 별도 승인
 }
 ```
+
+근거를 `note`에 기록한다(공백만 입력할 수 없음). 서버가 판정자 `created_by`, 출처 `review_source`,
+기록 시각 `created_at`, 작업·데이터셋·Flow 식별자와 `flow_snapshot`을 저장한다. `UNKNOWN`은
+정상 판정이 아니며 기존 정상 판정에 따른 서명 충돌 제한을 풀지 않는다.
+
+완료된 C2 작업에서 개인 계정 분석가가 `CONFIRMED`로 확인한 C2 또는 BENIGN만 `LABEL`로
+편입할 수 있다. `LABEL_AND_SIGNATURE`는 C2에 한해 원본 payload 해시와 프로토콜·방향·서비스
+포트를 포함한다. 두 옵션 모두 `create_signature: false`가 필수이며 운영 규칙을 생성하지 않는다.
+승인본은 판정과 함께 `development_sample`에 저장한다. `schema=flow-feedback-v1`,
+`split=DEVELOPMENT`, `approval`, `signature`, `revision`(내용의 SHA-256 식별자)을 담는다.
+서버가 승인 기록을 확인할 수 없으면 승인 이력 조회는 `409 INVALID_REVIEW_REVISION`을 반환한다.
+페이지는 1부터, `page_size` 기본 50, 최대 200이다. 승인본 하나는 UTF-8 JSON 40 KiB까지 허용한다.
+초과 시 자르지 않고 저장 전 `422 INVALID_REVIEW_SAMPLE`로 거절한다. Web은 한 번에 5개씩 조회한다.
+과거 승인 이력은 최신 판정과 다를 수 있고
+자동 학습이나 독립 평가 정답이 아니다. 일반 판정과 AI 해석은 자동 편입되지 않는다.
 
 ---
 
@@ -883,6 +899,13 @@ IDN 표기는 거부한다. IDN은 표준 라이브러리로 손실 없이 왕�
 `409 C2_LABEL_REQUIRED`다. `actual_publication`은 해당 IP가 최초에 후보로 게시됐는지를 나타내며,
 그 Flow나 서비스 자체를 탐지했다는 의미가 아니다. `initially_detected`는 저장된 상한을 적용하기
 전의 반사실 점수 조건이다. 실제 게시 여부는 이 값에서 유추하지 않는다.
+
+`publication_policy`는 최초 게시 기록에 대응하는 정책 버전, 최소 점수, 후보 한도,
+단일 호스트 탐지 설정과 대상 IP다. 확인할 수 없는 정책은 `null`이며 현재 기본값으로 채우지 않는다.
+`TOP_N_CAP`은 선정 대상이었으나 상한을 넘은 경우로 `BELOW_MINIMUM`과 구별한다.
+작업 정보 화면의 단일 호스트 비교는 `single_host_detection_enabled: true`, 헌팅 비교는 여기에
+`c2_policy_version: service-v1`을 추가해 별도 자식 작업을 요청한다. 원본 및 전역 설정은 그대로이며
+두 결과의 차이는 탐지 성능 개선을 뜻하지 않는다.
 
 `rescore_candidate_present: false`이면 재평가 근거가 없다. 이때 `current_score`의 0과
 `score_gap`은 호환용 값으로, 실제 0점 후보나 기준 미달을 뜻하지 않는다. 정책 적용 전 후보만

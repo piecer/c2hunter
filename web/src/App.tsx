@@ -45,6 +45,9 @@ import DDoSAIInterpretation from './DDoSAIInterpretation';
 import ReportLanguageScope, { ReportLanguageSelector } from './ReportLanguage';
 import C2DiscoverySelection from './C2DiscoverySelection';
 import C2ObservationSummary from './C2ObservationSummary';
+import C2ReviewBrief from './C2ReviewBrief';
+import C2DetectionCoverage from './C2DetectionCoverage';
+import C2ReanalysisComparison from './C2ReanalysisComparison';
 import DiscoveryQueue from './DiscoveryQueue';
 import C2AssessmentDetails, { type AIAssessment } from './C2AssessmentDetails';
 import HistoricalReferenceInput, { type BaselineReference } from './HistoricalReferenceInput';
@@ -1012,6 +1015,13 @@ function JobDetailOwner({ id }: { id: string }) {
   const candidatePage = preview.page ?? 1;
   const setCandidatePage = preview.setPage;
   const [view, setView] = useState<'results' | 'ai' | 'work'>('results');
+  const focusFlows = useRef(false);
+  useLayoutEffect(() => {
+    if (view === 'work' && focusFlows.current) {
+      focusFlows.current = false;
+      document.getElementById('job-flow-heading')?.focus();
+    }
+  }, [view]);
   const [investigation, setInvestigation] = useState<(InvestigationSelection & { jobId: string })>();
   const investigate = (ip: string, side: InvestigationSelection['side'] = 'either') => {
     setAiOpened(true);
@@ -1071,20 +1081,24 @@ function JobDetailOwner({ id }: { id: string }) {
       {module === 'c2' && <section aria-label={t('C2 result summary', 'C2 결과 요약')} className="panel c2-result-summary" lang={language}>
         <h2>{j.status === 'FAILED' ? t('Analysis failed · No final conclusion', '분석 실패 · 최종 결론 없음') : j.status === 'CANCELLED' ? t('Analysis cancelled · No final conclusion', '분석 취소 · 최종 결론 없음') : j.status === 'PARTIALLY_COMPLETED' ? t('Partially completed · Limited coverage', '부분 완료 · 관측 범위 제한') : !terminal ? t('Analysis in progress · Awaiting a final conclusion', '분석 진행 중 · 최종 결론 대기') : candidates.isError ? t('Candidate read failed · Coverage unconfirmed', '후보 조회 실패 · 범위 확인 불가') : candidates.data?.total === 0 ? t('0 retained candidates · Not a safety verdict', '보존된 탐지 후보 0건 · 안전 판정 아님') : candidates.data?.total !== undefined ? t(`${candidates.data.total} detected candidates · Review required`, `탐지 후보 ${candidates.data.total}건 · 검토 필요`) : t('Candidate count unconfirmed', '탐지 후보 수 확인 중')}</h2>
         <p>{t('Retained candidates only, not a safety verdict for all traffic. AI execution and analyst workflow are separate.', '보존된 후보 범위이며 전체 트래픽의 안전 판정이 아닙니다. AI 실행 여부와 분석가 처리 상태는 별개입니다.')}</p>
+        <C2ReviewBrief jobId={id} page={candidatePage} result={terminal && ['COMPLETED', 'PARTIALLY_COMPLETED'].includes(j.status) && j.id === id && !candidates.isError ? candidates.data : undefined}>
+          <button type="button" className="secondary" onClick={() => { focusCandidates.current = true; setView('results'); document.getElementById('job-candidate-heading')?.focus(); }}>{t('Review candidates', '후보 검토로 이동')}</button>
+          {j.id === id && j.status === 'COMPLETED' && <button type="button" className="secondary" onClick={() => {
+            if (view === 'work') document.getElementById('job-flow-heading')?.focus();
+            else { focusFlows.current = true; setWorkOpened(true); setView('work'); }
+          }}>{t('Inspect retained flows', '보존 Flow 확인')}</button>}
+        </C2ReviewBrief>
+        {strings(j.warnings).map(warning => <p className="warning" key={warning}>{warning}</p>)}
         <div aria-label={t('Target IP scope', '대상 IP 범위')}>
           <p><strong>{t('Target IP', '분석 대상 IP')}: {typeof j.analysis?.target_ip === 'string' && j.analysis.target_ip ? j.analysis.target_ip : t('No target IP restriction', '대상 IP 제한 없음')}</strong></p>
           <p className="muted">{t('Target matches either endpoint in both directions; existing traffic selection still applies. Retained source flow and packet counts below are not target-matched counts.', '대상 IP는 양방향의 어느 끝점과도 일치하며 기존 트래픽 선택은 계속 적용됩니다. 아래 Flow·패킷 수는 보존된 원본 범위의 수이며 대상 IP에 일치한 수가 아닙니다.')}</p>
           {typeof j.analysis?.target_ip === 'string' && j.analysis.target_ip && candidates.data?.total === 0 && <p className="warning">{t('The target may match no retained traffic. Zero candidates does not mean the target host is clean.', '대상 IP에 일치하는 보존 트래픽이 없을 수 있습니다. 후보 0건은 대상 호스트가 정상임을 의미하지 않습니다.')}</p>}
         </div>
-        {j.candidate_selection && <div role={j.candidate_selection.truncated ? 'alert' : 'status'} aria-label={t('Candidate selection at analysis time', '분석 시점 후보 선택')} className={j.candidate_selection.truncated ? 'warning' : 'muted'}>
-          <strong>{t('Candidate selection at analysis time', '분석 시점 후보 선택')}</strong>
-          <p>{t(`${j.candidate_selection.selected_count} of ${j.candidate_selection.eligible_count} eligible selected · ${j.candidate_selection.omitted_count} omitted · Limit ${j.candidate_selection.limit}`, `선택 ${j.candidate_selection.selected_count} / 대상 ${j.candidate_selection.eligible_count} · 제외 ${j.candidate_selection.omitted_count} · 제한 ${j.candidate_selection.limit}`)}</p>
-          <p>{t('Highest scores retained first, including communication status candidates; ties keep the existing IP order. Raw traffic facts are unchanged.', '통신 상태 후보를 포함하여 점수가 높은 후보부터 보존하며, 동점이면 기존 IP 순서를 유지합니다. 원본 트래픽 사실은 변경되지 않습니다.')}</p>
-        </div>}
+
         {(j.status === 'FAILED' || j.status === 'CANCELLED') && <p role="alert">{j.transitions?.filter(item => item.to_status === j.status).at(-1)?.reason ?? t('No terminal reason recorded', '종료 사유 기록 없음')}</p>}
         {'error_code' in j && j.error_code === 'LIVE_CAPTURE_RESTART_INCOMPLETE' && <div role="alert" aria-label="Incomplete LIVE capture" className="warning"><p lang="ko">컨트롤러 재시작으로 데이터셋 저장 전에 LIVE 캡처가 중단되었습니다. 수락된 메모리 내 flow batch가 유실되었을 수 있습니다. 새 캡처를 시작하세요. 표시된 0건은 트래픽이 없었다는 뜻이 아닙니다.</p><p lang="en">Controller restart interrupted LIVE capture before its dataset was saved; accepted in-memory flow batches may have been lost. Start a new capture. Displayed zero counts do not mean no traffic was observed.</p></div>}
-        {strings(j.warnings).map(warning => <p className="warning" key={warning}>{warning}</p>)}
-        <div className="c2-next-check"><p>{t('Next check: inspect candidate evidence and analyst workflow.', '다음 확인: 후보의 탐지 근거와 처리 상태를 확인하세요.')}</p><button type="button" className="secondary" onClick={() => { focusCandidates.current = true; setView('results'); document.getElementById('job-candidate-heading')?.focus(); }}>{t('Review candidates', '후보 검토로 이동')}</button></div>
+        <C2DetectionCoverage job={j} selectedId={id}/>
+        {/* Counts below have different scopes; never derive detector coverage from retained rows. */}
         <ul className="c2-key-facts" aria-label={t('Key facts', '핵심 사실')}>
           {[[t('Packets', '패킷'), j.packet_count], [t('Flows', 'Flow'), j.flow_count], [t('Retained candidates', '보존 후보'), candidates.isError ? undefined : candidates.data?.total], [t('Sensors', '센서'), Array.isArray(j.sensor_ids) ? j.sensor_ids.length : undefined]].map(([label, value]) => <li key={String(label)}><span>{label}</span><strong>{typeof value === 'number' ? value.toLocaleString() : t('Unknown', '확인 불가')}</strong></li>)}
         </ul>
@@ -1127,7 +1141,10 @@ function JobDetailOwner({ id }: { id: string }) {
       <AnalysisConfiguration analysis={j.analysis} capture={j.capture} detectorDefinitions={detectorDefinitions} internalNetworks={strings(j.internal_networks)} sensorIds={strings(j.sensor_ids)}/>
       <AnalysisPCAPs jobId={j.id}/>
       </>}
-      {j.status === 'COMPLETED' && j.dataset_id && (module !== 'c2' || workOpened) && (module === 'c2' ? <RoleControl><JobReanalysis key={j.id} job={j} visible={view === 'work'}/></RoleControl> : module === 'ddos_attack' ? <RoleControl><DDoSJobReanalysis key={j.id} job={j}/></RoleControl> : null)}
+      {j.status === 'COMPLETED' && j.dataset_id && (module !== 'c2' || workOpened) && (module === 'c2' ? <RoleControl minimum="ANALYST">
+        <JobReanalysis key={j.id} job={j} visible={view === 'work'}/>
+        {j.id === id && <C2ReanalysisComparison key={`compare-${j.id}`} job={j} visible={view === 'work'}/>}
+      </RoleControl> : module === 'ddos_attack' ? <RoleControl><DDoSJobReanalysis key={j.id} job={j}/></RoleControl> : null)}
       {module === 'c2' && <JobFlowReviewPanel key={`flow-review-${j.id}`} job={j} onInvestigate={investigate} visible={view === 'work'}/>}
       {((module === 'c2' && view === 'work') || detailsOwner === j.id) && <><section className="panel compact"><h2>State transitions</h2>{j.transitions?.length ? <ol className="timeline">{j.transitions.map((transition, index) => <li key={`${transition.to_status}-${transition.occurred_at}-${index}`}><strong>{transition.to_status}</strong><span>{fmt(transition.occurred_at)}</span><p>{transition.reason ?? 'No transition reason recorded'}{transition.from_status ? ` · from ${transition.from_status}` : ''}</p></li>)}</ol> : <p className="muted">No state transition history was recorded.</p>}</section></>}
     </>;

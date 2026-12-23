@@ -1,0 +1,23 @@
+.c2-detection-coverage {
+  min-width: 0;
+  margin-block: .65rem;
+  padding: .6rem .75rem;
+  background: var(--report-inset);
+  border-radius: 4px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.c2-detection-coverage h3 {
+  display: inline;
+  font-size: 1rem;
+  margin: 0;
+}
+
+.c2-detection-coverage .coverage-counts {
+  display: inline;
+}
+
+.c2-result-summary .c2-detection-coverage p {
+  margin: .25rem 0 0;
+}

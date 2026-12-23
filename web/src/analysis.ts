@@ -8,6 +8,7 @@ type JobTransition = { from_status?: string; to_status: string; occurred_at?: st
 type JobProcessing = { phase: string; phase_started_at?: string; updated_at?: string; attempt?: number };
 export type Job = {
   c2_observations?: unknown;
+  c2_policy_coverage?: unknown;
   traffic_selection?: unknown;
   candidate_selection?: { limit: number; eligible_count: number; selected_count: number; omitted_count: number; truncated: boolean };
   network_anomaly?: NetworkAnomalyReport;

@@ -63,7 +63,10 @@ for (const { width, language } of [1280, 390].flatMap(width => ['ko', 'en'].map(
     await expect(page.getByText('State transitions', { exact: true })).toHaveCount(0);
     await expect(page.getByText('Fixture coverage limitation: some packets were not parsed.', { exact: true })).toBeVisible();
     const summary = page.getByRole('region', { name: language === 'ko' ? 'C2 결과 요약' : 'C2 result summary', exact: true });
-    const verdict = await summary.getByRole('heading').boundingBox();
+    const verdict = await summary.getByRole('heading', { level: 2 }).boundingBox();
+    await expect(summary.getByRole('heading', { level: 3 })).toHaveText(language === 'ko'
+      ? ['핵심 패턴', '반대 근거와 불확실성', '다음 확인', '탐지 범위']
+      : ['Key patterns', 'Counterevidence and uncertainty', 'Next check', 'Detection coverage']);
     const nextCheck = await summary.getByRole('button', { name: language === 'ko' ? '후보 검토로 이동' : 'Review candidates', exact: true }).boundingBox();
     const limitation = await summary.getByText('Fixture coverage limitation: some packets were not parsed.', { exact: true }).boundingBox();
     for (const box of [verdict, nextCheck, limitation]) {

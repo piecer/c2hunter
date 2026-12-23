@@ -2015,6 +2015,16 @@
             "title": "Create Signature",
             "type": "boolean"
           },
+          "development_review": {
+            "default": "OFF",
+            "enum": [
+              "OFF",
+              "LABEL",
+              "LABEL_AND_SIGNATURE"
+            ],
+            "title": "Development Review",
+            "type": "string"
+          },
           "flow_id": {
             "pattern": "^[0-9a-f]{24}$",
             "title": "Flow Id",
@@ -2046,7 +2056,7 @@
             "title": "Signature Name"
           },
           "verdict": {
-            "pattern": "^(C2|BENIGN)$",
+            "pattern": "^(C2|BENIGN|UNKNOWN)$",
             "title": "Verdict",
             "type": "string"
           }
@@ -8859,6 +8869,16 @@
               "minimum": 1,
               "title": "Page Size",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "development_only",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Development Only",
+              "type": "boolean"
             }
           }
         ],

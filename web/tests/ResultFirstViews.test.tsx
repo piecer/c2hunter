@@ -61,6 +61,59 @@ it('keeps completed lifecycle and full identifiers in work, not above the result
   expect(screen.getByText('Job result-job · Dataset dataset')).toBeVisible();
   expect(screen.getByText('Full analyst note')).toBeVisible();
 });
+it('separates page patterns, counterevidence and the next step from the overall verdict and AI', async () => {
+  const { client, post } = mount({}, 2);
+  await screen.findByRole('table', { name: 'Analysis candidates' });
+  const source = { ...candidates[0], job_id: job.id, evidence: [{ type: 'PERIODIC_BEACON' }, { type: 'PERIODIC_BEACON' }], adjustments: [{ points: -5, kind: 'LOW_SAMPLE' }] };
+  const sibling = { ...candidates[1], job_id: job.id, candidate_kind: 'COMMUNICATION_STATUS', score: 0 };
+  await act(async () => {
+    client.setQueriesData({ queryKey: ['job-candidates', job.id] }, { items: [source, sibling], page: 1, page_size: 25, total: 2 });
+  });
+  const summary = within(screen.getByRole('region', { name: 'C2 결과 요약' }));
+  const verdict = summary.getByRole('heading', { level: 2 });
+  const patterns = summary.getByRole('heading', { name: '핵심 패턴' });
+  const limits = summary.getByRole('heading', { name: '반대 근거와 불확실성' });
+  const next = summary.getByRole('heading', { name: '다음 확인' });
+  for (const [index, node] of [patterns, limits, next].entries()) {
+    expect([verdict, patterns, limits][index].compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  }
+  expect(await summary.findByText(/주기적 비콘 · 1건/)).toBeVisible();
+  expect(summary.getByText(/통신 상태 1건/)).toBeVisible();
+  expect(summary.getByText(/감점 근거 1건/)).toBeVisible();
+  fireEvent.change(screen.getByLabelText('보고서 언어'), { target: { value: 'en' } });
+  expect(summary.getByRole('heading', { name: 'Key patterns' })).toBeVisible();
+  expect(summary.getByText(/Periodic beacon · 1/)).toBeVisible();
+  expect(summary.getByText(/AI interpretation is separate/)).toBeVisible();
+  expect(post).not.toHaveBeenCalled();
+});
+
+it('shows saved detector coverage at first read and mounts comparison only on explicit work navigation', async () => {
+  const { post } = mount({
+    candidate_count: 1, analysis: { module: 'c2', c2_policy_version: 'service-v1', max_candidates: 1, minimum_candidate_score: 20 },
+    candidate_selection: { eligible_count: 2, selected_count: 1, limit: 1, truncated: true, omitted_count: 1 },
+    c2_policy_coverage: { version: 'service-v1', traced_peer_count: 4, scored_count: 3, eligible_count: 2, selected_count: 1, warnings: ['SERVICE_POLICY_APPLIED'] },
+  }, 1);
+  const coverage = await screen.findByRole('region', { name: '탐지 범위' });
+  expect(coverage).toHaveTextContent('평가한 IP: 3');
+  expect(within(coverage).getByRole('alert', { name: '분석 시점 후보 선택' })).toHaveTextContent('선택 1 / 대상 2 · 제외 1');
+  expect(screen.queryByRole('region', { name: 'C2 재분석 비교' })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: '작업 정보' }));
+  const comparison = await screen.findByRole('region', { name: 'C2 재분석 비교' });
+  expect(within(comparison).getByRole('button', { name: '헌팅 실행' })).toBeVisible();
+  expect(post).not.toHaveBeenCalled();
+});
+
+it('leads an empty selection to the retained flow review without preloading or writing', async () => {
+  const { get, post } = mount({}, 0);
+  await screen.findByRole('heading', { name: '보존된 탐지 후보 0건 · 안전 판정 아님' });
+  expect(get.mock.calls.some(([path]) => path.includes('/flows?'))).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: '보존 Flow 확인' }));
+  expect(await screen.findByRole('heading', { name: 'All analysis flows' })).toHaveFocus();
+  expect(screen.getByRole('button', { name: '작업 정보' })).toHaveAttribute('aria-pressed', 'true');
+  expect(get.mock.calls.filter(([path]) => path.includes('/flows?'))).toHaveLength(1);
+  expect(post).not.toHaveBeenCalled();
+});
+
 it('reads all 51 scoped candidates in 25-row server pages without inventing page aggregates', async () => {
   const { get, container } = mount();
   const table = await screen.findByRole('table', { name: 'Analysis candidates' });

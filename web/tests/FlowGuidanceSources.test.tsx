@@ -123,7 +123,7 @@ for (const late of [false, true]) {
     const { history, reads, posts, refresh, settle, original, id } = await open(kind, index, late, !preview);
     const literal = history.before.guides[index].candidate_ip;
     if (kind === 'ipv6') expect(literal).not.toBe(history.before.detail.candidate_ip);
-    if (!late) expect(panel()).toHaveTextContent(`IP ${literal} · 실제 게시 결과: ${kind === 'miss' ? '미게시' : 'C2 후보로 게시'}`);
+    if (!late) expect(panel()).toHaveTextContent(`IP ${literal} · Actual publication: ${kind === 'miss' ? 'Not published' : 'Published as a C2 candidate'}`);
     if (!preview) {
       await refresh('before');
       if (!late) expect(panel()).toBeVisible();
@@ -133,7 +133,7 @@ for (const late of [false, true]) {
     expect(panel()).toBeNull();
     expect(reads).toEqual(['before']);
     fireEvent.click(screen.getByRole('button', { name: `탐지 조정 가이드 ${id}` }));
-    expect(await screen.findByText(phase === 'excluded' ? /게시 후 제외/ : /실제 게시 결과: 확인 불가/)).toBeVisible();
+    expect(await screen.findByText(phase === 'excluded' ? /Excluded after publication/ : /Actual publication: Unknown/)).toBeVisible();
     expect(reads).toEqual(['before', phase]);
     await act(async () => { original?.(); });
     expect(posts).toEqual([]);
@@ -169,7 +169,7 @@ it('a legacy sibling score is not part of the displayed IP history', async () =>
 
 it('the queue can first report a different same-peer score after work opens', async () => {
   const { history, client, key, oldQueue } = await open('ipv6', 0, false, 'pending');
-  expect(panel()).toHaveTextContent('당시 점수 0점');
+  expect(panel()).toHaveTextContent('Original score 0');
   await act(async () => { oldQueue.release(); });
   await waitFor(() => expect(client.getQueryData(key)).toEqual(history.changed.queue));
   expect(history.changed.queue.items[0].score).toBe(5);
@@ -182,7 +182,7 @@ it('an overlapping older queue cannot undo a confirmed preview edit or consume t
   await refresh('changed', true);
   expect(panel()).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: `탐지 조정 가이드 ${id}` }));
-  await screen.findByText(/실제 게시 결과: 확인 불가/);
+  await screen.findByText(/Actual publication: Unknown/);
   await finish();
   expect(panel()).toBeVisible();
   await refresh('restored');

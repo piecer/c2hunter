@@ -1,0 +1,10 @@
+.c2-review-brief {
+  display: grid;
+  gap: .4rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.c2-review-brief h3 { display: inline; margin: 0 .3rem 0 0; font-size: 1rem; }
+.c2-review-brief .c2-next-check { margin: .15rem 0 0; gap: .4rem .6rem; }
+.c2-review-brief .c2-next-check span { flex: 1 1 14rem; }

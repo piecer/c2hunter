@@ -9,7 +9,17 @@ import {
   type PublicationAnswer, PublicationLedger, type Revoke, selectionSize,
 } from './publicationObservations';
 
-export type FlowLabel = { id: string; job_id?: string; flow_id?: string; verdict: 'C2' | 'BENIGN'; confidence: 'CONFIRMED' | 'HIGH' | 'MEDIUM'; note: string; created_by?: string; created_at: string };
+type ReviewScope = { protocol: string; direction: string; service_port?: number | null };
+export type FlowLabel = {
+  id: string; job_id?: string; flow_id?: string; verdict: 'C2' | 'BENIGN' | 'UNKNOWN';
+  confidence: 'CONFIRMED' | 'HIGH' | 'MEDIUM'; note: string; created_at: string;
+  created_by?: string; review_source?: string; dataset_id?: string;
+  flow_snapshot?: ReviewScope & { timestamp: string; sensor_id?: string; payload_hash?: string };
+  development_sample?: {
+    schema: string; approval: string; split: string; revision: string;
+    signature: ReviewScope & { version: number; payload_hash: string } | null;
+  };
+};
 type LabeledFlow = { flow_id: string; job_id: string; external_ip?: string; current_label?: FlowLabel | null; current_label_unresolved?: boolean };
 export type GuidanceSource = { label: string; createdAt?: string };
 

@@ -71,7 +71,7 @@ def latest_flow_label(labels: Iterable[dict[str, Any]]) -> dict[str, Any] | None
                 current = None  # Only a strictly later instant can clear the conflict.
             elif str(label.get("id")) > str(current.get("id")):
                 current = label  # Stable representative of an agreed verdict.
-    if current is None or current.get("verdict") not in ("C2", "BENIGN"):
+    if current is None or current.get("verdict") not in ("C2", "BENIGN", "UNKNOWN"):
         return None
     return current
 

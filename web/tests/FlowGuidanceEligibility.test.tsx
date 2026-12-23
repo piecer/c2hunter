@@ -180,6 +180,17 @@ function review(name: string) {
   return { phases, mount, open, project, delayed, retired, check, submit, winner, panel };
 }
 
+it.each(policies)('shows the saved %s threshold and limit only for a verified selection', async policy => {
+  const t = review(`${policy}-c2-1`);
+  await t.mount();
+  await t.open('initial');
+  expect(t.panel()).toHaveTextContent(`당시 설정 · ${policy} · 최소 점수 5 · 후보 한도 2`);
+  expect(t.panel()).toHaveTextContent('모의 재평가');
+  await t.open('bad');
+  expect(t.panel()).toHaveTextContent('당시 설정 확인 불가');
+  expect(t.panel()).not.toHaveTextContent(`당시 설정 · ${policy}`);
+});
+
 for (const first of ['queue', 'preview'] as const) {
   for (const count of [1, 2]) {
     it.each(modes)(`legacy ${count}: 5 → guide-only 4 → 60 via ${first}, %s`, async mode => {
