@@ -180,10 +180,22 @@ class Episode(ClosedModel):
     start: AwareDatetime
     end: AwareDatetime
     label: Literal["CONFIRMED_C2", "CONFIRMED_BENIGN", "UNKNOWN"]
+    control_group: (
+        Literal[
+            "UPDATE", "MONITORING", "CLOUD_CDN_SAAS", "DNS", "NTP", "BULK_TRANSFER", "RECONNECT"
+        ]
+        | None
+    ) = None
     oracle: Literal["SYNTHETIC_SCENARIO", "ANALYST", "LAB_RECORD", "DATASET_LABEL", "UNREVIEWED"]
     oracle_reference: Text
 
     _ips = field_validator("host", "peer")(canonical_ip)
+
+    @model_validator(mode="after")
+    def valid_control(self) -> Self:
+        if self.control_group is not None and self.label != "CONFIRMED_BENIGN":
+            raise ValueError("control group requires a confirmed benign episode")
+        return self
 
     @model_validator(mode="after")
     def ordered(self) -> Self:
@@ -216,7 +228,8 @@ class EvaluationCase(ClosedModel):
             if episode.sensor_id not in self.job.sensor_ids:
                 raise ValueError("episode sensor outside job scope")
             body = episode.model_dump(
-                mode="json", exclude={"episode_id", "label", "oracle", "oracle_reference"}
+                mode="json",
+                exclude={"episode_id", "label", "oracle", "oracle_reference", "control_group"},
             )
             identity = canonical_digest(body)
             if identity in identities or episode.episode_id in episodes:

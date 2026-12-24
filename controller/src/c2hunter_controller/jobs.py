@@ -21,7 +21,7 @@ from c2hunter_analysis.custom import (
     normalize_custom_detector_directory,
 )
 from c2hunter_analysis.detectors import DEFAULT_DETECTORS, run_detectors
-from c2hunter_analysis.domain import AllowlistEntry
+from c2hunter_analysis.domain import AllowlistEntry, Evidence, Flow
 from c2hunter_analysis.policy_trace import build_policy_trace, peer_key, policy_coverage
 from c2hunter_analysis.scoring import score_candidates
 
@@ -265,6 +265,7 @@ def evaluate_candidates(
     allowlist: list[dict[str, Any]] | None = None,
     *,
     observe: Callable[[str, Any], None] = _ignore_evaluation_stage,
+    observe_support: Callable[[Evidence, tuple[Flow, ...]], None] | None = None,
 ) -> list[Any]:
     instant = policy_instant(job)
     flows = normalize_flows(
@@ -298,6 +299,7 @@ def evaluate_candidates(
             entries,
             instant,
             int(job["analysis"]["periodicity_min_samples"]),
+            observe_support=observe_support,
         )
         observe("POST_DETECTOR_GATE", evidence)
         observe("SCORED", scored)

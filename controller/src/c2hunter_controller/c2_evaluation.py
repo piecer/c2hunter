@@ -3,15 +3,34 @@
 from __future__ import annotations
 
 import os
+from collections import Counter
 from copy import deepcopy
 from dataclasses import asdict
 from typing import Any
 
+from c2hunter_analysis.domain import Candidate, Evidence
+from c2hunter_analysis.scoring import OPERATIONAL_EVIDENCE_TYPES
+
 from . import jobs
 from .ai_analysis import _shadow_candidate_selection
 from .c2_evaluation_manifest import Episode, EvaluationCase, EvaluationManifest, canonical_digest
-from .c2_evaluation_matching import episode_observations, exclusive_evidence
+from .c2_evaluation_matching import (
+    Credit,
+    EpisodeLinks,
+    episode_observations,
+    exclusive_evidence,
+    retained_credit,
+    verified_pool,
+)
 from .c2_evaluation_publication import replay_publication
+from .c2_evaluation_review import (
+    Priority,
+    benign_controls,
+    bind_review,
+    compare_review,
+    review_effect,
+    review_priorities,
+)
 
 ACCEPTANCE_POLICY = {
     "version": "c2-recall-policy-v1",
@@ -34,32 +53,66 @@ def fraction(numerator: int, denominator: int) -> dict[str, int | float | None]:
     }
 
 
+def _c2_peers(candidates: list[Candidate]) -> set[str]:
+    return {c.candidate_ip for c in candidates if c.candidate_kind == "C2"}
+
+
+def _gate_c2_peers(evidence: list[Evidence]) -> set[str]:
+    return {
+        item.candidate_ip
+        for item in evidence
+        if item.type not in OPERATIONAL_EVIDENCE_TYPES and item.contribution > 0
+    }
+
+
+def _without_allowlist(case: EvaluationCase, job: dict[str, Any]) -> tuple[Credit, set[str]]:
+    counterfactual = EpisodeLinks(case)
+    raw = jobs.evaluate_candidates(deepcopy(job), observe_support=counterfactual.observe)
+    return counterfactual.candidates(raw), _c2_peers(raw)
+
+
 def analyze_case(case: EvaluationCase, ai_limit: int, local_publication: bool) -> dict[str, Any]:
     job = case.job.detector_input()
     job["id"] = case.case_id
     original = canonical_digest(job)
-    raw = [asdict(candidate) for candidate in jobs.evaluate_candidates(deepcopy(job))]
+    raw_credit, raw_peers = _without_allowlist(case, job)
     trace: dict[str, Any] = {}
-    scored = [
-        asdict(candidate)
-        for candidate in jobs.evaluate_candidates(
-            deepcopy(job), job["allowlist"], observe=trace.__setitem__
-        )
-    ]
+    links = EpisodeLinks(case)
+    native = jobs.evaluate_candidates(
+        deepcopy(job), job["allowlist"], observe=trace.__setitem__, observe_support=links.observe
+    )
+    scored_peers = _c2_peers(native)
+    scored_credit = links.candidates(native)
+    scored = [asdict(candidate) for candidate in native]
     scoped = trace["CONTEXT"].scoped_flows()
     eligible_keys = {flow_scope_identity(row) for row in scoped}
     selected = jobs.calculate(job, job["allowlist"])
+    pool = verified_pool(case, native, selected, job["candidate_selection"])
+    ranks = {c.candidate_ip: i for i, c in enumerate(pool, 1)}
+    priorities = review_priorities(
+        pool,
+        scoped,
+        trace["CONTEXT"],
+        trace["POST_DETECTOR_GATE"],
+        trace.get("POLICY_WARNINGS", set()),
+    )
+    comparison = compare_review(pool, priorities, case.job.analysis.max_candidates, ai_limit)
     publication = publish_case(job, selected, local_publication)
     ai_input = publication["candidates"] if local_publication else selected
     ai_selected, inventory, summary = _shadow_candidate_selection(job, ai_input, ai_limit)
     ai_peers = {candidate["candidate_ip"] for candidate in ai_selected}
-    matches = tuple(exclusive_evidence(case, rows) for rows in (raw, scored, selected))
+    selected_credit = retained_credit(case, scored_credit, scored, selected)
+    matches = raw_credit, scored_credit, selected_credit
+    # Policy filtering can restore a signal without establishing an episode owner.
+    c2_peers = raw_peers | scored_peers | _gate_c2_peers(trace["POST_DETECTOR_GATE"])
     ledger = [
-        episode_result(case, episode, raw, scored, matches, ai_peers, eligible_keys)
+        episode_result(case, episode, c2_peers, scored, matches, ai_peers, eligible_keys)
         for episode in case.episodes
     ]
-    bind_detector_credit(case, ledger, trace["POST_DETECTOR_GATE"])
-    bind_publication_credit(case, ledger, publication, local_publication)
+    bind_detector_credit(links, ledger, trace["POST_DETECTOR_GATE"], selected, ranks, scored_peers)
+    _bind_context(ledger, priorities)
+    bind_review(ledger, comparison)
+    bind_publication_credit(case, ledger, publication, local_publication, selected, selected_credit)
     publication.pop("candidates")
     return {
         "case_id": case.case_id,
@@ -68,6 +121,7 @@ def analyze_case(case: EvaluationCase, ai_limit: int, local_publication: bool) -
         "configuration_sha256": canonical_digest(job["analysis"]),
         "selected_peers": [row["candidate_ip"] for row in selected],
         "candidate_selection": job["candidate_selection"],
+        "policy_warnings": sorted(trace.get("POLICY_WARNINGS", ())),
         "publication": publication,
         "stage_trace": {
             "input_record_count": len(case.job.flow_records),
@@ -77,6 +131,7 @@ def analyze_case(case: EvaluationCase, ai_limit: int, local_publication: bool) -
             "selected_candidate_count": len(selected),
         },
         "shadow_selection": summary,
+        "review_comparison": comparison,
         "shadow_selected_peers": sorted(ai_peers),
         "shadow_pool_peers": sorted({row["external_ip"] for row in inventory}),
         "miss_ledger": ledger,
@@ -87,16 +142,41 @@ def analyze_case(case: EvaluationCase, ai_limit: int, local_publication: bool) -
     }
 
 
-def bind_detector_credit(
-    case: EvaluationCase, ledger: list[dict[str, Any]], evidence: list[Any]
-) -> None:
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for item in evidence:
-        grouped.setdefault(item.candidate_ip, []).append(asdict(item))
-    candidates = [{"candidate_ip": peer, "evidence": rows} for peer, rows in grouped.items()]
-    matches = exclusive_evidence(case, candidates)
+def _bind_context(ledger: list[dict[str, Any]], priorities: dict[str, Priority]) -> None:
     for row in ledger:
-        row["post_detector_gate_evidence"] = bool(matches[row["episode_id"]])
+        profile = priorities.get(row["peer"]) if row["policy_scored_evidence"] else None
+        row["review_context"] = profile.report() if profile else None
+
+
+def bind_detector_credit(
+    links: EpisodeLinks,
+    ledger: list[dict[str, Any]],
+    evidence: list[Any],
+    selected: list[dict[str, Any]],
+    ranks: dict[str, int],
+    scored_peers: set[str],
+) -> None:
+    grouped: dict[str, list[Any]] = {}
+    for item in evidence:
+        grouped.setdefault(item.candidate_ip, []).append(item)
+    matches = links.match(grouped.items())
+    previous = exclusive_evidence(links.case, selected)
+    for row in ledger:
+        key = row["episode_id"]
+        row["eligible_peer_rank"] = ranks.get(row["peer"])
+        row["post_detector_gate_evidence"] = bool(matches[key])
+        row["gate_detectors"] = sorted(set(matches[key].values()))
+        row["legacy_match_selected"] = bool(previous[key])
+        row["reason"] = _gate_reason(row, scored_peers)
+
+
+def _gate_reason(row: dict[str, Any], scored_peers: set[str]) -> str:
+    if row["post_detector_gate_evidence"] and row["reason"] in {
+        "ATTRIBUTION_UNRESOLVED",
+        "NO_C2_EVIDENCE",
+    }:
+        return "SERVICE_NOT_RETAINED" if row["peer"] in scored_peers else "GATED_NOT_SCORED"
+    return str(row["reason"])
 
 
 def publish_case(
@@ -119,15 +199,26 @@ def bind_publication_credit(
     ledger: list[dict[str, Any]],
     publication: dict[str, Any],
     enabled: bool,
+    selected: list[dict[str, Any]],
+    selected_credit: Credit,
 ) -> None:
     verified = (
         publication["status"] == "COMPLETED"
         and publication.get("acknowledged") is True
         and publication.get("readback_verified") is True
     )
-    matches = exclusive_evidence(case, publication["candidates"] if verified else [])
+    matches = retained_credit(
+        case, selected_credit, selected, publication["candidates"] if verified else [], stored=True
+    )
     for row in ledger:
-        row["locally_published"] = bool(matches[row["episode_id"]]) if enabled else None
+        _publication_result(row, matches, enabled)
+
+
+def _publication_result(row: dict[str, Any], matches: Credit, enabled: bool) -> None:
+    row["locally_published"] = bool(matches[row["episode_id"]]) if enabled else None
+    if enabled and row["selected"] and not row["locally_published"]:
+        # A discovery or stale readback for the same IP cannot give rule credit.
+        row.update(ai_selected=False, ai_reason="PUBLICATION_UNVERIFIED")
 
 
 def flow_scope_identity(row: Any) -> tuple[Any, ...]:
@@ -138,9 +229,9 @@ def flow_scope_identity(row: Any) -> tuple[Any, ...]:
 def episode_result(
     case: EvaluationCase,
     episode: Episode,
-    raw: list[dict[str, Any]],
+    c2_peers: set[str],
     scored: list[dict[str, Any]],
-    matches: tuple[dict[str, list[str]], ...],
+    matches: tuple[Credit, Credit, Credit],
     ai_peers: set[str],
     eligible_keys: set[tuple[Any, ...]],
 ) -> dict[str, Any]:
@@ -148,7 +239,7 @@ def episode_result(
     eligible = sum(flow_scope_identity(row) in eligible_keys for row in observations)
     raw_refs, scored_refs, selected_refs = (stage[episode.episode_id] for stage in matches)
     reason = miss_reason(
-        case, episode, bool(observations), raw_refs, scored_refs, selected_refs, raw, scored
+        case, episode, bool(observations), raw_refs, scored_refs, selected_refs, c2_peers, scored
     )
     if observations and not eligible:
         reason = "INPUT_FILTERED"
@@ -157,13 +248,17 @@ def episode_result(
         "episode_id": episode.episode_id,
         "peer": episode.peer,
         "label": episode.label,
+        "control_group": episode.control_group,
         "observed": bool(observations),
         "observed_record_count": len(observations),
         "input_eligible_record_count": eligible,
         "without_allowlist_evidence": bool(raw_refs),
         "policy_scored_evidence": bool(scored_refs),
         "selected": bool(selected_refs),
-        "evidence_refs": selected_refs,
+        "evidence_refs": list(selected_refs),
+        "without_allowlist_detectors": sorted(set(raw_refs.values())),
+        "scored_detectors": sorted(set(scored_refs.values())),
+        "selected_detectors": sorted(set(selected_refs.values())),
         "ai_selected": bool(selected_refs) and episode.peer in ai_peers,
         "reason": reason,
         "ai_reason": "NOT_EXECUTED"
@@ -176,28 +271,77 @@ def miss_reason(
     case: EvaluationCase,
     episode: Episode,
     observed: bool,
-    raw_refs: list[str],
-    scored_refs: list[str],
-    selected_refs: list[str],
-    raw: list[dict[str, Any]],
+    raw_refs: dict[str, str],
+    scored_refs: dict[str, str],
+    selected_refs: dict[str, str],
+    c2_peers: set[str],
     scored: list[dict[str, Any]],
 ) -> str:
     if not observed:
         return "NOT_OBSERVED"
     if selected_refs:
         return "SELECTED"
-    if not raw_refs:
-        return (
-            "ATTRIBUTION_UNRESOLVED"
-            if any(row["candidate_ip"] == episode.peer for row in raw)
-            else "NO_C2_EVIDENCE"
-        )
     if not scored_refs:
-        return "POLICY_CONTEXT_EFFECT"
+        if raw_refs:
+            return "POLICY_CONTEXT_EFFECT"
+        return "ATTRIBUTION_UNRESOLVED" if episode.peer in c2_peers else "NO_C2_EVIDENCE"
     candidate = next(row for row in scored if row["candidate_ip"] == episode.peer)
     if candidate["score"] < case.job.analysis.minimum_candidate_score:
         return "BELOW_THRESHOLD"
     return "CANDIDATE_LIMIT"
+
+
+def _matcher_delta(rows: list[dict[str, Any]]) -> dict[str, int]:
+    return {
+        "previous": sum(r["legacy_match_selected"] for r in rows),
+        "current": sum(r["selected"] for r in rows),
+        "gained": sum(r["selected"] and not r["legacy_match_selected"] for r in rows),
+        "lost": sum(r["legacy_match_selected"] and not r["selected"] for r in rows),
+    }
+
+
+def _detector_episodes(positive: list[dict[str, Any]]) -> dict[str, Any]:
+    # A detector can support an episode at several stages, but only once per stage.
+    stages = ("gate", "without_allowlist", "scored", "selected")
+    counts: dict[str, Counter[str]] = {}
+    reasons: dict[str, Counter[str]] = {}
+    for row in positive:
+        touched = set()
+        if row["legacy_match_selected"]:
+            # Only this detector was attributable under the previous matcher.
+            name = "single_host_composite_beacon"
+            counts.setdefault(name, Counter())["previous_selected"] += 1
+            touched.add(name)
+        for stage in stages:
+            for name in row[f"{stage}_detectors"]:
+                counts.setdefault(name, Counter())[stage] += 1
+                touched.add(name)
+        for name in touched:
+            if not row["selected"]:
+                reasons.setdefault(name, Counter())[row["reason"]] += 1
+    return {
+        name: {
+            **{stage: counts[name][stage] for stage in stages},
+            "previous_selected": counts[name]["previous_selected"],
+            "matcher_delta": counts[name]["selected"] - counts[name]["previous_selected"],
+            "miss_reasons": dict(reasons.get(name, {})),
+        }
+        for name in sorted(counts)
+    }
+
+
+def _breakdown(ledger: list[dict[str, Any]], positive: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "confirmed_c2_miss_reasons": dict(
+            Counter(r["reason"] for r in positive if not r["selected"])
+        ),
+        "detector_episodes": _detector_episodes(positive),
+        "benign_controls": benign_controls(ledger),
+        "matcher_delta": {
+            label: _matcher_delta([row for row in ledger if row["label"] == label])
+            for label in ("CONFIRMED_C2", "CONFIRMED_BENIGN", "UNKNOWN")
+        },
+    }
 
 
 def summarize(ledger: list[dict[str, Any]]) -> dict[str, Any]:
@@ -224,6 +368,7 @@ def summarize(ledger: list[dict[str, Any]]) -> dict[str, Any]:
         "true_positive_episodes": tp,
         "false_positive_episodes": fp,
         "false_negative_episodes": len(positive) - tp,
+        **_breakdown(ledger, positive),
         "fp_per_100_host_days": None,
         "final_verdict_recall": None,
     }
@@ -267,6 +412,7 @@ def evaluate_manifest(
         raise ValueError("requested split has no cases")
     ledger = [row for case in cases for row in case.pop("miss_ledger")]
     metrics = summarize(ledger)
+    metrics["review_effect"] = review_effect(cases, ledger)
     metrics["auxiliary_ip_selection_recall"] = ip_recall(manifest, split, cases)
     positive = [row for row in ledger if row["label"] == "CONFIRMED_C2"]
     metrics["local_publication_episode_recall"] = (
@@ -297,8 +443,11 @@ def evaluate_manifest(
             "OFFLINE_NOT_LIVE_CAPTURE_OR_PUBLICATION",
             "HOST_EPOCH_MANIFEST_ASSERTED",
             "ATTRIBUTION_REQUIRES_SINGLE_SERVICE_FULL_EVIDENCE_WINDOW",
-            "ONLY_HOST_SCOPED_SINGLE_HOST_BEACON_1_5_0_ATTRIBUTABLE",
-            "DOMAIN_EPISODES_AND_DISCOVERY_ONLY_EPISODES_UNRESOLVED",
+            "LEGACY_ONLY_HOST_SCOPED_SINGLE_HOST_BEACON_1_5_0_ATTRIBUTABLE",
+            "SERVICE_V1_REQUIRES_EXCLUSIVE_LINKED_BEACON_OR_PORT_EVIDENCE",
+            "DISCOVERY_ONLY_EPISODES_UNRESOLVED",
+            "REVIEW_COMPARISON_IS_RULE_ONLY_COUNTERFACTUAL_NOT_PUBLICATION",
+            "CADENCE_ONLY_IS_NOT_A_BENIGN_VERDICT",
             "WITHOUT_ALLOWLIST_IS_COUNTERFACTUAL_NOT_PRE_FILTER_TRACE",
             "MODEL_VERDICTS_AND_HISTORICAL_BASELINE_NOT_EXECUTED",
             "HOST_DAY_EXPOSURE_AND_CONFIDENCE_INTERVALS_NOT_MEASURED",
