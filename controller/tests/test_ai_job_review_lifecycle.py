@@ -58,6 +58,18 @@ def wait_for(fn, seconds=4):
     raise AssertionError("bounded owner wait expired")
 
 
+def assert_publication_outcome(saved, outcome, boundary, late):
+    if not late:
+        assert saved.status == "COMPLETED" and outcome.acknowledge_exit
+        assert outcome.code is None
+    elif boundary == "broker_encode":
+        assert saved.status == "PARTIAL" and outcome.acknowledge_exit
+        assert saved.result.reason == outcome.code == "DEADLINE_EXCEEDED"
+    else:
+        assert saved.status == "VALIDATING" and saved.result is None
+        assert not outcome.acknowledge_exit and outcome.code == "STALE_CLAIM"
+
+
 @pytest.mark.parametrize("boundary", ["broker_encode", "store_document", "state_write"])
 @pytest.mark.parametrize("late", [False, True])
 def test_original_monotonic_deadline_at_final_publication(repo, monkeypatch, boundary, late):
@@ -65,14 +77,17 @@ def test_original_monotonic_deadline_at_final_publication(repo, monkeypatch, bou
         svc = service_for(repo, gateway)
         run, _ = svc.admit("alice", "job", request_for())
         claim = svc.store.claim("worker")
-        deadline = time.monotonic() + 2
+        # Test the original two-second deadline, not the runner's SQLite fsync speed.
+        # The scripted gateway, broker and store consume the same absolute deadline.
+        now = 1000.0
+        deadline = now + 2
+        clock = SimpleNamespace(monotonic=lambda: now)
         fired = []
 
-        def pause():
-            assert time.monotonic() < deadline, "setup: target was not reached before deadline"
-            fired.append(time.monotonic())
-            if late:
-                time.sleep(max(0, deadline - time.monotonic()) + 0.03)
+        def reach_boundary():
+            nonlocal now
+            fired.append(now)
+            now = deadline if late else deadline - 0.001
 
         if boundary == "broker_encode":
             old = broker._wire
@@ -80,7 +95,7 @@ def test_original_monotonic_deadline_at_final_publication(repo, monkeypatch, bou
             def encode(v):
                 raw = old(v)
                 if getattr(v, "kind", None) == "RESULT" and v.reason is None:
-                    pause()
+                    reach_boundary()
                 return raw
 
             monkeypatch.setattr(broker, "_wire", encode)
@@ -91,7 +106,7 @@ def test_original_monotonic_deadline_at_final_publication(repo, monkeypatch, bou
                 value = old(raw, limit)
                 obj = json.loads(raw)
                 if obj.get("kind") == "RESULT" and obj.get("reason") is None:
-                    pause()
+                    reach_boundary()
                 return value
 
             monkeypatch.setattr(custody, "_document", document)
@@ -100,30 +115,30 @@ def test_original_monotonic_deadline_at_final_publication(repo, monkeypatch, bou
 
             def write(tx, kind_, identifier, value):
                 if kind_ == "ai_job_investigation_state_v1" and value.get("status") == "COMPLETED":
-                    pause()
+                    reach_boundary()
                 return old(tx, kind_, identifier, value)
 
             monkeypatch.setattr(svc.store, "_write", write)
-        outcome = svc.execute_claim(claim, deadline_monotonic=deadline)
+        # Replace module references only; leave asyncio, the lease clock and SQLite real.
+        with monkeypatch.context() as scoped:
+            for module in (broker, custody, gateway_module):
+                scoped.setattr(module, "time", clock)
+            outcome = svc.execute_claim(claim, deadline_monotonic=deadline)
+        assert broker.time is custody.time is gateway_module.time is time
+        assert len(fired) == 1 and fired[0] < deadline
+        assert len(calls) == 3
         saved = svc.get("alice", "job", run.id)
         OBSERVATIONS[key(repo, f"deadline:{boundary}:{late}")] = dict(
             fired=fired,
             deadline=deadline,
-            exit_time=time.monotonic(),
+            exit_time=clock.monotonic(),
             status=saved.status,
             reason=getattr(saved.result, "reason", None),
             outcome=outcome.code,
             ack=outcome.acknowledge_exit,
             model_calls=len(calls),
         )
-        assert len(fired) == 1
-        assert len(calls) == 3
-        if late:
-            assert saved.status != "COMPLETED", (
-                "late synchronous publication persisted COMPLETED after original deadline"
-            )
-        else:
-            assert saved.status == "COMPLETED" and outcome.acknowledge_exit
+        assert_publication_outcome(saved, outcome, boundary, late)
 
 
 @pytest.mark.parametrize("fault", ["rollback", "ambiguous", "on_time_commit"])
@@ -174,7 +189,7 @@ def exercise_sqlite_final_transaction(tmp_path, monkeypatch, fault, delay_second
             svc = service_for(repo, gateway)
             run, _ = svc.admit("alice", "job", request_for())
             claim = svc.store.claim("worker")
-            # Same budget as the ordinary owner; real deadline tests remain separate.
+            # Same budget as the ordinary owner; deadline boundary tests remain separate.
             deadline = time.monotonic() + 300
             events, fences = [], []
             counts = dict.fromkeys(
