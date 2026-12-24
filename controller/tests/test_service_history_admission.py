@@ -33,6 +33,169 @@ def inputs(
     return dto.HistoricalAdmissionInput(**data), snapshots
 
 
+def test_history_flow_addresses_are_parsed_once_in_each_projection(monkeypatch):
+    from c2hunter_controller import historical_source as source
+
+    value, _ = inputs(count=0)
+    binding = value.target.source_binding()
+    unique = {ip for f in value.target.strict_flows for ip in (f.source_ip, f.destination_ip)}
+    calls = []
+    parse = source.ip_address
+
+    def tracked(address):
+        calls.append(address)
+        return parse(address)
+
+    monkeypatch.setattr(source, "ip_address", tracked)
+    for _ in range(2):
+        calls.clear()
+        assert source._flows(binding) == value.target.strict_flows
+        assert sorted(calls) == sorted(unique)
+    # Do not borrow a classification from a previous call under another scope.
+    displaced = binding.model_copy(update={"internal_networks": ("0.0.0.0/0",)})
+    assert source._flows(displaced) == value.target.strict_flows
+    assert len(calls) == 2 * len(unique)
+
+
+def test_admission_reuses_declared_field_rules_not_dto_values(monkeypatch):
+    value, refs = inputs()
+    m = admission()
+    expected = m.admit(value, refs, version=m.VERSION)
+    resolve = h.get_origin
+    checks = []
+
+    def track(kind):
+        checks.append(kind)
+        return resolve(kind)
+
+    monkeypatch.setattr(h, "get_origin", track)
+    assert m.admit(value, refs, version=m.VERSION) == expected
+    assert not checks
+    with pytest.raises(ValueError):
+        h.Absent.model_validate({"present": 0})
+    assert h.Absent.model_validate({"present": False}).present is False
+
+
+def test_repeated_flow_preflight_resolves_only_schema_not_measurements(monkeypatch):
+    value, refs = inputs()
+    flow = value.target.strict_flows[0]
+    g._snapshot_flow(flow)
+    original = g.get_origin
+    calls = []
+
+    def record(kind):
+        if kind is int or kind is float or kind is bool or kind is str:
+            calls.append(kind)
+        return original(kind)
+
+    monkeypatch.setattr(g, "get_origin", record)
+    for source in (value.target, *(r.source for r in refs)):
+        for item in source.strict_flows:
+            g._snapshot_flow(item)
+    assert not calls
+    for bad in ({"total_bytes": True}, {"tcp_flags_observed": 1}, {"domain": 7}):
+        with pytest.raises(ValueError, match="BASELINE_GENERATION_MISMATCH"):
+            g._snapshot_flow(replace(flow, **bad))
+
+
+@pytest.mark.parametrize("capacity", [5, 12, 13])
+def test_known_key_refusal_keeps_the_exact_meter_state(capacity):
+    raw = {"source_ip": True}
+    original = h._OriginalBudget(capacity)
+    with pytest.raises(ValueError, match="BASELINE_SOURCE_LIMIT"):
+        original.visit(raw)
+    # Original admission checks the unquoted length before charging the key.
+    assert (original.nodes, original.size) == (2, 3 if capacity < 12 else 14)
+    canonical = dto._CanonicalBudget(capacity)
+    with pytest.raises(dto.HistoricalAIError, match="BASELINE_RUN_SNAPSHOT_LIMIT"):
+        canonical.visit(raw)
+    # The canonical lower bound includes the two quote bytes.
+    assert (canonical.nodes, canonical.size, canonical.active) == (2, 3, set())
+
+
+def test_schema_keys_keep_node_and_byte_charges_without_repeated_encoding(monkeypatch):
+    value, refs = inputs()
+    m = admission()
+    expected = m.admit(value, refs, version=m.VERSION)
+    measured = []
+    original = h._plain_string_bytes
+
+    def track(text):
+        if text in ("source_ip", "destination_ip", "flow_records"):
+            measured.append(text)
+        return original(text)
+
+    monkeypatch.setattr(h, "_plain_string_bytes", track)
+    assert m.admit(value, refs, version=m.VERSION) == expected
+    assert not measured
+    for budget in (h._OriginalBudget(128), dto._CanonicalBudget(128)):
+        budget.visit({"source_ip": "example", "destination_ip": None})
+        assert budget.nodes == 5
+        assert budget.size == len('{"source_ip":"example","destination_ip":null}')
+
+
+def test_frozen_row_is_validated_once_at_the_tighter_budget(monkeypatch: pytest.MonkeyPatch):
+    raw = h.FrozenObject((("label", "shared"),))
+    checked = []
+    validate = h._validate_original
+
+    def track(value, **kwargs):
+        if value is raw:
+            checked.append(kwargs.get("max_bytes"))
+        return validate(value, **kwargs)
+
+    monkeypatch.setattr(h, "_validate_original", track)
+    assert h._row_frozen_object(raw) is raw
+    assert checked == [65536]
+    # The prior invocation never makes a changed object valid on the next one.
+    object.__setattr__(raw, "entries", (("label", "x" * 65536),))
+    with pytest.raises(ValueError, match="BASELINE_SOURCE_LIMIT"):
+        h._row_frozen_object(raw)
+
+
+def test_history_budget_common_strings_need_no_json_copies_or_per_character_charges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    text = 'service "updates" \\ name' * 2500
+    size = len(json.dumps(text, ensure_ascii=False).encode())
+    budget = dto._CanonicalBudget(size)
+    calls = []
+    charge = budget.add
+
+    def record(amount: int) -> None:
+        calls.append(amount)
+        charge(amount)
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("serialized an ASCII history scalar to measure it")
+
+    monkeypatch.setattr(budget, "add", record)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(h.json, "dumps", unexpected)
+        assert h._validate_original(text, max_bytes=size) == size
+    budget.visit(text)
+    assert budget.size == size and len(calls) == 1
+    with pytest.raises(ValueError, match="BASELINE_SOURCE_LIMIT"):
+        h._validate_original(text, max_bytes=size - 1)
+    with pytest.raises(dto.HistoricalAIError, match="BASELINE_RUN_SNAPSHOT_LIMIT"):
+        dto._CanonicalBudget(size - 1).visit(text)
+
+
+@pytest.mark.parametrize("text", ["", "normal", "\\", '"', "도메인🦉", "\u2028", "é"])
+def test_history_string_byte_limits_match_original_encoding(text: str) -> None:
+    expected = len(json.dumps(text, ensure_ascii=False).encode())
+    assert h._validate_original(text, max_bytes=expected) == expected
+    budget = dto._CanonicalBudget(expected)
+    budget.visit(text)
+    assert budget.size == expected
+
+
+@pytest.mark.parametrize("text", ["\x00", "\x1f", "\x7f", "\x9f", "\ud800"])
+def test_history_original_still_rejects_control_and_surrogate_characters(text: str) -> None:
+    with pytest.raises(ValueError, match="BASELINE_SOURCE_INVALID"):
+        h._validate_original("prefix" + text)
+
+
 def test_active_reference_must_bind_named_version_and_reviewed_receipts() -> None:
     value, refs = inputs()
     module = admission()

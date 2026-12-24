@@ -104,6 +104,32 @@ def test_compound_txt_observation_includes_ordinary_twins_and_exact_threshold() 
     assert _one(_series(labels[:3] + (labels[0], labels[1].upper()))).supported is False
 
 
+def test_unrelated_short_name_cannot_supply_the_fourth_distinct_label() -> None:
+    labels = (_label(0), _label(0).upper(), _label(1), _label(2), "normal")
+    signal = _one(_series(labels))
+    metrics = dict(signal.metrics)
+    assert metrics["distinct_labels"] == metrics["long_diverse"] == 4
+    assert metrics["txt_replies"] == signal.samples == 5
+    assert signal.supported is False
+
+
+@pytest.mark.parametrize("missing", [0, 3, 4])
+@pytest.mark.parametrize("nx", [False, True])
+def test_reply_and_label_must_support_the_same_questions(missing: int, nx: bool) -> None:
+    labels = tuple(_label(i) for i in range(4)) + ("normal",)
+    parts = []
+    for i, label in enumerate(labels):
+        answers = () if nx or i == missing else (_answer(b"\x01a"),)
+        code = 3 if nx and i != missing else 0
+        parts.extend(_pair(f"{label}.cache.test", index=i, rcode=code, answers=answers))
+    signal = _one(tuple(parts))
+    metrics = dict(signal.metrics)
+    assert signal.ordinals == (0, 2, 4, 6, 8) and signal.warnings == ()
+    assert metrics["paired"] == metrics["distinct_labels"] == 5
+    assert metrics["long_diverse"] == metrics["nxdomain" if nx else "txt_replies"] == 4
+    assert signal.supported is (missing == 4)
+
+
 def test_length_and_entropy_must_be_joint_on_each_label() -> None:
     exact = "abcdefghijkl" * 2 + "abcd" * 2
     labels = tuple(exact[i:] + exact[:i] for i in range(5))
@@ -214,6 +240,30 @@ def test_unanswered_questions_are_not_zero_or_evidence_against_support() -> None
     orphan = _analyze(parts[1::2])
     assert orphan.unavailable == 0 and not orphan.signals
     assert "QUESTION_UNAVAILABLE" in orphan.warnings
+
+
+def test_equal_unanswered_metrics_share_storage_without_merging_dns_observations() -> None:
+    parts = (
+        _pair("item.one.test")[0],
+        _pair("item.two.test", index=1)[0],
+        _pair("item.three.test", kind=1, index=2)[0],
+        _pair("weekly.four.test", index=3)[0],
+        *_pair("item.five.test", index=4),
+        _pair("item.six.test", index=5)[0],
+        _pair("item.six.test", index=66)[0],
+    )
+    group = _analyze(parts)
+    assert group.unavailable == 6
+    assert [s.ordinals for s in group.signals] == [(0,), (2,), (4,), (6,), (8,), (10,)]
+    assert all(s.supported is None for s in group.signals)
+    first, second, address, other, paired, split = group.signals
+    assert first.metrics is second.metrics
+    assert dict(first.metrics)["txt_replies"] is None
+    assert dict(address.metrics)["a_queries"] == 1
+    assert dict(other.metrics)["min_label_bytes"] == 6
+    assert dict(paired.metrics)["txt_replies"] == 1
+    assert dict(split.metrics)["total_samples"] == 2
+    assert _analyze(parts).signals[0].metrics is not first.metrics
 
 
 def test_full_identity_including_direction_survives_interleaving_and_case() -> None:

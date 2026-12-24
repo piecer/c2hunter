@@ -132,7 +132,7 @@ def _finite_nonnegative(value: object) -> bool:
     )
 
 
-def _valid_row(flow: Flow) -> bool:
+def _valid_shape(flow: Flow) -> bool:
     if (
         any(
             not isinstance(value, str) or len(value) > MAX_FIELD_CHARS
@@ -154,6 +154,10 @@ def _valid_row(flow: Flow) -> bool:
         for port in (flow.source_port, flow.destination_port)
     ):
         return False
+    return True
+
+
+def _valid_counters(flow: Flow) -> bool:
     if not all(
         _finite_nonnegative(value)
         for value in (
@@ -177,6 +181,13 @@ def _valid_row(flow: Flow) -> bool:
         or flow.duration_seconds > 31_536_000
     ):
         return False
+    return True
+
+
+def _valid_measurements(flow: Flow) -> bool:
+    """Both callers must separately validate both literal IP addresses."""
+    if not _valid_shape(flow) or not _valid_counters(flow):
+        return False
     try:
         if flow.timestamp.utcoffset() is None:
             return False
@@ -190,6 +201,15 @@ def _valid_row(flow: Flow) -> bool:
             ):
                 return False
             flow.timestamp + timedelta(microseconds=offset)
+    except (AttributeError, OverflowError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _valid_row(flow: Flow) -> bool:
+    if not _valid_measurements(flow):
+        return False
+    try:
         ip_address(flow.source_ip)
         ip_address(flow.destination_ip)
     except (AttributeError, OverflowError, TypeError, ValueError):

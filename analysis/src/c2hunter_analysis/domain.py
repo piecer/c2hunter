@@ -32,25 +32,36 @@ def service_address(value: str) -> str:
 
 
 class ServiceAddressPool:
-    """Own only changed spellings for one dataset, across both endpoint roles."""
+    """Own changed spellings and a bounded validation memo for one dataset."""
 
     # Two new keys per fully supported row. Never evict: already built Flows
     # would still retain an evicted string when its next alias arrived.
     _LIMIT = 16_384
+    _VALIDATED_LIMIT = 512
 
     def __init__(self) -> None:
         self._changed: dict[str, str] = {}
+        self._validated: set[str] = set()
 
     def admit(self, value: object) -> str:
         # Stored captures bypass the request model. Unlike comparison against
         # historical policy entries, never fall back to a literal on bad input.
         if not isinstance(value, str) or len(value) > 45 or "%" in value:
             raise ValueError("service-v1 requires unscoped IP endpoints")
+        if type(value) is str and value in self._validated:
+            return value
+        return self._parse(value)
+
+    def _parse(self, value: str) -> str:
         try:
             canonical = str(ip_address(value))
         except ValueError:
             raise ValueError("service-v1 requires unscoped IP endpoints") from None
         if canonical == value:
+            # Preserve each caller's actual string object. Do not spend alias
+            # capacity or retain further literals after the fast path fills.
+            if type(value) is str and len(self._validated) < self._VALIDATED_LIMIT:
+                self._validated.add(value)
             return value
         prior = self._changed.get(canonical)
         if prior is not None:

@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from ipaddress import ip_address, ip_network
+from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 
 from ._service_types import AMBIGUOUS_HTTP_PAYLOAD, Event, Key, Lease, Period, Series
 from .behavior_baseline import (
@@ -29,6 +29,8 @@ from .tcp_sessions import qualified_candidate_groups
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _TICK = timedelta(microseconds=1)
 _Leases = dict[tuple[str, str, str], set[Lease]]
+_Names = dict[str, str | None]
+_MAX_LITERALS = 256  # Overflow only costs another parse.
 _MAX_ROWS_PER_STREAM = 128
 _MAX_SERVICE_KEYS = 128
 _MAX_EVENTS_PER_KEY = 128
@@ -47,10 +49,23 @@ def _name(raw: str | None) -> str | None:
     return domain if domain and "." in domain else None
 
 
+def _normalized(raw: str | None, names: _Names) -> str | None:
+    if raw is None:
+        return None
+    if type(raw) is not str or len(raw) > 255:
+        return _name(raw)
+    if raw not in names:
+        if len(names) >= _MAX_LITERALS:
+            return _name(raw)
+        names[raw] = _name(raw)
+    return names[raw]
+
+
 def _lease_index(leases: tuple[Lease, ...]) -> _Leases:
     index: _Leases = defaultdict(set)
+    names: _Names = {}
     for lease in leases:
-        if domain := _name(lease.domain):
+        if domain := _normalized(lease.domain, names):
             index[lease.host, lease.peer, domain].add(lease)
     return index
 
@@ -102,28 +117,43 @@ class _Evidence:
         return Series(key, events, tuple(sorted(self.warnings)))
 
 
+def _inside(
+    peer: str, networks: tuple[IPv4Network | IPv6Network, ...], cache: dict[str, bool]
+) -> bool:
+    cacheable = type(peer) is str and len(peer) <= 45
+    if cacheable and peer in cache:
+        return cache[peer]
+    address = ip_address(peer)
+    inside = any(address in net for net in networks)
+    if cacheable and len(cache) < _MAX_LITERALS:
+        cache[peer] = inside
+    return inside
+
+
 def _groups(request: BaselineBuildInput) -> dict[StreamKey, list[Flow]]:
     """Charge each raw baseline stream, both ways and before qualification or policy."""
     epochs = {host.ip: host.epoch for host in request.scope.hosts}
     networks = tuple(ip_network(n) for n in request.scope.internal_networks)
-    groups: dict[StreamKey, list[Flow]] = defaultdict(list)
+    groups: dict[StreamKey, list[Flow]] = {}
+    internal: dict[str, bool] = {}
     counts: Counter[str] = Counter()
     for row in request.flows:
         outbound = row.source_ip in epochs
         host = row.source_ip if outbound else row.destination_ip
         peer = row.destination_ip if outbound else row.source_ip
-        address = ip_address(peer)
-        if host not in epochs or any(address in net for net in networks):
+        if _inside(peer, networks, internal) or host not in epochs:
             continue
         port = row.destination_port if outbound else row.source_port
         stream = StreamKey(host, epochs[host], peer, row.protocol.upper(), port)
-        if stream not in groups:
+        rows = groups.get(stream)
+        if rows is None:
             counts[peer] += 1
             if counts[peer] > MAX_STREAMS_PER_PEER:
                 raise ValueError("SERVICE_LIMIT")
-        if len(groups[stream]) >= _MAX_ROWS_PER_STREAM:
+            groups[stream] = rows = []
+        if len(rows) >= _MAX_ROWS_PER_STREAM:
             raise ValueError("SERVICE_LIMIT")
-        groups[stream].append(row)
+        rows.append(row)
     return groups
 
 
@@ -175,11 +205,17 @@ class _Connection:
     warnings: set[str] = field(default_factory=set)
 
     def observe(
-        self, row: Flow, outbound: bool, client: int | None, peer: str, ambiguous_http: bool
+        self,
+        row: Flow,
+        outbound: bool,
+        client: int | None,
+        peer: str,
+        ambiguous_http: bool,
+        names: _Names,
     ) -> None:
         if boundary := _tcp_boundary(row):
             self.boundaries.append(boundary)
-        domain = _name(row.domain)
+        domain = _normalized(row.domain, names)
         if domain is not None:
             self.names.add(domain)
         elif row.domain is not None or (outbound and row.payload_length != 0):
@@ -263,6 +299,7 @@ def _connections(
     ambiguous_http: set[int],
     rules: _ObservationRules,
     incomplete: _Incomplete,
+    names: _Names,
 ) -> list[_Connection]:
     clients: dict[int | None, _Connection] = defaultdict(_Connection)
     for row in rows:
@@ -278,7 +315,9 @@ def _connections(
         elif id(row) not in qualified:
             connection.warnings.add("UNQUALIFIED")
         else:
-            connection.observe(row, outbound, client, stream.peer_ip, id(row) in ambiguous_http)
+            connection.observe(
+                row, outbound, client, stream.peer_ip, id(row) in ambiguous_http, names
+            )
     portless = replace(stream, service_port=None)
     for client, connection in clients.items():
         if not client:
@@ -324,6 +363,7 @@ def _eligible_connections(
         qualified.intersection_update(_qualified(request, tcp_parameters))
     addresses = tuple(e for e in entries if e.type in ("IP", "CIDR"))
     rules = _ObservationRules(tuple(e for e in entries if e.type in _OBSERVATION_RULES))
+    names: _Names = {}
     for stream, rows in groups.items():
         if reason := _exclusion(request, stream, addresses):
             warnings.add(reason)
@@ -332,7 +372,9 @@ def _eligible_connections(
         if not profile or not profile.service_port or profile.protocol not in ("TCP", "UDP"):
             warnings.add("PROFILE_EXCLUDED")
             continue
-        for connection in _connections(stream, rows, qualified, ambiguous_http, rules, incomplete):
+        for connection in _connections(
+            stream, rows, qualified, ambiguous_http, rules, incomplete, names
+        ):
             connection.attach(warnings)
             warnings.update(connection.warnings)
             yield profile, connection

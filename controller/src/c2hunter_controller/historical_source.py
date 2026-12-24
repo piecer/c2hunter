@@ -12,7 +12,7 @@ from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache, wraps
-from ipaddress import ip_address, ip_network
+from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from types import MappingProxyType
 from typing import Annotated, Any, Self, cast, get_args, get_type_hints
 
@@ -264,11 +264,34 @@ def _source_state(binding: h.SourceBindingProjection) -> None:
             raise SourceInputError("BASELINE_SOURCE_LINEAGE_INVALID")
 
 
-def _preflight(binding: h.SourceBindingProjection) -> None:
+class _AddressScope:
+    """One source and fixed network set. Cache no row or admission decisions."""
+
+    def __init__(self, networks: tuple[str, ...]) -> None:
+        self.networks = tuple(ip_network(n) for n in networks)
+        self.seen: dict[str, tuple[IPv4Address | IPv6Address, bool]] = {}
+
+    def internal(self, value: str) -> bool:
+        cacheable = type(value) is str and len(value) <= 45
+        if cacheable and value in self.seen:
+            return self.seen[value][1]
+        parsed = ip_address(value)
+        result = any(parsed in network for network in self.networks)
+        if cacheable and len(self.seen) < 512:
+            self.seen[value] = parsed, result
+        return result
+
+    def canonical(self, value: str) -> str:
+        if type(value) is str and len(value) <= 45 and value in self.seen:
+            return str(self.seen[value][0])
+        return str(ip_address(value))
+
+
+def _preflight(binding: h.SourceBindingProjection) -> _AddressScope:
     """Accepted raw-presence/type checks already ran; close pure raw budgets
     before constructing or normalizing any Flow, not after the first prefix."""
     total_syn = 0
-    networks = tuple(ip_network(n) for n in binding.internal_networks)
+    addresses = _AddressScope(binding.internal_networks)
     for original in binding.original.flow_records:
         raw = dict(original.fields.entries)
         observations = raw.get("tcp_syn_only_observations")
@@ -309,8 +332,8 @@ def _preflight(binding: h.SourceBindingProjection) -> None:
         direction = cast("str", raw["direction"]).upper()
         if direction not in {"UNKNOWN", "INBOUND", "OUTBOUND"}:
             raise b.BaselineInputError()
-        outgoing = any(ip_address(cast("str", raw["source_ip"])) in n for n in networks)
-        incoming = any(ip_address(cast("str", raw["destination_ip"])) in n for n in networks)
+        outgoing = addresses.internal(cast("str", raw["source_ip"]))
+        incoming = addresses.internal(cast("str", raw["destination_ip"]))
         if outgoing != incoming and direction not in {
             "UNKNOWN",
             "OUTBOUND" if outgoing else "INBOUND",
@@ -328,16 +351,17 @@ def _preflight(binding: h.SourceBindingProjection) -> None:
         for name in ("payload_hash", "last_payload_hash", "payload_prefix_hash", "payload_simhash"):
             if raw.get(name) is not None:
                 b._text(raw[name], 256)
+    return addresses
 
 
 def _flows(binding: h.SourceBindingProjection) -> tuple[Flow, ...]:
-    _preflight(binding)
+    addresses = _preflight(binding)
     result = []
     for original in binding.original.flow_records:
         raw = cast("dict[str, Any]", h.thaw_original_json(original.fields))
         raw["timestamp"] = _utc(raw["timestamp"])
-        raw["source_ip"] = str(ip_address(raw["source_ip"]))
-        raw["destination_ip"] = str(ip_address(raw["destination_ip"]))
+        raw["source_ip"] = addresses.canonical(raw["source_ip"])
+        raw["destination_ip"] = addresses.canonical(raw["destination_ip"])
         raw["source_port"] = raw.get("source_port")
         raw["destination_port"] = raw.get("destination_port")
         raw["protocol"] = raw["protocol"].upper()
@@ -515,11 +539,11 @@ def source_build_input(
         )
     elif scope.kind == "EVALUATION":
         raise b.BaselineInputError("BASELINE_SCOPE_MISMATCH")
-    networks = tuple(ip_network(n) for n in scope.internal_networks)
+    addresses = _AddressScope(scope.internal_networks)
     hosts = {host.ip for host in scope.hosts}
     for row in source.strict_flows:
-        source_internal = any(ip_address(row.source_ip) in n for n in networks)
-        destination_internal = any(ip_address(row.destination_ip) in n for n in networks)
+        source_internal = addresses.internal(row.source_ip)
+        destination_internal = addresses.internal(row.destination_ip)
         if (source_internal and row.source_ip not in hosts) or (
             destination_internal and row.destination_ip not in hosts
         ):

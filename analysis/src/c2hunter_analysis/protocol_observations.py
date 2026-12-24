@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -193,17 +195,72 @@ def decode_observation(
     return Observation(kind, state, count, bursts, parser, ())
 
 
+_Replay = dict[tuple[object, ...], Observation]
+_replay: ContextVar[_Replay | None] = ContextVar("observation_replay", default=None)
+
+
+@contextmanager
+def observation_replay() -> Iterator[None]:
+    """Share immutable decodes only during a synchronous, built-in offline replay."""
+    memo: _Replay = {}
+    token = _replay.set(memo)
+    try:
+        yield
+    finally:
+        memo.clear()
+        _replay.reset(token)
+
+
 def record_observation(row: Mapping[str, Any]) -> Observation:
-    return decode_observation(
-        row["c2_observation"],
-        packet_count=row.get("packet_count", 1),
-        total_bytes=row.get("total_bytes", 0),
-        duration_seconds=row.get("duration_seconds", 0.0),
-        protocol=row.get("protocol", ""),
-        source_port=row.get("source_port"),
-        destination_port=row.get("destination_port"),
-        transport_payload_packet_count=row.get("transport_payload_packet_count"),
+    return _decode_record(row, _replay.get())
+
+
+def _decode_record(row: Mapping[str, Any], memo: _Replay | None) -> Observation:
+    raw = row["c2_observation"]
+    packets, size = row.get("packet_count", 1), row.get("total_bytes", 0)
+    duration, protocol = row.get("duration_seconds", 0.0), row.get("protocol", "")
+    src, dst = row.get("source_port"), row.get("destination_port")
+    payload = row.get("transport_payload_packet_count")
+    key = None
+    if memo is not None:
+        key = _replay_key(raw, packets, size, duration, protocol, src, dst, payload)
+        if key is not None and (cached := memo.get(key)) is not None:
+            return cached
+    item = decode_observation(
+        raw,
+        packet_count=packets,
+        total_bytes=size,
+        duration_seconds=duration,
+        protocol=protocol,
+        source_port=src,
+        destination_port=dst,
+        transport_payload_packet_count=payload,
     )
+    if memo is not None and key is not None and len(memo) < 128:
+        memo[key] = item
+    return item
+
+
+def _replay_key(
+    raw: Any,
+    packets: Any,
+    size: Any,
+    duration: Any,
+    protocol: Any,
+    src: Any,
+    dst: Any,
+    payload: Any,
+) -> tuple[object, ...] | None:
+    # Do not hash oversized or arbitrary objects, or equate 1, 1.0 and True.
+    # The occurrence budgets and absolute timestamp checks remain outside the memo.
+    if type(raw) is not str or len(raw) > MAX_LENGTH or type(protocol) is not str:
+        return None
+    if len(protocol) > 16 or type(duration) not in (int, float) or not 0 <= duration <= 31_536_000:
+        return None
+    for value in (packets, size, src, dst, payload):
+        if value is not None and (type(value) is not int or not 0 <= value <= MAX_SAFE):
+            return None
+    return raw, packets, size, type(duration), duration, protocol, src, dst, payload
 
 
 @dataclass(slots=True)

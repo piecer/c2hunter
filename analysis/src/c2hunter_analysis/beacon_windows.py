@@ -5,9 +5,10 @@ and policy. Even a corroborated pattern may be ordinary periodic polling.
 """
 
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from fractions import Fraction
 from itertools import chain, pairwise
+from operator import attrgetter
 
 _Event = tuple[int, int, int, int]  # start_us, end_us, client port, payload bytes
 _Events = tuple[_Event, ...]
@@ -49,12 +50,23 @@ class Window:
     warnings: tuple[str, ...] = ()
 
 
+# The two leading fields label the cut. Project all immutable measurements
+# together rather than rebuilding a keyword dictionary for each wider cut.
+_measurements = attrgetter(*(f.name for f in fields(Window)[2:]))
+
+
+def _integers(start: int, end: int, port: int, size: int) -> bool:
+    return type(start) is type(end) is type(port) is type(size) is int
+
+
 def _valid(events: _Events, start_us: int, end_us: int) -> bool:
     previous = start_us
     for event in events:
-        if len(event) != 4 or any(type(value) is not int for value in event):
+        if len(event) != 4:
             return False
         start, end, port, size = event
+        if not _integers(start, end, port, size):
+            return False
         if not previous <= start <= end <= end_us or not 1 <= port <= 65535 or size <= 0:
             return False
         previous = start
@@ -70,8 +82,33 @@ def _overlap(events: _Events) -> bool:
     return False
 
 
+def _alternating(requests: _Events, replies: _Events, end_us: int) -> list[int] | None:
+    # Whole-stream proof only: each reply lies strictly between its request
+    # and the next request (even on another port). No competing intersection
+    # is possible. Preserve the reverse order used by the general matcher.
+    if len(requests) != len(replies):
+        return None
+    boundary = end_us + 1
+    sizes = []
+    for request, reply in zip(reversed(requests), reversed(replies), strict=True):
+        start, end, port, _ = request
+        at, until, client, size = reply
+        if port != client or not end < at <= end + 2 * _US or until >= boundary:
+            return None
+        sizes.append(size)
+        boundary = start
+    return sizes
+
+
 def _paired_sizes(requests: _Events, inbound: _Events, end_us: int) -> tuple[list[int], bool]:
     """Find one unambiguous reply in each disjoint same-client request interval."""
+    sizes = _alternating(requests, inbound, end_us)
+    if sizes is not None:
+        return sizes, False
+    return _intersections(requests, inbound, end_us)
+
+
+def _intersections(requests: _Events, inbound: _Events, end_us: int) -> tuple[list[int], bool]:
     if _overlap(inbound):
         return [], True
     by_client: dict[int, list[_Event]] = {}
@@ -143,6 +180,27 @@ def _supported(window: Window) -> bool:
 def _timing(window: Window, gaps: list[int], grade: bool) -> Window:
     if not gaps:
         return window
+    # Sorted, positive gaps. When both endpoints agree, every candidate
+    # period equals the median and all residuals are zero.
+    if gaps[0] == gaps[-1]:
+        period = (2 * gaps[0]) / 2
+        if not grade:
+            return replace(window, median_us=period, mad_us=0.0)
+        return replace(
+            window,
+            median_us=period,
+            mad_us=0.0,
+            period_us=period,
+            period_candidates=1,
+            direct_hits=len(gaps),
+            fit_hits=len(gaps),
+            cadence=True,
+            corroborated=_supported(window),
+        )
+    return _irregular_timing(window, gaps, grade)
+
+
+def _irregular_timing(window: Window, gaps: list[int], grade: bool) -> Window:
     center2 = _twice_median(gaps)
     mad4 = _twice_median(sorted(abs(2 * gap - center2) for gap in gaps))
     if not grade:
@@ -196,7 +254,11 @@ def _window(
     responses = tuple(event for event in inbound if event[0] >= left)
     crossing = any(start < left <= end for start, end, _, _ in chain(outbound, inbound))
     support = _support(requests, seconds, end_us - left, minimum, crossing)
-    if "AMBIGUOUS_REQUEST" in support.warnings:
+    return _grade(support, requests, responses, end_us)
+
+
+def _grade(support: Window, requests: _Events, responses: _Events, end_us: int) -> Window:
+    if not (requests or responses) or "AMBIGUOUS_REQUEST" in support.warnings:
         return support
     sizes, ambiguous = _paired_sizes(requests, responses, end_us)
     warnings = (*support.warnings, "AMBIGUOUS_REPLY") if ambiguous else support.warnings
@@ -217,26 +279,42 @@ def _window(
     return _timing(window, gaps, not support.warnings)
 
 
+def _invalid_events(outbound: _Events, inbound: _Events, start_us: int, end_us: int) -> str | None:
+    if len(outbound) + len(inbound) > _MAX_EVENTS:
+        return "EVENT_LIMIT"
+    if not _valid(outbound, start_us, end_us) or not _valid(inbound, start_us, end_us):
+        return "INVALID_EVENT"
+    return None
+
+
 def measure_windows(
     outbound: _Events, inbound: _Events, *, start_us: int, end_us: int, minimum: int
 ) -> tuple[Window, ...]:
     """Measure three inclusive trailing windows without grading a truncated stream."""
     if any(type(value) is not int for value in (start_us, end_us, minimum)) or start_us > end_us:
         return tuple(Window(seconds, 0, warnings=("INVALID_WINDOW",)) for seconds in _SECONDS)
-    failure = None
-    if len(outbound) + len(inbound) > _MAX_EVENTS:
-        failure = "EVENT_LIMIT"
-    elif not _valid(outbound, start_us, end_us) or not _valid(inbound, start_us, end_us):
-        failure = "INVALID_EVENT"
+    failure = _invalid_events(outbound, inbound, start_us, end_us)
+    if failure or not (outbound or inbound):
+        warnings = (failure or "INSUFFICIENT_SAMPLES",)
+        return tuple(
+            Window(seconds, min(end_us - start_us, seconds * _US), warnings=warnings)
+            for seconds in _SECONDS
+        )
+    return _windows(outbound, inbound, start_us, end_us, max(5, minimum))
 
+
+def _windows(
+    outbound: _Events, inbound: _Events, start_us: int, end_us: int, minimum: int
+) -> tuple[Window, ...]:
+    # Once both entire directions are inside a cut, widening the window
+    # changes coverage only. A crossing burst starts before the cut.
+    earliest = min(events[0][0] for events in (outbound, inbound) if events)
     windows: list[Window] = []
     for seconds in _SECONDS:
         left = max(start_us, end_us - seconds * _US)
-        if failure:
-            window = Window(seconds, end_us - left, warnings=(failure,))
-        elif windows and windows[-1].available_us == end_us - left:
-            window = replace(windows[-1], seconds=seconds)
+        if windows and end_us - windows[-1].available_us <= earliest:
+            window = Window(seconds, end_us - left, *_measurements(windows[-1]))
         else:
-            window = _window(outbound, inbound, seconds, left, end_us, max(5, minimum))
+            window = _window(outbound, inbound, seconds, left, end_us, minimum)
         windows.append(window)
     return tuple(windows)

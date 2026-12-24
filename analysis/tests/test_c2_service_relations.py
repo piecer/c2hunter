@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from importlib.util import find_spec
+from ipaddress import IPv4Address, IPv6Address, ip_address
 from uuid import UUID
 
 import pytest
@@ -98,6 +99,66 @@ def test_exact_service_spans_only_admitted_peers_and_keeps_source_identity() -> 
     )
     reversed_job = replace(request, flows=request.flows[::-1])
     assert service_period(reversed_job, windows=windows[::-1], entries=()) == period
+
+
+def test_repeated_saas_endpoints_are_parsed_per_literal_not_per_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from c2hunter_analysis import domain, service_relations
+
+    sends = tuple(replace(f, protocol="UDP") for peer in (_PEER, _OTHER) for f in _sends(peer))
+    job = _request(*sends, *map(_reply, sends))
+    windows = _windows(job)
+    expected = service_relations.service_period(job, windows=windows, entries=())
+    (series,) = expected.series
+    assert len(series.events) == len(job.flows) and not series.warnings
+    parsed: list[str] = []
+
+    def parse(value: str) -> IPv4Address | IPv6Address:
+        parsed.append(value)
+        return ip_address(value)
+
+    monkeypatch.setattr(service_relations, "ip_address", parse)
+    monkeypatch.setattr(domain, "ip_address", parse)
+    for _ in range(2):
+        parsed.clear()
+        assert service_relations.service_period(job, windows=windows, entries=()) == expected
+        # Raw peer scope and full-job qualification validate independently in every job.
+        assert sorted(parsed) == sorted([_HOST, _PEER, _PEER, _OTHER, _OTHER])
+
+
+def test_saas_name_normalization_reuses_only_exact_spellings_within_a_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from c2hunter_analysis import service_relations
+
+    alias = "Sync.Office.Test."
+    invalid = "sync..office.test"
+    rows = tuple(
+        replace(f, domain=label, source_port=client)
+        for peer in (_PEER, _OTHER)
+        for client, label in enumerate((_NAME, alias, invalid), 45000)
+        for f in _sends(peer)
+    )
+    job = _request(*rows)
+    windows = _windows(job)
+    normalize = service_relations._domain_key
+    checked: list[str] = []
+
+    def record(value: str, *, policy: bool) -> str | None:
+        checked.append(value)
+        return normalize(value, policy=policy)
+
+    monkeypatch.setattr(service_relations, "_domain_key", record)
+    for flows in (rows, rows[::-1]):
+        checked.clear()
+        result = service_relations.service_period(
+            replace(job, flows=flows), windows=windows, entries=()
+        )
+        (series,) = result.series
+        assert series.key.domain == _NAME and len(series.events) == 32 and not series.warnings
+        assert "NAME_UNAVAILABLE" in result.warnings
+        assert sorted(checked) == sorted([_NAME, alias, invalid])
 
 
 def test_eligible_profile_still_requires_full_context_tcp_qualification() -> None:

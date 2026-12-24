@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence, Set
-from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from dataclasses import KW_ONLY, dataclass, replace
+from datetime import UTC, datetime, timedelta, timezone
 from itertools import groupby
 from typing import Any
 
@@ -40,7 +40,7 @@ from c2hunter_analysis.policy_trace import (
     signature_digest,
     validate_policy_snapshot,
 )
-from c2hunter_analysis.protocol_observations import VERSION, summarize_records
+from c2hunter_analysis.protocol_observations import VERSION, observation_replay, summarize_records
 
 from . import jobs
 from ._capture_time import instant as capture_instant
@@ -69,11 +69,40 @@ def _raw_scope(row: dict[str, Any], pool: ServiceAddressPool) -> _Scope:
     return peer, host, sensor, protocol, port
 
 
+def _inside_window(
+    row: dict[str, Any],
+    start: datetime,
+    end: datetime,
+    accepted: set[tuple[str, type, int | float]],
+) -> bool:
+    stamp, duration = row["timestamp"], row.get("duration_seconds", 0)
+    # Only exact wire times with fixed-offset bounds. Never key by the
+    # parsed datetime: two observations one nanosecond apart can compare equal.
+    if (
+        type(stamp) is not str
+        or len(stamp) > 64
+        or type(duration) not in (int, float)
+        or not 0 <= duration <= 31_536_000
+        or type(start.tzinfo) is not timezone
+        or type(end.tzinfo) is not timezone
+    ):
+        return within_window(stamp, start, end, duration)
+    key = stamp, type(duration), duration
+    if key in accepted:
+        return True
+    if not within_window(stamp, start, end, duration):
+        return False
+    if len(accepted) < 128:
+        accepted.add(key)
+    return True
+
+
 def _admit_rows(rows: list[dict[str, Any]], start: datetime, end: datetime) -> None:
     # The regular adapter normalizes every row *before* target filtering.
     _bounded(rows, MAX_INPUT_FLOWS)
     pool = ServiceAddressPool()
     streams: dict[str, set[tuple[str, str, str, int]]] = {}
+    accepted: set[tuple[str, type, int | float]] = set()
     remaining = MAX_SYN_OBSERVATIONS
     total = 0
     for row in rows:
@@ -83,7 +112,7 @@ def _admit_rows(rows: list[dict[str, Any]], start: datetime, end: datetime) -> N
         syn = row.get("tcp_syn_only_observations") or ()
         _bounded(syn, remaining)
         remaining -= len(syn)
-        if not within_window(row["timestamp"], start, end, row.get("duration_seconds", 0)):
+        if not _inside_window(row, start, end, accepted):
             raise ValueError("flow outside beacon replay window")
         peer, host, sensor, protocol, port = _raw_scope(row, pool)
         group = streams.setdefault(peer, set())
@@ -269,17 +298,33 @@ def _port_support(item: Evidence, key: _Scope, flows: list[Flow]) -> bool:
     )
 
 
+def _exact(item: Evidence) -> bool:
+    return (
+        item.type == "ANALYST_PAYLOAD_SIGNATURE"
+        and item.detector == "analyst_payload_signature"
+        and item.contribution > 0
+        and item.metrics.get("match_mode") == "EXACT"
+        and item.metrics.get("analyst_confirmed") is True
+    )
+
+
 def _anchored(candidate: Candidate, key: _Scope, flows: list[Flow], gate: set[int]) -> bool:
-    peer, host, sensor, _, port = key
+    _, host, sensor, _, port = key
     if candidate.candidate_kind != "C2" or port in (53, 123):
         return False
     if candidate.hosts != (host,) or candidate.sensors != (sensor,):
         return False
+    return _verified_evidence(candidate, key, flows, gate)
+
+
+def _verified_evidence(
+    candidate: Candidate, key: _Scope, flows: list[Flow], gate: set[int]
+) -> bool:
     anchor = False
     for item in candidate.evidence:
-        if id(item) not in gate or item.candidate_ip != peer:
+        if id(item) not in gate or item.candidate_ip != key[0]:
             return False
-        if item.type == "TCP_SESSION_QUALITY":
+        if item.type == "TCP_SESSION_QUALITY" or _exact(item):
             continue
         # The built-in port evidence contributes each qualified row once. Equal
         # cardinality in a sole scope rules out dropped or exempt contributors.
@@ -322,20 +367,32 @@ class Ordering:
     eligible: int
 
 
-def _compare(pool: Sequence[Candidate], floor: int, k: int, supported: Set[str]) -> Ordering:
-    """Break ties before the cutoff; a communication status is a fixed barrier."""
+def _eligible(pool: Sequence[Candidate], floor: int) -> list[Candidate]:
     if len(pool) > MAX_CANDIDATES_LIMIT:
         raise ValueError("shadow candidate budget exceeded")
     eligible, _ = select_scored_candidates(pool, floor, MAX_CANDIDATES_LIMIT)
+    return eligible
+
+
+def _rank(eligible: list[Candidate], k: int, supported: Set[str]) -> tuple[str, ...]:
+    """Break ties before the cutoff; a communication status is a fixed barrier."""
+    if not supported:
+        return tuple(row.candidate_ip for row in eligible[:k])
     changed: list[str] = []
     for (_, kind), run in groupby(eligible, key=lambda row: (row.score, row.candidate_kind)):
         peers = [row.candidate_ip for row in run]
         if kind == "C2":
             peers.sort(key=lambda peer: peer not in supported)
         changed.extend(peers)
-    return Ordering(
-        tuple(row.candidate_ip for row in eligible[:k]), tuple(changed[:k]), len(eligible)
-    )
+        if len(changed) >= k:
+            break
+    return tuple(changed[:k])
+
+
+def _compare(eligible: list[Candidate], k: int, supported: Set[str]) -> Ordering:
+    baseline = _rank(eligible, k, set())
+    comparison = _rank(eligible, k, supported) if supported else baseline
+    return Ordering(baseline, comparison, len(eligible))
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,6 +406,8 @@ class BeaconComparison:
     matched_scopes: tuple[_Scope, ...]
     warnings: tuple[str, ...]
     diagnostic_only: bool = True
+    _: KW_ONLY
+    shape_only: tuple[str, ...] = ()
 
 
 def _observed_context(job: dict[str, Any], context: AnalysisContext) -> AnalysisContext:
@@ -382,6 +441,41 @@ def _matches(
     return cadence, tuple(matched)
 
 
+def _priority(job: dict[str, Any], eligible: list[Candidate], shaped: set[str]) -> set[str]:
+    # The port anchor already covers every row of the sole scope. Only accept
+    # an independent match retained by the same scored winner, never a label
+    # attached to the peer elsewhere or a structural resemblance.
+    weight = job["analysis"]["detector_weights"].get("analyst_payload_signature", 1.0)
+    if SIGNATURE_PIN not in job or type(weight) not in (int, float) or not 0 < weight <= 2:
+        return set()
+    return {
+        c.candidate_ip
+        for c in eligible
+        if c.candidate_ip in shaped and any(_exact(item) for item in c.evidence)
+    }
+
+
+def _orders(
+    job: dict[str, Any],
+    eligible: list[Candidate],
+    limit: int,
+    cadence: set[str],
+    matched: tuple[_Scope, ...],
+    warnings: set[str],
+) -> tuple[Ordering, tuple[str, ...], tuple[str, ...]]:
+    shaped = {key[0] for key in matched}
+    supported = _priority(job, eligible, shaped)
+    if shaped - supported:
+        warnings.add("POLLING_PRIORITY_WITHHELD")
+    order = _compare(eligible, limit, supported)
+    return (
+        order,
+        _rank(eligible, limit, cadence) if cadence else order.baseline,
+        _rank(eligible, limit, shaped) if shaped else order.baseline,
+    )
+
+
+@observation_replay()
 def compare_job(job: dict[str, Any]) -> BeaconComparison:
     """Compare one immutable, admitted service-v1 snapshot; never publish its ordering.
 
@@ -411,13 +505,15 @@ def compare_job(job: dict[str, Any]) -> BeaconComparison:
     cadence, matched = _matches(features, winners, pool, context.end)
     if any(s.best and s.best.cadence and s.key[0] not in cadence for s in features.streams):
         warnings.add("WINNER_SCOPE_UNRESOLVED")
+    order, timing, shape = _orders(job, _eligible(pool, floor), limit, cadence, matched, warnings)
     return BeaconComparison(
         job["id"],
         job["dataset_id"],
         instant,
         features,
-        _compare(pool, floor, limit, {key[0] for key in matched}),
-        _compare(pool, floor, limit, cadence).comparison,
+        order,
+        timing,
         matched,
         tuple(sorted(warnings)),
+        shape_only=shape,
     )

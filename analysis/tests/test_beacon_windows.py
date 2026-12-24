@@ -41,6 +41,111 @@ def _sizes(events: _Events, sizes: tuple[int, ...]) -> _Events:
     return tuple((*event[:3], size) for event, size in zip(events, sizes, strict=True))
 
 
+def test_identical_event_suffix_is_measured_once_with_distinct_coverage(monkeypatch) -> None:
+    from c2hunter_analysis import beacon_windows as windows
+
+    calls = []
+    original = windows._paired_sizes
+
+    def count(*args):
+        calls.append(len(args[0]))
+        return original(*args)
+
+    monkeypatch.setattr(windows, "_paired_sizes", count)
+    requests = _requests(offset=86_000 * _US)
+    replies = _responses(requests)
+    result = _measure(requests, replies, end_us=86_400 * _US)
+    assert [w.available_us for w in result] == [s * _US for s in (900, 3600, 86400)]
+    assert all(w.event_count == w.reply_count == 5 and w.corroborated for w in result)
+    assert calls == [5]
+    # A reply crossing the cut can change support even with identical requests.
+    crossing = ((85_499 * _US, 85_500 * _US, _CLIENT + 1, 7), *replies)
+    short, middle, long = _measure(requests, crossing, end_us=86_400 * _US)
+    assert short.warnings == ("WINDOW_EDGE",) and short.cadence is None
+    assert middle == result[1] and long == result[2]
+
+
+def test_ordered_request_reply_pairs_need_no_interval_search(monkeypatch) -> None:
+    from c2hunter_analysis import beacon_windows as windows
+
+    requests = _requests(count=60)
+    replies = _responses(requests, lag=2 * _US)
+    expected = _measure(requests, replies)
+    assert expected[0].reply_count == 60 and expected[0].corroborated
+    calls = []
+    original = windows.bisect_left
+
+    def search(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(windows, "bisect_left", search)
+    assert _measure(requests, replies) == expected
+    assert not calls
+    # One response touches the next request; do not zip away either ambiguity.
+    crossing = ((2 * _US, 10 * _US, _CLIENT, 200), *replies[1:])
+    window = _measure(requests, crossing)[0]
+    assert "AMBIGUOUS_REPLY" in window.warnings and window.reply_count == 58
+    assert not window.corroborated
+
+
+def test_exact_cadence_skips_residual_search_but_not_sample_or_size_checks(monkeypatch):
+    from c2hunter_analysis import beacon_windows as windows
+
+    calls = []
+    fit = windows._fit
+
+    def track(*args):
+        calls.append(1)
+        return fit(*args)
+
+    monkeypatch.setattr(windows, "_fit", track)
+    requests = _requests()
+    replies = _sizes(_responses(requests), (20, 20, 200, 200, 200))
+    window = _measure(requests, replies)[0]
+    assert window.period_candidates == 1 and window.period_us == 10 * _US
+    assert window.direct_hits == window.fit_hits == 4 and window.mad_us == 0
+    assert window.cadence and not window.corroborated
+    assert _measure(requests, replies, minimum=6)[0].cadence is None
+    assert not calls
+    changed = (*requests[:-1], (41 * _US, 41 * _US, _CLIENT, 100))
+    assert _measure(changed)[0].period_candidates > 1 and calls
+
+
+def test_repeated_nominal_cuts_share_the_same_measurement_without_replacing(monkeypatch):
+    from c2hunter_analysis import beacon_windows as windows
+
+    original = windows.replace
+    cloned = []
+
+    def track(window, **kwargs):
+        if "seconds" in kwargs:
+            cloned.append(window.seconds)
+        return original(window, **kwargs)
+
+    monkeypatch.setattr(windows, "replace", track)
+    result = _measure(_requests())
+    assert [w.seconds for w in result] == [900, 3600, 86400]
+    assert all(w.available_us == 600 * _US and w.event_count == 5 for w in result)
+    assert all(w == original(result[0], seconds=w.seconds) for w in result)
+    assert not cloned
+
+
+def test_empty_windows_keep_coverage_without_pairing_or_size_work(monkeypatch) -> None:
+    from c2hunter_analysis import beacon_windows as windows
+
+    def unexpected(*args):
+        pytest.fail("no events to compare")
+
+    monkeypatch.setattr(windows, "_paired_sizes", unexpected)
+    result = _measure((), end_us=10_000 * _US)
+    assert [w.available_us for w in result] == [s * _US for s in (900, 3600, 10_000)]
+    assert result == tuple(
+        windows.Window(w.seconds, w.available_us, warnings=("INSUFFICIENT_SAMPLES",))
+        for w in result
+    )
+
+
 def test_windows_use_inclusive_job_end_and_real_support() -> None:
     times = (-86401, -86400, -3601, -3600, -901, -900, -600, -300, -100, 0)
     requests = tuple((t * _US, t * _US, _CLIENT, 100) for t in times)
@@ -226,6 +331,26 @@ def test_directional_size_support_uses_separate_medians_and_matched_replies_only
     assert _measure(_sizes(requests, (79, 100, 100, 120, 121)), replies)[0].corroborated is False
     assert _measure(requests, _sizes(replies, (159, 200, 200, 240, 241)))[0].corroborated is False
     assert _measure(requests, _sizes(replies[:4], (150, 200, 200, 200)))[0].corroborated is False
+
+
+def test_window_validation_reads_each_event_once_and_rejects_numeric_aliases() -> None:
+    from c2hunter_analysis import beacon_windows as windows
+
+    visits = []
+
+    class Observed(tuple):
+        def __iter__(self):
+            visits.append(1)
+            return super().__iter__()
+
+    events = tuple(Observed(row) for row in _requests(64))
+    assert windows._valid(events, 0, 1000 * _US)
+    assert len(visits) == len(events)
+    for i in range(4):
+        for bad in (True, 1.0):
+            raw = list(_requests()[0])
+            raw[i] = bad
+            assert not windows._valid((tuple(raw),), 0, 1000 * _US)
 
 
 def test_combined_direct_input_cap_without_grading_prefix() -> None:

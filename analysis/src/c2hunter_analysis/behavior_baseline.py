@@ -265,12 +265,15 @@ def _require(condition: bool, code: ErrorCode = "BASELINE_SOURCE_INVALID") -> No
 def _text(value: object, maximum: int = 200) -> None:
     if type(value) is not str:
         raise BaselineInputError()
-    _require(
-        1 <= len(value) <= maximum
-        and not any(
-            ord(c) < 32 or 127 <= ord(c) <= 159 or 0xD800 <= ord(c) <= 0xDFFF for c in value
+    _require(1 <= len(value) <= maximum)
+    if value.isascii():
+        _require(value.isprintable())
+    else:
+        _require(
+            not any(
+                ord(c) < 32 or 127 <= ord(c) <= 159 or 0xD800 <= ord(c) <= 0xDFFF for c in value
+            )
         )
-    )
 
 
 def _integer(value: object, maximum: int = 2**53, minimum: int = 0) -> None:
@@ -443,7 +446,8 @@ def _validated_rows[T: (BaselineBuildInput, _StructuralBuildInput)](request: T) 
     for peer in request.trusted_peers:
         _ip(peer)
     _require(len(set(request.trusted_peers)) == len(request.trusted_peers))
-    rows = tuple(_flow(row, request) for row in request.flows)
+    checked: set[str] = set()
+    rows = tuple(_flow(row, request, checked) for row in request.flows)
     return replace(
         request,
         flows=rows,
@@ -452,11 +456,21 @@ def _validated_rows[T: (BaselineBuildInput, _StructuralBuildInput)](request: T) 
     )
 
 
-def _flow(row: Flow, request: BaselineBuildInput | _StructuralBuildInput) -> Flow:
+def _row_ip(value: str, checked: set[str]) -> None:
+    if type(value) is str and len(value) <= 45 and value in checked:
+        return
+    _ip(value)
+    if len(checked) < 512:
+        checked.add(value)
+
+
+def _flow(
+    row: Flow, request: BaselineBuildInput | _StructuralBuildInput, checked: set[str]
+) -> Flow:
     _text(row.sensor_id)
     _require(row.sensor_id == request.actual_sensor_id, "BASELINE_SCOPE_MISMATCH")
-    _ip(row.source_ip)
-    _ip(row.destination_ip)
+    _row_ip(row.source_ip, checked)
+    _row_ip(row.destination_ip, checked)
     for port in (row.source_port, row.destination_port):
         if port is not None:
             _integer(port, 65535)

@@ -96,18 +96,22 @@ def _reason(complete: bool | None) -> str:
     return "" if complete is True else "SOURCE_PARTIAL"
 
 
+def _attest_signal(signal: Signal, reason: str) -> Signal:
+    warnings = set(signal.warnings)
+    if reason:
+        warnings.add(reason)
+    elif signal.supported:
+        warnings.add("BENIGN_REPETITION_POSSIBLE")
+    ordered = tuple(sorted(warnings))
+    if not reason and ordered == signal.warnings:
+        return signal
+    return replace(signal, supported=None if reason else signal.supported, warnings=ordered)
+
+
 def _attest(group: Group, complete: bool | None) -> Group:
     reason = _reason(complete)
-    signals: list[Signal] = []
-    for signal in group.signals:
-        warnings = set(signal.warnings)
-        if reason:
-            warnings.add(reason)
-            signal = replace(signal, supported=None)
-        elif signal.supported:
-            warnings.add("BENIGN_REPETITION_POSSIBLE")
-        signals.append(replace(signal, warnings=tuple(sorted(warnings))))
-    return replace(group, signals=tuple(signals))
+    signals = tuple(_attest_signal(signal, reason) for signal in group.signals)
+    return group if signals == group.signals else replace(group, signals=signals)
 
 
 def _analyze(service: _Service) -> Group:
