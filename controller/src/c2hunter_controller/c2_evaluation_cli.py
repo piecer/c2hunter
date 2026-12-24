@@ -13,6 +13,60 @@ from .c2_evaluation import evaluate_manifest
 from .c2_evaluation_manifest import MAX_MANIFEST_BYTES, load_manifest
 
 
+def _coverage(effects: dict[str, Any]) -> list[str]:
+    rule = effects["RULE"]
+    if rule is None:
+        return ["No measured cases; review effects unavailable."]
+    count = effects["eligible_benign_episodes"]
+    return [
+        f"RULE: {rule['CONFIRMED_C2']['selected']} C2, "
+        f"{rule['CONFIRMED_BENIGN']['selected']} benign, {rule['UNKNOWN']['selected']} unknown; "
+        f"{rule['unassigned_selected']} unassigned IPs",
+        f"Measured benign episodes: {count} (eligible and attributed)"
+        if count
+        else "No measured benign controls; zero counts are not a false-positive rate.",
+    ]
+
+
+def _comparison_lines(metrics: dict[str, Any], experiment: dict[str, Any]) -> list[str]:
+    lines = [
+        "",
+        "## Attribution changes (same production selections)",
+        "",
+        "Label | Previous | Current | Gained | Lost",
+        "--- | ---: | ---: | ---: | ---:",
+    ]
+    for label, row in metrics["matcher_delta"].items():
+        lines.append(
+            f"{label} | {row['previous']} | {row['current']} | {row['gained']} | {row['lost']}"
+        )
+    effects = metrics["review_effect"]
+    lines.extend(
+        [
+            "",
+            "## Fixed-budget review (simulated, relative to RULE)",
+            "",
+            f"Candidate limit: {experiment['max_candidates']}; "
+            f"review limit: {experiment['ai_limit']}",
+            f"Measured cases: {effects['measured_cases']}; excluded: {effects['excluded_cases']}",
+            *_coverage(effects),
+            "",
+            "Order | C2 gained | C2 lost | Benign gained | Benign lost | Unknown | Unassigned IPs",
+            "--- | ---: | ---: | ---: | ---: | ---: | ---:",
+        ]
+    )
+    for name in ("CONTEXT", "DIVERSE"):
+        effect = effects[name]
+        if effect is None:
+            continue
+        c2, benign = effect["CONFIRMED_C2"], effect["CONFIRMED_BENIGN"]
+        lines.append(
+            f"{name} | {c2['gained']} | {c2['lost']} | {benign['gained']} | {benign['lost']} | "
+            f"{effect['UNKNOWN']['selected']} | {effect['unassigned_selected']}"
+        )
+    return lines
+
+
 def report_markdown(report: dict[str, Any]) -> str:
     # Do not interpolate arbitrary descriptions, oracle references or packet fields.
     lines = [
@@ -25,8 +79,13 @@ def report_markdown(report: dict[str, Any]) -> str:
         "",
         "## Episode metrics",
     ]
-    for name, metric in report["metrics"].items():
+    metrics = dict(report["metrics"])
+    comparison = _comparison_lines(metrics, report["experiment"])
+    metrics.pop("matcher_delta")
+    metrics.pop("review_effect")
+    for name, metric in metrics.items():
         lines.append(f"- {name}: {json.dumps(metric, allow_nan=False)}")
+    lines.extend(comparison)
     lines.extend(["", "## Limitations", *[f"- {item}" for item in report["limitations"]]])
     return "\n".join(lines) + "\n"
 

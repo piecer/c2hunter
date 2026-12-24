@@ -70,7 +70,7 @@ _PRE_SERVICE_MODULES = tuple(
         "historical_ai_sql",
     )
 )
-SOURCE_MODULES = _PRE_SERVICE_MODULES + (
+_SERVICE_MODULES = _PRE_SERVICE_MODULES + (
     "c2hunter_analysis.c2_policy",
     "c2hunter_analysis.command_episodes",
     "c2hunter_analysis.domain_suffix",
@@ -78,6 +78,11 @@ SOURCE_MODULES = _PRE_SERVICE_MODULES + (
     "c2hunter_analysis.service_scoring",
     "c2hunter_controller.observation_publication",
     "c2hunter_controller.policy_publication",
+)
+SOURCE_MODULES = _SERVICE_MODULES + (
+    "c2hunter_controller.c2_evaluation_review",
+    "c2hunter_controller._discovery_selection",
+    "c2hunter_analysis.evidence_fusion",
 )
 SCOPE_EXCLUSIONS = (
     "NON_INVENTORIED_TRANSITIVE_MODULES_AND_OTHER_REPOSITORY_FILES",
@@ -128,12 +133,13 @@ class RuntimeBinding(ClosedModel):
 def _check_inventory(sources: dict[str, str]) -> None:
     if set(sources) == set(SOURCE_MODULES):
         return
-    # S01–S03 declarations remain readable, never executable under the new runtime.
-    if (
-        set(sources) == set(_PRE_SERVICE_MODULES)
-        and sources["c2hunter_controller.c2_evaluation_experiment"]
-        == "b51ceb8366f0d7f84a25a337ab23a1a8bc086e083b7fd76beafc17787fce03b9"
-    ):
+    # Previous declarations remain readable, never executable under this runtime.
+    previous = {
+        "b51ceb8366f0d7f84a25a337ab23a1a8bc086e083b7fd76beafc17787fce03b9": _PRE_SERVICE_MODULES,
+        "466ef8450adb4b08df8f21355ec23671f8fba5db215dab29d6df82436f36aa4d": _SERVICE_MODULES,
+    }
+    digest = sources.get("c2hunter_controller.c2_evaluation_experiment", "")
+    if digest in previous and set(sources) == set(previous[digest]):
         return
     raise ValueError("runtime source inventory mismatch")
 

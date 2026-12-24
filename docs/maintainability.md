@@ -61,6 +61,7 @@
 | 사전 실험·유한 source/runtime binding | `controller/src/c2hunter_controller/c2_evaluation_experiment.py` | `ExperimentContract` | `controller/tests/test_c2_evaluation_experiment.py` | `test_public_evaluator_rejects_source_drift_before_detector` |
 | 제한된 C2 episode 귀속 | `controller/src/c2hunter_controller/c2_evaluation_matching.py` | `exclusive_evidence` | `controller/tests/test_c2_evaluation.py` | `test_overlapping_labels_cannot_reuse_one_evidence_reference` |
 | 생산 선택기 기반 C2 평가 | `controller/src/c2hunter_controller/c2_evaluation.py` | `evaluate_manifest` | `controller/tests/test_c2_evaluation.py` | `test_runs_real_pipeline_and_counts_one_episode_once` |
+| 정상 대조와 고정 예산 비교 | `controller/src/c2hunter_controller/c2_evaluation_review.py` | `review_priorities` | `controller/tests/test_c2_evaluation_controls.py` | `test_control_result_never_trains_its_own_priority` |
 | 로컬 C2 평가 보고서 | `controller/src/c2hunter_controller/c2_evaluation_cli.py` | `main` | `controller/tests/test_c2_evaluation_cli.py` | `test_cli_writes_bound_report_and_refuses_overwrite` |
 | 오프라인 전용 SQLite 조립·publication 재조회 | `controller/src/c2hunter_controller/c2_evaluation_publication.py` | `replay_publication` | `controller/tests/test_c2_evaluation_publication.py` | `test_local_publication_reads_back_actual_production_admission` |
 | opt-in 탐지 단계 관측 | `controller/src/c2hunter_controller/jobs.py` | `evaluate_candidates` | `controller/tests/test_c2_evaluation_trace.py` | `test_observer_exposes_target_filter_before_detector_execution` |
