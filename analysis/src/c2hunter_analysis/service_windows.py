@@ -120,6 +120,52 @@ class Change:
     reference: tuple[Sample, ...]
     delta: Delta | None
 
+    @property
+    def new_peer_same_metrics(self) -> bool | None:
+        """Compare measured summaries, never infer benignity from an address change."""
+        if self.status != "READY" or not self.new_peers or not self.reference:
+            return None
+        samples = (self.actual, *self.reference)
+        if not all(_comparable(s) for s in samples):
+            return None
+        current = _profile(self.actual)
+        return all(_profile(s) == current for s in self.reference)
+
+
+def _comparable(s: Sample) -> bool:
+    return (
+        s.measured
+        and s.warnings == (_UNKNOWN,)
+        and s.event_count >= 5
+        and s.event_count == s.reply_count
+        and s.peer_switches is not None
+        and s.outbound_share is not None
+        and s.median_us is not None
+        and s.request_median_bytes is not None
+        and s.reply_median_bytes is not None
+    )
+
+
+def _profile(s: Sample) -> tuple[object, ...]:
+    return (
+        s.end_us - s.start_us,
+        len(s.peers),
+        s.peer_switches,
+        s.observed_span_us,
+        s.outbound_count,
+        s.inbound_count,
+        s.outbound_bytes,
+        s.inbound_bytes,
+        s.event_count,
+        s.reply_count,
+        s.median_us,
+        s.mad_us,
+        s.request_median_bytes,
+        s.request_mad_bytes,
+        s.reply_median_bytes,
+        s.reply_mad_bytes,
+    )
+
 
 def _switches(sends: list[Event], reasons: set[str]) -> int | None:
     if not sends:
@@ -201,7 +247,15 @@ def _sample(
     )
 
 
-def _measure(period: Period, series: Series, anchor: int, limited: bool) -> dict[int, Sample]:
+def _measure(
+    period: Period,
+    series: Series,
+    anchor: int,
+    limited: bool,
+    *,
+    full_only: bool = False,
+    full: Sample | None = None,
+) -> dict[int, Sample]:
     # S05 groups by a single client slot. Allocate collision-free local slots
     # for (peer, client) pairs; they are neither ports nor reportable facts.
     slots: dict[tuple[str, int], int] = {}
@@ -228,12 +282,30 @@ def _measure(period: Period, series: Series, anchor: int, limited: bool) -> dict
         end_us=anchor,
         minimum=_MAX_EVENTS + 1,
     )
+    return _cuts(period, series, anchor, measured[-1:] if full_only else measured, warnings, full)
+
+
+def _cuts(
+    period: Period,
+    series: Series,
+    anchor: int,
+    measured: tuple[beacon_windows.Window, ...],
+    warnings: set[str],
+    full: Sample | None,
+) -> dict[int, Sample]:
     samples = {}
+    by_start = {} if full is None else {full.start_us: full}
     for w in measured:
         start = anchor - w.available_us
-        if start <= period.end_us:
-            rows = tuple(e for e in series.events if e.at_us >= start)
-            samples[w.seconds] = _sample(period, start, rows, w, warnings)
+        if start > period.end_us:
+            continue
+        # A sample carries its actual interval, not the nominal window label.
+        if start not in by_start:
+            rows = series.events
+            if start != period.start_us:
+                rows = tuple(e for e in rows if e.at_us >= start)
+            by_start[start] = _sample(period, start, rows, w, warnings)
+        samples[w.seconds] = by_start[start]
     return samples
 
 
@@ -301,10 +373,29 @@ def _delta(actual: Sample, reference: tuple[Sample, ...]) -> Delta:
     )
 
 
+def _intersections(
+    period: Period, series: Series, end: int, limited: bool, full: Sample, seconds: tuple[int, ...]
+) -> dict[int, Sample]:
+    # Reuse whole periods only; clipped periods still merge bursts before cutting.
+    if not all(type(t) is int for t in (end, period.start_us, period.end_us)):
+        return _measure(period, series, end, limited)
+    if any(period.start_us < end - s * _US <= period.end_us for s in seconds):
+        return _measure(period, series, end, limited, full=full)
+    return {s: full for s in seconds if end - s * _US <= period.end_us}
+
+
 def _trailing(
-    current: dict[int, Sample], end: int, prior: list[tuple[Period, Series]], limited: bool
+    current: dict[int, Sample],
+    end: int,
+    prior: list[tuple[Period, Series]],
+    reference: tuple[Sample, ...],
+    limited: bool,
 ) -> tuple[Window, ...]:
-    trailing = [_measure(p, s, end, limited) for p, s in prior if p.end_us >= end - _DAY]
+    trailing = [
+        _intersections(p, s, end, limited, full, tuple(current))
+        for (p, s), full in zip(prior, reference, strict=True)
+        if p.end_us >= end - _DAY
+    ]
     trailing.append(current)
     return tuple(
         _window(seconds, end, tuple(t[seconds] for t in trailing if seconds in t))
@@ -325,8 +416,8 @@ def _change(target: Period, series: Series, prior: list[tuple[Period, Series]]) 
     limited = total > _MAX_EVENTS
     current = _measure(target, series, target.end_us, limited)
     actual = current[86400]
-    reference = tuple(_measure(p, s, p.end_us, limited)[86400] for p, s in prior)
-    windows = _trailing(current, target.end_us, prior, limited)
+    reference = tuple(_measure(p, s, p.end_us, limited, full_only=True)[86400] for p, s in prior)
+    windows = _trailing(current, target.end_us, prior, reference, limited)
     warnings = _warnings(windows, reference)
     valid = actual.measured and all(s.measured for s in reference)
     status = _status(target.start_us, reference, warnings) if valid else "INCOMPATIBLE"

@@ -13,6 +13,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from functools import lru_cache
 from ipaddress import ip_address, ip_network
 from typing import Annotated, Any, Literal, Self, cast, get_args, get_origin
 
@@ -47,6 +48,13 @@ class FrozenObject:
 type FrozenJSON = None | bool | int | float | str | tuple[FrozenJSON, ...] | FrozenObject
 
 
+def _plain_string_bytes(value: str) -> int | None:
+    """Exact JSON size without a temporary encoding for printable ASCII only."""
+    if not value.isascii() or not value.isprintable():
+        return None
+    return len(value) + 2 + value.count('"') + value.count("\\")
+
+
 @dataclass
 class _OriginalBudget:
     """One incremental JSON meter, reusable across an admitted cell's parts."""
@@ -67,6 +75,13 @@ class _OriginalBudget:
         if self.nodes > 262144 or depth > 16:
             raise ValueError("BASELINE_SOURCE_LIMIT")
 
+    def _key(self, key: str, depth: int, size: int | None) -> None:
+        self.node(depth)
+        if size is None or size > self.max_bytes - self.size:
+            self._string(key)
+        else:
+            self.add(size)
+
     def object_items(self, entries: Iterable[tuple[object, object]], depth: int) -> None:
         self.node(depth)
         self.add(2)
@@ -76,8 +91,22 @@ class _OriginalBudget:
                 raise ValueError("BASELINE_SOURCE_INVALID")
             self.add(1 + bool(seen))  # colon and all but the first comma
             seen.add(key)
-            self.visit(key, depth + 1)
+            self._key(key, depth + 1, _FIELD_BYTES.get(key))
             self.visit(child, depth + 1)
+
+    def _string(self, item: str) -> None:
+        if len(item) > self.max_bytes - self.size:
+            raise ValueError("BASELINE_SOURCE_LIMIT")
+        plain = _plain_string_bytes(item)
+        if plain is not None:
+            self.add(plain)
+            return
+        if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in item):
+            raise ValueError("BASELINE_SOURCE_INVALID")
+        try:
+            self.add(len(json.dumps(item, ensure_ascii=False).encode("utf-8")))
+        except UnicodeError as exc:
+            raise ValueError("BASELINE_SOURCE_INVALID") from exc
 
     def visit(self, item: object, depth: int = 0) -> None:
         # Children have their own validated boundary. DTO structure is not raw
@@ -98,16 +127,9 @@ class _OriginalBudget:
             return
         self.node(depth)
         if type(item) is str:
-            if len(item) > self.max_bytes - self.size:
-                raise ValueError("BASELINE_SOURCE_LIMIT")
-            if any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in item):
-                raise ValueError("BASELINE_SOURCE_INVALID")
-            try:
-                self.add(len(json.dumps(item, ensure_ascii=False).encode("utf-8")))
-            except UnicodeError as exc:
-                raise ValueError("BASELINE_SOURCE_INVALID") from exc
+            self._string(item)
         elif item is None or type(item) is bool:
-            self.add(len(json.dumps(item)))
+            self.add(5 if item is False else 4)
         elif type(item) is int:
             if not -(2**63) <= item < 2**63:
                 raise ValueError("BASELINE_SOURCE_INVALID")
@@ -239,6 +261,31 @@ UTCDateTime = Annotated[
 StopReason = Literal["MAX_PACKETS", "MAX_BYTES"]
 
 
+@dataclass(frozen=True, slots=True)
+class _Layout:
+    keys: tuple[tuple[str, int | None], ...]
+    booleans: frozenset[str]
+    tuples: frozenset[str]
+
+
+@lru_cache(maxsize=128)
+def _layout(cls: type[FrozenDTO]) -> _Layout:
+    # Schema metadata only. Never cache values, approvals or validation results.
+    keys = []
+    booleans: set[str] = set()
+    tuples: set[str] = set()
+    for key, field in cls.model_fields.items():
+        keys.append((key, _plain_string_bytes(key)))
+        annotation = field.annotation
+        if get_origin(annotation) is Literal and any(type(v) is bool for v in get_args(annotation)):
+            booleans.add(key)
+        while get_origin(annotation) is Annotated:
+            annotation = get_args(annotation)[0]
+        if get_origin(annotation) is tuple:
+            tuples.add(key)
+    return _Layout(tuple(keys), frozenset(booleans), frozenset(tuples))
+
+
 class FrozenDTO(BaseModel):
     """Closed immutable value; all collection fields must be immutable too."""
 
@@ -251,7 +298,15 @@ class FrozenDTO(BaseModel):
     @model_validator(mode="after")
     def wrapper_budget(self) -> Self:
         budget = _OriginalBudget(8 * 1024 * 1024, frozen=None, wrappers=True)
-        budget.object_items(((key, getattr(self, key)) for key in type(self).model_fields), 0)
+        # Declared names are unique. Keep framing, depth and per-occurrence
+        # charges in the same order as object_items, without a new set per DTO.
+        budget.node(0)
+        budget.add(2)
+        for i, (name, size) in enumerate(_layout(type(self)).keys):
+            child = getattr(self, name)
+            budget.add(1 + bool(i))
+            budget._key(name, 1, size)
+            budget.visit(child, 1)
         return self
 
     def to_mapping(self) -> dict[str, Any]:
@@ -262,20 +317,12 @@ class FrozenDTO(BaseModel):
     def literal_bool_is_strict(cls, value: object) -> object:
         # Pydantic Literal[True/False] otherwise accepts the equal integers 1/0.
         if isinstance(value, dict):
+            layout = _layout(cls)
             value = dict(value)
             for key, item in value.items():
-                field = cls.model_fields.get(key)
-                if (
-                    field
-                    and get_origin(field.annotation) is Literal
-                    and any(type(v) is bool for v in get_args(field.annotation))
-                    and type(item) is not bool
-                ):
+                if key in layout.booleans and type(item) is not bool:
                     raise ValueError("BASELINE_SOURCE_INVALID")
-                annotation = field.annotation if field else None
-                while get_origin(annotation) is Annotated:
-                    annotation = get_args(annotation)[0]
-                if get_origin(annotation) is tuple and type(item) is list:
+                if key in layout.tuples and type(item) is list:
                     value[key] = tuple(item)
         return value
 
@@ -622,15 +669,25 @@ CANDIDATE_FIELDS = frozenset(
 EVIDENCE_FIELDS = frozenset("type detector description contribution metrics".split())
 FACTOR_FIELDS = frozenset("name points explanation metrics".split())
 
+# Closed schema only: never intern a stored value or a caller-supplied key.
+_FIELD_BYTES = {
+    key: len(json.dumps(key, ensure_ascii=False).encode("utf-8"))
+    for key in FLOW_FIELDS | CANDIDATE_FIELDS | EVIDENCE_FIELDS | FACTOR_FIELDS | {"flow_records"}
+}
 
-def _frozen_object(value: object) -> FrozenObject:
+
+def _checked_object(value: object, max_bytes: int) -> FrozenObject:
     if isinstance(value, FrozenObject):
-        _validate_original(value, frozen=True)
+        _validate_original(value, frozen=True, max_bytes=max_bytes)
         return value
-    frozen = freeze_original_json(value)
+    frozen = freeze_original_json(value, max_bytes=max_bytes)
     if not isinstance(frozen, FrozenObject):
         raise ValueError("BASELINE_SOURCE_INVALID")
     return frozen
+
+
+def _frozen_object(value: object) -> FrozenObject:
+    return _checked_object(value, 8 * 1024 * 1024)
 
 
 OriginalFrozenObject = Annotated[
@@ -641,8 +698,9 @@ OriginalFrozenObject = Annotated[
 
 
 def _row_frozen_object(value: object) -> FrozenObject:
-    _validate_original(value, frozen=isinstance(value, FrozenObject), max_bytes=65536)
-    return _frozen_object(value)
+    # The row cap is strictly tighter than the generic cell cap. Validate
+    # afresh, but do not walk the same immutable cell a second time.
+    return _checked_object(value, 65536)
 
 
 RowFrozenObject = Annotated[

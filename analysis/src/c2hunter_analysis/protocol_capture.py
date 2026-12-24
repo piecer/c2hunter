@@ -22,6 +22,7 @@ from .protocol_types import Part, Scope
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MAX_BYTES = 1 << 20
 _MAX_RECORDS = MAX_ROWS
+type _ScopeKey = tuple[str, str, str, str, int]
 
 
 @dataclass(slots=True, repr=False)
@@ -100,9 +101,12 @@ def _decode(packet: pcap._CapturedPacket) -> dict[str, Any] | None:
     return row
 
 
-def _flow(sensor: str, at: datetime, size: int, row: dict[str, Any], direction: str) -> Flow:
+def _flow(
+    sensor: str, at: datetime, size: int, row: dict[str, Any], endpoints: tuple[str, str, str]
+) -> Flow:
     # Same packet-level qualification fields as parse_pcap. No new retained
     # payload hashes or inferred application domains are needed by the gate.
+    source, destination, direction = endpoints
     tcp = row["protocol"] == "TCP"
     flags = row.get("tcp_flags") or {}
     syn, ack, rst = (flags.get(k, 0) for k in ("syn", "ack", "rst"))
@@ -111,8 +115,8 @@ def _flow(sensor: str, at: datetime, size: int, row: dict[str, Any], direction: 
     return Flow(
         sensor,
         at,
-        str(row["source_ip"]),
-        str(row["destination_ip"]),
+        source,
+        destination,
         row["source_port"],
         row["destination_port"],
         row["protocol"],
@@ -134,12 +138,14 @@ def _flow(sensor: str, at: datetime, size: int, row: dict[str, Any], direction: 
 @dataclass(slots=True)
 class _Budget:
     services: Counter[str] = field(default_factory=Counter)
-    records: Counter[Scope] = field(default_factory=Counter)
+    records: dict[_ScopeKey, tuple[Scope, int]] = field(default_factory=dict)
     connections: set[tuple[Scope, int]] = field(default_factory=set)
     syns: int = 0
 
-    def charge(self, scope: Scope, part: Part) -> None:
-        if scope not in self.records:
+    def charge(self, identity: _ScopeKey, part: Part) -> Scope:
+        existing = self.records.get(identity)
+        if existing is None:
+            scope, count = Scope(*identity), 0
             if scope.peer not in self.services and len(self.services) >= bounds.MAX_PEERS:
                 raise ValueError("PROTOCOL_PEER_LIMIT")
             if (
@@ -148,9 +154,11 @@ class _Budget:
             ):
                 raise ValueError("PROTOCOL_SERVICE_LIMIT")
             self.services[scope.peer] += 1
-        if self.records[scope] >= MAX_BURSTS:
+        else:
+            scope, count = existing
+        if count >= MAX_BURSTS:
             raise ValueError("PROTOCOL_STREAM_LIMIT")
-        self.records[scope] += 1
+        self.records[identity] = scope, count + 1
         if scope.transport == "TCP":
             key = scope, part.client
             if key not in self.connections and len(self.connections) >= 1024:
@@ -159,9 +167,10 @@ class _Budget:
             self.syns += int(part.syn and not part.ack and not part.rst)
             if self.syns > bounds.MAX_SYN_OBSERVATIONS:
                 raise ValueError("PROTOCOL_SYN_LIMIT")
+        return scope
 
 
-def _part(flow: Flow, row: dict[str, Any], ordinal: int, stamp: int) -> tuple[Scope, Part]:
+def _part(flow: Flow, row: dict[str, Any], ordinal: int, stamp: int) -> tuple[_ScopeKey, Part]:
     outbound = flow.direction == "OUTBOUND"
     host, peer = flow.source_ip, flow.destination_ip
     client, service = row["source_port"], row["destination_port"]
@@ -181,13 +190,29 @@ def _part(flow: Flow, row: dict[str, Any], ordinal: int, stamp: int) -> tuple[Sc
         fin=bool(flags.get("fin")),
         rst=bool(flow.tcp_rst_count),
     )
-    return Scope(flow.sensor_id, host, peer, flow.protocol, service), part
+    return (flow.sensor_id, host, peer, flow.protocol, service), part
+
+
+def _endpoints(
+    pair: tuple[object, object],
+    internal: tuple[pcap.Network, ...],
+    directions: dict[tuple[object, object], tuple[str, str, str]],
+) -> tuple[str, str, str]:
+    endpoints = directions.get(pair)
+    if endpoints is None:
+        src, dst = str(pair[0]), str(pair[1])
+        endpoints = src, dst, pcap._direction(src, dst, internal)
+        directions[pair] = endpoints
+    return endpoints
 
 
 def read_capture(content: bytes, *, sensor: str, networks: tuple[str, ...]) -> _Batch:
     """Decode into occurrence-aligned rows. Caller owns the policy and source attestation."""
     times = _times(content)
     internal = pcap._networks(networks)
+    # Direction depends only on the ordered pair and this capture's fixed networks.
+    # At most one entry per record; each in-scope packet still gets its own Flow.
+    directions: dict[tuple[object, object], tuple[str, str, str]] = {}
     budget = _Budget()
     batch = _Batch(
         _EPOCH + timedelta(microseconds=times[0]),
@@ -199,14 +224,14 @@ def read_capture(content: bytes, *, sensor: str, networks: tuple[str, ...]) -> _
         if row is None:
             batch.ignored += 1
             continue
-        direction = pcap._direction(str(row["source_ip"]), str(row["destination_ip"]), internal)
-        if direction == "UNKNOWN":
+        endpoints = _endpoints((row["source_ip"], row["destination_ip"]), internal, directions)
+        if endpoints[2] == "UNKNOWN":
             batch.ignored += 1
             continue
         at = _EPOCH + timedelta(microseconds=stamp)
-        flow = _flow(sensor, at, len(packet.data), row, direction)
-        scope, part = _part(flow, row, packet.packet_index, stamp)
-        budget.charge(scope, part)
+        flow = _flow(sensor, at, len(packet.data), row, endpoints)
+        identity, part = _part(flow, row, packet.packet_index, stamp)
+        scope = budget.charge(identity, part)
         batch.flows.append(flow)
         batch.scopes.append(scope)
         batch.parts.append(part)

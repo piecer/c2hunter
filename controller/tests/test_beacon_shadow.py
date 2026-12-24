@@ -10,7 +10,7 @@ from c2hunter_analysis.protocol_observations import VERSION
 from c2hunter_worker.analysis import execute_analysis
 
 from c2hunter_controller import beacon_shadow, jobs
-from c2hunter_controller.beacon_shadow import _compare
+from c2hunter_controller.beacon_shadow import _compare, _eligible
 from c2hunter_controller.schemas import AnalysisParameters
 
 
@@ -25,11 +25,11 @@ def test_compare_full_pool_before_cutoff_with_status_barriers():
     d, e = candidate(5), candidate(8)
     pool = [a, d, c, e, low, first, b, status]
     before = deepcopy(pool)
-    order = _compare(pool, 10, 2, {c.candidate_ip, e.candidate_ip, low.candidate_ip})
+    order = _compare(_eligible(pool, 10), 2, {c.candidate_ip, e.candidate_ip, low.candidate_ip})
     assert order.baseline == (first.candidate_ip, a.candidate_ip)
     assert order.comparison == (first.candidate_ip, c.candidate_ip)
     assert order.eligible == 7
-    full = _compare(pool, 10, 100, {c.candidate_ip, e.candidate_ip, low.candidate_ip})
+    full = _compare(_eligible(pool, 10), 100, {c.candidate_ip, e.candidate_ip, low.candidate_ip})
     assert full.comparison == tuple(x.candidate_ip for x in (first, c, a, b, status, e, d))
     assert full.baseline == tuple(x.candidate_ip for x in (first, a, b, c, status, d, e))
     assert pool == before
@@ -37,9 +37,9 @@ def test_compare_full_pool_before_cutoff_with_status_barriers():
 
 def test_zero_score_status_is_not_crossed_or_upgraded():
     a, b, c = candidate(1, 0), candidate(2, 0, "COMMUNICATION_STATUS"), candidate(3, 0)
-    order = _compare([c, b, a], 0, 1, {c.candidate_ip})
+    order = _compare(_eligible([c, b, a], 0), 1, {c.candidate_ip})
     assert order.baseline == order.comparison == (a.candidate_ip,)
-    order = _compare([c, b, a], 1, 1, {c.candidate_ip})
+    order = _compare(_eligible([c, b, a], 1), 1, {c.candidate_ip})
     assert order.baseline == order.comparison == (b.candidate_ip,)
 
 
@@ -224,13 +224,136 @@ def test_only_qualified_single_scope_winners_with_live_evidence_identity():
         assert peer not in winners(changed, stages)
 
 
+def test_regular_polling_alone_never_displaces_a_tied_candidate():
+    report = beacon_shadow.compare_job(paired_job())
+    assert report.matched_scopes and report.order.eligible == 2
+    assert report.order.comparison == report.order.baseline == ("203.0.113.1",)
+    assert "POLLING_PRIORITY_WITHHELD" in report.warnings
+    assert report.shape_only == ("203.0.113.2",)
+
+
+def test_replay_reuses_only_identical_checked_observations_within_one_job(monkeypatch):
+    from c2hunter_analysis import protocol_observations as obs
+
+    calls = []
+    decode = obs.decode_observation
+
+    def count(value, **kwargs):
+        calls.append(value)
+        return decode(value, **kwargs)
+
+    monkeypatch.setattr(obs, "decode_observation", count)
+    job = paired_job()
+    for _ in range(2):
+        calls.clear()
+        report = beacon_shadow.compare_job(job)
+        assert len(calls) == len(set(calls)) == 3
+        assert [s.observed_count for s in report.features.streams] == [12, 12]
+    # Identical compact payloads do not validate sibling parent fields.
+    for field, bad in (("total_bytes", 1), ("packet_count", 7.0), ("duration_seconds", 1)):
+        copy = deepcopy(job)
+        copy["flow_records"][2][field] = bad
+        with pytest.raises(ValueError, match="invalid C2"):
+            beacon_shadow.compare_job(copy)
+    calls.clear()
+    for _ in range(2):
+        obs.record_observation(job["flow_records"][0])
+    assert len(calls) == 2
+
+
+def test_replay_memo_is_bounded_and_nested_failure_restores_outer_context():
+    from c2hunter_analysis import protocol_observations as obs
+
+    row = paired_job()["flow_records"][0]
+    with obs.observation_replay():
+        first = obs.record_observation(row)
+        with pytest.raises(ValueError, match="invalid C2"):
+            with obs.observation_replay():
+                assert obs.record_observation(row) is not first
+                obs.record_observation(dict(row, total_bytes=True))
+        assert obs.record_observation(row) is first
+        for i in range(1, 128):
+            other = dict(row, total_bytes=row["total_bytes"] + i)
+            assert obs.record_observation(other) is obs.record_observation(other)
+        excess = dict(row, total_bytes=row["total_bytes"] + 128)
+        assert obs.record_observation(excess) is not obs.record_observation(excess)
+        assert obs.record_observation(row) is first
+    assert obs.record_observation(row) is not first
+
+
+def _signed_pair():
+    from c2hunter_analysis.policy_trace import SIGNATURE_PIN, signature_digest
+
+    job = paired_job()
+    for row in job["flow_records"]:
+        if row["direction"] == "OUTBOUND":
+            row["payload_hash"] = "a" * 64
+    job["payload_signatures"] = [
+        {
+            "id": "synthetic",
+            "enabled": True,
+            "direction": "OUTBOUND",
+            "protocol": "TCP",
+            "service_port": 8443,
+            "payload_hash": "a" * 64,
+        }
+    ]
+    job[SIGNATURE_PIN] = signature_digest(job["payload_signatures"])
+    return job
+
+
+def test_pinned_empty_policy_does_not_substitute_for_retained_evidence():
+    from c2hunter_analysis.policy_trace import SIGNATURE_PIN, signature_digest
+
+    job = paired_job()
+    job["payload_signatures"] = []
+    job[SIGNATURE_PIN] = signature_digest([])
+    report = beacon_shadow.compare_job(job)
+    assert report.matched_scopes and report.shape_only == ("203.0.113.2",)
+    assert report.order.comparison == report.order.baseline == ("203.0.113.1",)
+    assert "POLLING_PRIORITY_WITHHELD" in report.warnings
+
+
+def test_same_scope_pinned_exact_evidence_can_support_a_shadow_tie_only():
+    job = _signed_pair()
+    original = deepcopy(job)
+    worker = execute_analysis(job)
+    report = beacon_shadow.compare_job(job)
+    assert report.order.baseline == ("203.0.113.1",)
+    assert report.order.comparison == ("203.0.113.2",)
+    assert report.order.eligible == 2 and report.diagnostic_only
+    assert report.order.baseline == tuple(c["candidate_ip"] for c in worker["candidates"])
+    assert "BENIGN_POLLING_POSSIBLE" in report.warnings
+    assert job == original and execute_analysis(job) == worker
+
+
+@pytest.mark.parametrize("issue", ["unbound", "disabled", "partial", "sibling", "clock"])
+def test_insufficient_independent_support_does_not_break_a_tie(issue):
+    from c2hunter_analysis.policy_trace import SIGNATURE_PIN
+
+    job = _signed_pair()
+    if issue == "unbound":
+        del job[SIGNATURE_PIN]
+    elif issue == "disabled":
+        job["analysis"]["detector_weights"]["analyst_payload_signature"] = 0.0
+    elif issue == "partial":
+        job["capture_incomplete"] = True
+    elif issue == "sibling":
+        job["flow_records"].append(aggregate(destination_ip="203.0.113.2", destination_port=8000))
+    else:
+        job["operations"] = {}
+    report = beacon_shadow.compare_job(job)
+    assert report.order.baseline == report.order.comparison == ("203.0.113.1",)
+
+
 def test_shadow_replays_one_snapshot_without_mutating_the_saved_selection():
     job = paired_job()
     original = deepcopy(job)
     report = beacon_shadow.compare_job(job)
     assert report.job_id == job["id"] and report.dataset_id == job["dataset_id"]
     assert report.order.baseline == report.cadence_only == ("203.0.113.1",)
-    assert report.order.comparison == ("203.0.113.2",)
+    assert report.shape_only == ("203.0.113.2",)
+    assert report.order.comparison == report.order.baseline
     assert report.order.eligible == 2
     assert report.diagnostic_only is True
     assert len(report.features.streams) == 2
@@ -253,15 +376,16 @@ def test_coverage_and_saved_exclusions_override_even_a_strong_tie():
     ):
         report = beacon_shadow.compare_job(job | update)
         assert report.order.comparison == report.order.baseline == ("203.0.113.1",)
+        assert not report.matched_scopes and report.shape_only == report.order.baseline
         assert report.warnings
     rule = {"type": "IP", "value": "203.0.113.2", "description": "fixture"}
     active = dict(rule, expires_at="2025-04-08T03:00:00.000001Z")
     expired = dict(rule, expires_at="2025-04-08T03:00:00Z")
     blocked = beacon_shadow.compare_job(dict(job, allowlist=[active]))
     assert blocked.order.eligible == 1 and blocked.order.comparison == blocked.order.baseline
-    assert beacon_shadow.compare_job(dict(job, allowlist=[expired])).order.comparison == (
-        "203.0.113.2",
-    )
+    restored = beacon_shadow.compare_job(dict(job, allowlist=[expired]))
+    assert restored.shape_only == ("203.0.113.2",)
+    assert restored.order.comparison == restored.order.baseline
 
 
 def test_oversize_replay_refuses_before_production_evaluation(monkeypatch):
@@ -377,6 +501,34 @@ def test_replay_rejects_displaced_saved_facts_before_evaluation(monkeypatch):
     ):
         with pytest.raises(ValueError):
             beacon_shadow.compare_job(job | update)
+
+
+def test_repeated_times_are_scoped_to_exact_wire_value_duration_and_job(monkeypatch):
+    job = snapshot()
+    rows = [aggregate(duration_seconds=3600) for _ in range(8)]
+    job["flow_records"] = rows
+    checked = []
+    within = beacon_shadow.within_window
+
+    def track(*args):
+        checked.append(1)
+        return within(*args)
+
+    monkeypatch.setattr(beacon_shadow, "within_window", track)
+    for _ in range(2):
+        checked.clear()
+        beacon_shadow._admit(job)
+        assert len(checked) == 1
+    for update in (
+        {"timestamp": "2025-04-08T00:00:00.000000001Z"},
+        {"duration_seconds": 3600.000000001},
+    ):
+        job["flow_records"] = [*rows, rows[0] | update]
+        with pytest.raises(ValueError, match="window"):
+            beacon_shadow._admit(job)
+    job["flow_records"] = rows
+    with pytest.raises(ValueError, match="window"):
+        beacon_shadow._admit(dict(job, end_time="2025-04-08T00:59:59Z"))
 
 
 def test_replay_does_not_round_a_late_observation_into_the_job(monkeypatch):

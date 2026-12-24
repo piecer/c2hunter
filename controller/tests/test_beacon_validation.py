@@ -90,11 +90,13 @@ def evaluate_pair(case, role, first):
         assert item.best.reply_count == (0 if role == "monitoring" else expected)
     if role in ("updater", "monitoring", "unsupported"):
         assert not (item.best and item.best.corroborated)
-    arms = report.order.baseline, report.cadence_only, report.order.comparison
+    arms = report.order.baseline, report.cadence_only, report.shape_only, report.order.comparison
     assert all(len(arm) == 1 for arm in arms)
     selected = tuple(scope[0] in arm for arm in arms)
     if selected[2] and not selected[0]:
         assert scope in report.matched_scopes and item.best.corroborated
+    # None of these jobs carries independent, pinned analyst evidence.
+    assert report.order.comparison == report.order.baseline
     return selected, item, report.matched_scopes, report.warnings
 
 

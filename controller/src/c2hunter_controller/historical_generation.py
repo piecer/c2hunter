@@ -386,17 +386,42 @@ def _snapshot_shape(kind: Any) -> dict[str, Any]:
     return shape
 
 
+@lru_cache(maxsize=1)
+def _flow_scalar_types() -> dict[str, tuple[type, ...]]:
+    # Only compile unannotated Flow scalars. Never retain input values or
+    # validation results. Complex/annotated fields take the full walker.
+    scalars = {int: (int,), bool: (bool,), str: (str,), float: (int, float)}
+    result: dict[str, tuple[type, ...]] = {}
+    for name, kind in _snapshot_shape(Flow).items():
+        if kind in scalars:
+            result[name] = scalars[kind]
+        elif get_origin(kind) is UnionType:
+            choices = tuple(t for t in get_args(kind) if t is not type(None))
+            if len(choices) == 1 and choices[0] in scalars and type(None) in get_args(kind):
+                result[name] = (*scalars[choices[0]], type(None))
+    return result
+
+
 def _snapshot_flow_measurements(raw: dict[str, Any]) -> None:
+    plain = _flow_scalar_types()
     for name, item in raw.items():
-        if name == "tcp_flags":
-            if item is not None:
-                for key, number in item.items():
-                    _require(type(key) is str and type(number) in (int, float))
-        elif name == "tcp_syn_only_observations":
-            if item is not None:
-                _snapshot_raw(item, "syns")
-        else:
-            _snapshot_preflight(item, _snapshot_shape(Flow)[name])
+        if type(item) in plain.get(name, ()):
+            if type(item) is str:
+                _require(len(item) <= 8 * 1024 * 1024)
+            continue
+        _snapshot_field(name, item)
+
+
+def _snapshot_field(name: str, item: Any) -> None:
+    if name == "tcp_flags":
+        if item is not None:
+            for key, number in item.items():
+                _require(type(key) is str and type(number) in (int, float))
+    elif name == "tcp_syn_only_observations":
+        if item is not None:
+            _snapshot_raw(item, "syns")
+    else:
+        _snapshot_preflight(item, _snapshot_shape(Flow)[name])
 
 
 def _snapshot_flow(value: Any) -> None:

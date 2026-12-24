@@ -29,6 +29,29 @@ def _normalize(records):
     return normalize_flows(records, require_timestamp=True, service_v1=True)
 
 
+def test_repeated_canonical_endpoints_are_parsed_once_per_pool(monkeypatch):
+    from c2hunter_analysis import domain
+
+    calls = []
+    parse = domain.ip_address
+
+    def counted(value):
+        calls.append(value)
+        return parse(value)
+
+    monkeypatch.setattr(domain, "ip_address", counted)
+    host, peer = "10.0.0.1", "2001:db8::1"
+    for _ in range(2):
+        pool = domain.ServiceAddressPool()
+        for _ in range(10):
+            for original in (host, peer):
+                spelling = original.encode().decode()
+                assert pool.admit(spelling) is spelling
+    assert calls == [host, peer, host, peer]
+    with pytest.raises(ValueError, match="unscoped IP"):
+        pool.admit(peer + "%other")
+
+
 def test_full_pool_reuses_first_identity_across_sides_and_aliases_without_eviction():
     rows = [_record(i) for i in range(ROWS)]
     first = rows[0]

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import FrozenInstanceError, fields, replace
 from importlib.util import find_spec
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 
@@ -55,6 +56,60 @@ def test_missing_history_keeps_observations_without_implying_novelty_or_a_grade(
         with pytest.raises(FrozenInstanceError):
             setattr(change, field.name, None)
     assert (change,) == _compare(target)
+
+
+@pytest.mark.parametrize("clipped", [False, True])
+def test_saas_rotation_measures_each_distinct_period_cut_once(clipped: bool) -> None:
+    from c2hunter_analysis import beacon_windows, service_windows
+
+    key = replace(_KEY, domain="sync.office.test")
+
+    def poll(start: int, receipt: str | None, peer: str) -> Period:
+        period = _period(start, receipt, peer=peer)
+        return replace(period, series=(replace(period.series[0], key=key),))
+
+    target = poll(0, None, _OTHER)
+    left = target.end_us - _DAY
+    history = (
+        poll(-2 * _DAY, "1", _PEER),
+        poll(left - (2 * _US if clipped else 0), "2", _PEER),
+        poll(-120 * _US, "3", _PEER),
+    )
+    with (
+        patch.object(
+            beacon_windows, "measure_windows", wraps=beacon_windows.measure_windows
+        ) as cuts,
+        patch.object(service_windows, "_byte_totals", wraps=service_windows._byte_totals) as totals,
+    ):
+        (change,) = _compare(target, history)
+    assert change.status == "READY" and change.new_peers == (_OTHER,)
+    assert change.delta is not None and change.delta.event_count == 0
+    assert change.receipts == ("1", "2", "3") and change.reference[1].outbound_count == 5
+    short, hour, day = change.windows
+    assert short.samples == hour.samples == (change.reference[2], change.actual)
+    assert day.receipts == ("2", "3") and day.samples[0].start_us == left
+    assert day.samples[0].outbound_count == (4 if clipped else 5)
+    assert all(w.cadence is w.corroborated is None for w in change.windows)
+    assert "PRODUCER_COMPLETENESS_UNKNOWN" in change.warnings
+    assert (cuts.call_count, totals.call_count) == (4 + clipped, 4 + clipped)
+    (missing,) = _compare(target)
+    assert missing.actual == change.actual and missing.status == "MISSING"
+    assert missing.new_peers is missing.delta is None and "NO_MATCHING_PROFILE" in missing.warnings
+
+
+def test_clipped_history_does_not_rebuild_the_full_sample_for_longer_windows() -> None:
+    from c2hunter_analysis import service_windows
+
+    prior = _period(-842 * _US, "1")
+    with patch.object(
+        service_windows, "_byte_totals", wraps=service_windows._byte_totals
+    ) as totals:
+        (change,) = _compare(_period(0), (prior,))
+    short, hour, day = change.windows
+    assert short.samples[0].outbound_count == 4
+    assert hour.samples == day.samples == (*change.reference, change.actual)
+    assert change.reference[0].outbound_count == 5
+    assert totals.call_count == 3  # Target, full prior period and clipped prior period.
 
 
 def test_directional_bursts_are_per_peer_client_and_measured_separately_from_rows() -> None:
@@ -328,6 +383,55 @@ def _paired(period: Period, count: int, step: int, size: int, reply_size: int) -
         rows.append(Event(at, peer, 1, True, size))
         rows.append(Event(at + 1, peer, 1, False, reply_size))
     return replace(period, series=(Series(_KEY, tuple(rows)),))
+
+
+def _rotating(period: Period, size: int = 20) -> Period:
+    paired = _paired(period, 5, 2, size, 30)
+    if period.receipt is not None:
+        return paired
+    rows = tuple(replace(e, peer=_OTHER) for e in paired.series[0].events)
+    return replace(period, series=(Series(_KEY, rows),))
+
+
+def test_peer_rotation_keeps_deltas_and_requires_all_periods_not_just_a_median() -> None:
+    target = _rotating(_period(0))
+    periods = tuple(_rotating(p) for p in _history())
+    (change,) = _compare(target, periods)
+    assert change.status == "READY" and change.new_peers == (_OTHER,)
+    assert change.new_peer_same_metrics is True
+    assert change.delta is not None and change.delta.peer_count == 0
+    assert "PRODUCER_COMPLETENESS_UNKNOWN" in change.warnings
+    changed = (_rotating(_history()[0], 21), *periods[1:])
+    (different,) = _compare(target, changed)
+    assert different.delta == change.delta and different.new_peer_same_metrics is False
+    assert _compare(_rotating(_period(0), 21), periods)[0].new_peer_same_metrics is False
+    assert _compare(_paired(_period(0), 5, 2, 20, 30), periods)[0].new_peer_same_metrics is False
+
+
+def test_excluded_common_service_in_another_stream_preserves_rotation_uncertainty() -> None:
+    periods = tuple(_rotating(p) for p in _history())
+    target = _rotating(_period(0))
+    (clean,) = _compare(target, periods)
+    warned = replace(periods[0], warnings=("COMMON_SERVICES_EXCLUDED",))
+    (change,) = _compare(target, (warned, *periods[1:]))
+    assert change.new_peers == clean.new_peers == (_OTHER,)
+    assert change.status == "READY" and change.delta == clean.delta
+    assert clean.new_peer_same_metrics is True
+    assert "COMMON_SERVICES_EXCLUDED" in change.reference[0].warnings
+    assert change.new_peer_same_metrics is None
+
+
+def test_peer_rotation_never_fills_missing_measurements_or_history() -> None:
+    target = _rotating(_period(0))
+    periods = tuple(_rotating(p) for p in _history())
+    assert _compare(target)[0].new_peer_same_metrics is None
+    assert _compare(target, periods[:2])[0].new_peer_same_metrics is None
+    assert _compare(target, _history())[0].new_peer_same_metrics is None
+    assert _compare(_rotating(_period(8 * _DAY)), periods)[0].new_peer_same_metrics is None
+    partial = replace(target, warnings=("UNQUALIFIED",))
+    assert _compare(partial, periods)[0].new_peer_same_metrics is None
+    fewer = replace(target, series=(Series(_KEY, target.series[0].events[:-1]),))
+    assert _compare(fewer, periods)[0].new_peer_same_metrics is None
 
 
 def test_ready_changes_compare_observed_local_values_with_one_vote_per_period() -> None:

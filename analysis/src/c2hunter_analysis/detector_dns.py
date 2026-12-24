@@ -11,6 +11,8 @@ type _Identity = tuple[int, int, str, int]
 type _Event = tuple[Part, Message]
 type _Transactions = dict[_Identity, list[_Event]]
 type _Metrics = dict[str, int | None]
+type _Measurement = tuple[tuple[tuple[str, int | None], ...], int]
+type _Unanswered = dict[tuple[int, tuple[tuple[str, int], ...]], _Measurement]
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -34,28 +36,44 @@ def _entropy(label: str) -> float:
     return fsum((n / size) * log2(size / n) for n in Counter(label).values())
 
 
+def _joint_hits(qualified: list[_Sample]) -> int:
+    # A short unrelated name or a repeat cannot supply the missing support.
+    nx: set[str] = set()
+    txt: set[str] = set()
+    for sample in qualified:
+        if sample.reply is None:
+            continue
+        message = sample.reply.message
+        if message.rcode == NXDOMAIN:
+            nx.add(sample.label)
+        elif message.txt_bytes:
+            txt.add(sample.label)
+    return max(len(nx), len(txt))
+
+
 def _questions(window: list[_Sample]) -> tuple[_Metrics, int]:
     labels = [s.label for s in window]
     entropies = [_entropy(label) for label in labels]
-    diverse = sum(
-        len(label) >= 24 and bits >= 3.5 for label, bits in zip(labels, entropies, strict=True)
-    )
+    diverse = [
+        s for s, bits in zip(window, entropies, strict=True) if len(s.label) >= 24 and bits >= 3.5
+    ]
     distinct = len(set(labels))
+    kinds = Counter(s.kind for s in window)
     metrics: _Metrics = {
         "distinct_labels": distinct,
-        "long_diverse": diverse,
+        "long_diverse": len(diverse),
         "min_label_bytes": min(map(len, labels)),
         "max_label_bytes": max(map(len, labels)),
         "min_entropy_millibits": round(min(entropies) * 1000),
         "max_entropy_millibits": round(max(entropies) * 1000),
-        "a_queries": sum(s.kind == A for s in window),
-        "aaaa_queries": sum(s.kind == AAAA for s in window),
-        "txt_queries": sum(s.kind == TXT for s in window),
+        "a_queries": kinds[A],
+        "aaaa_queries": kinds[AAAA],
+        "txt_queries": kinds[TXT],
     }
-    return metrics, min(distinct, diverse)
+    return metrics, _joint_hits(diverse)
 
 
-def _responses(replies: list[_Reply]) -> tuple[_Metrics, int]:
+def _responses(replies: list[_Reply]) -> _Metrics:
     nxdomain = sum(r.message.rcode == NXDOMAIN for r in replies)
     txt = [r.message.txt_bytes for r in replies if r.message.txt_bytes is not None]
     txt_replies = sum(size > 0 for size in txt)
@@ -73,18 +91,34 @@ def _responses(replies: list[_Reply]) -> tuple[_Metrics, int]:
         "min_lag_us": min(lags, default=None),
         "max_lag_us": max(lags, default=None),
     }
-    return metrics, max(txt_replies, nxdomain)
+    return metrics
 
 
-def _signal(samples: list[_Sample], *, trusted: bool, incomplete: bool) -> Signal:
+def _measure(
+    window: list[_Sample], replies: list[_Reply], total: int, unanswered: _Unanswered
+) -> _Measurement:
+    # Only unanswered windows depend solely on the selected labels, kinds and
+    # total count. Never reuse matching, timing, ordinals or support decisions.
+    key = None if replies else (total, tuple((s.label, s.kind) for s in window))
+    if key is not None and key in unanswered:
+        return unanswered[key]
+    metrics, hits = _questions(window)
+    metrics.update(_responses(replies))
+    metrics["total_samples"] = total
+    result = tuple(sorted(metrics.items())), hits
+    if key is not None:
+        unanswered[key] = result
+    return result
+
+
+def _signal(
+    samples: list[_Sample], unanswered: _Unanswered, *, trusted: bool, incomplete: bool
+) -> Signal:
     samples.sort(key=lambda s: (s.at_us, s.ordinal))
     window = samples[select_window([s.at_us for s in samples])]
     count = len(window)
     replies = [s.reply for s in window if s.reply is not None]
-    metrics, query_hits = _questions(window)
-    responses, response_hits = _responses(replies)
-    metrics.update(responses)
-    metrics["total_samples"] = len(samples)
+    metrics, hits = _measure(window, replies, len(samples), unanswered)
     warnings = []
     if incomplete:
         warnings.append("DNS_INCOMPLETE")
@@ -92,7 +126,7 @@ def _signal(samples: list[_Sample], *, trusted: bool, incomplete: bool) -> Signa
         warnings.append("INSUFFICIENT_SAMPLES")
     if len(replies) != count:
         warnings.append("RESPONSE_UNAVAILABLE")
-    supported = None if warnings else min(query_hits, response_hits) * 5 >= 4 * count
+    supported = None if warnings else hits * 5 >= 4 * count
     if trusted:
         warnings.append("TRUSTED_RESOLVER")
     return Signal(
@@ -101,7 +135,7 @@ def _signal(samples: list[_Sample], *, trusted: bool, incomplete: bool) -> Signa
         count,
         window[-1].at_us - window[0].at_us,
         supported,
-        tuple(sorted(metrics.items())),
+        metrics,
         tuple(warnings),
     )
 
@@ -188,8 +222,10 @@ def analyze_dns(parts: tuple[Part, ...], policy: Policy) -> Group:
         for query in queries:
             if query.qualified:
                 groups[bucket].append(_Sample(query.ordinal, query.at_us, label, kind, reply))
+    unanswered: _Unanswered = {}
     signals = [
-        _signal(g, trusted=policy.trusted_dns, incomplete=incomplete) for g in groups.values()
+        _signal(g, unanswered, trusted=policy.trusted_dns, incomplete=incomplete)
+        for g in groups.values()
     ]
     signals.sort(key=lambda s: s.ordinals[0])
     return Group(tuple(signals), tuple(sorted(warnings)), excluded, unavailable)

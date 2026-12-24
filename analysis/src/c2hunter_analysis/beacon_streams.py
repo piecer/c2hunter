@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from . import behavior_discovery as bounds
 from . import protocol_observations as facts
 from . import service_scoring as policy
-from .domain import AllowlistEntry, AnalysisContext, Flow, service_address
+from .domain import AllowlistEntry, AnalysisContext, Flow, ServiceAddressPool
 from .tcp_sessions import qualified_candidate_groups
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -79,18 +79,18 @@ def _valid_identity(flow: Flow) -> bool:
     )
 
 
-def _normalize(flow: Flow, start: datetime, end: datetime) -> Flow:
+def _normalize(flow: Flow, start: datetime, end: datetime, pool: ServiceAddressPool) -> Flow:
     # Same-zone datetime comparisons ignore the fold. Normalize before even the TCP gates.
     stamp = _utc(flow.timestamp)
     if stamp is not flow.timestamp:
         flow = replace(flow, timestamp=stamp)
     if (
-        not bounds._valid_row(flow)
+        not bounds._valid_measurements(flow)
         or not start <= stamp <= stamp + timedelta(seconds=flow.duration_seconds) <= end
         or not _valid_identity(flow)
     ):
         raise _Rejected("INVALID_FLOW")
-    source, destination = service_address(flow.source_ip), service_address(flow.destination_ip)
+    source, destination = pool.admit(flow.source_ip), pool.admit(flow.destination_ip)
     if source == destination:
         raise _Rejected("INVALID_FLOW")
     if source != flow.source_ip or destination != flow.destination_ip:
@@ -110,7 +110,8 @@ def _admit(context: AnalysisContext) -> AnalysisContext:
         for v in context.parameters.values()
     ):
         raise _Rejected("CONTEXT_BUDGET_EXCEEDED")
-    rows = [_normalize(row, context.start, context.end) for row in context.flows]
+    pool = ServiceAddressPool()
+    rows = [_normalize(row, context.start, context.end, pool) for row in context.flows]
     _check_observations(rows, _us(context.end))
     return replace(context, flows=rows)
 

@@ -58,6 +58,40 @@ def request(start=START, *, receipt=None, varied=True, inbound=True, aggregate=F
     )
 
 
+def test_batch_repeated_endpoints_are_validated_once_without_caching_rows(monkeypatch):
+    original = b.ip_address
+    calls = []
+
+    def counted(value):
+        calls.append(value)
+        return original(value)
+
+    job = request()
+    expected = b._validated_rows(job)
+    monkeypatch.setattr(b, "ip_address", counted)
+    for _ in range(2):
+        calls.clear()
+        assert b._validated_rows(job) == expected
+        assert calls == ["10.0.0.1", "8.8.8.8"]
+    for changes in ({"total_bytes": True}, {"source_ip": "wrong"}, {"protocol": "TCP\x7f"}):
+        last = replace(job.flows[-1], **changes)
+        with pytest.raises(b.BaselineInputError):
+            b._validated_rows(replace(job, flows=(*job.flows[:-1], last)))
+
+
+def test_ascii_history_fields_use_native_checks_and_keep_unicode_rules(monkeypatch):
+    def unexpected(char):
+        pytest.fail("walked an ASCII field one code point at a time")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(b, "ord", unexpected, raising=False)
+        b._text("a" * 200)
+    b._text("이력\u200b")
+    for invalid in ("", "a" * 201, "x\x00", "x\x7f", "x\x9f", "x\ud800"):
+        with pytest.raises(b.BaselineInputError):
+            b._text(invalid)
+
+
 def history(**kwargs):
     windows = []
     for i, hours in enumerate((0, 12, 24)):

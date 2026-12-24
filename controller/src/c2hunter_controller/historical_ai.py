@@ -474,37 +474,57 @@ class _CanonicalBudget:
         if self.size > self.limit:
             raise HistoricalAIError("BASELINE_RUN_SNAPSHOT_LIMIT")
 
-    def visit(self, value: Any, depth: int = 0) -> None:
+    def _string(self, value: str) -> None:
+        # Every character contributes at least one byte, plus two quotes.
+        if len(value) + 2 > self.limit - self.size:
+            raise HistoricalAIError("BASELINE_RUN_SNAPSHOT_LIMIT")
+        plain = h._plain_string_bytes(value)
+        if plain is not None:
+            self.add(plain)
+            return
+        self.add(2)
+        for char in value:
+            point = ord(char)
+            if 0xD800 <= point <= 0xDFFF:
+                raise HistoricalAIError("BASELINE_SOURCE_INVALID")
+            self.add(
+                2
+                if point in (34, 92, 8, 12, 10, 13, 9)
+                else 6
+                if point < 32
+                else 1
+                if point < 128
+                else 2
+                if point < 2048
+                else 3
+                if point < 65536
+                else 4
+            )
+
+    def _node(self, depth: int) -> None:
         self.nodes += 1
         if depth > 16 or self.nodes > 262144:
             raise HistoricalAIError("BASELINE_RUN_SNAPSHOT_LIMIT")
+
+    def _key(self, key: object, depth: int) -> None:
+        if type(key) is not str:
+            raise HistoricalAIError("BASELINE_SOURCE_INVALID")
+        self._node(depth)
+        size = h._FIELD_BYTES.get(key) if len(key) <= 64 else None
+        if size is None or size > self.limit - self.size:
+            self._string(key)
+        else:
+            self.add(size)
+
+    def visit(self, value: Any, depth: int = 0) -> None:
+        self._node(depth)
         if isinstance(value, e.ClosedFacts | h.FrozenDTO):
             check_closed_model(value)
             value = vars(value)
         elif type(value) is datetime:
             value = _model_json(value)
         if type(value) is str:
-            # Every character contributes at least one byte, plus two quotes.
-            if len(value) + 2 > self.limit - self.size:
-                raise HistoricalAIError("BASELINE_RUN_SNAPSHOT_LIMIT")
-            self.add(2)
-            for char in value:
-                point = ord(char)
-                if 0xD800 <= point <= 0xDFFF:
-                    raise HistoricalAIError("BASELINE_SOURCE_INVALID")
-                self.add(
-                    2
-                    if point in (34, 92, 8, 12, 10, 13, 9)
-                    else 6
-                    if point < 32
-                    else 1
-                    if point < 128
-                    else 2
-                    if point < 2048
-                    else 3
-                    if point < 65536
-                    else 4
-                )
+            self._string(value)
         elif value is None:
             self.add(4)
         elif type(value) is bool:
@@ -531,9 +551,7 @@ class _CanonicalBudget:
             try:
                 if is_object:
                     for key, child in entries.items() if type(entries) is dict else entries:
-                        if type(key) is not str:
-                            raise HistoricalAIError("BASELINE_SOURCE_INVALID")
-                        self.visit(key, depth + 1)
+                        self._key(key, depth + 1)
                         self.visit(child, depth + 1)
                 else:
                     for child in entries:

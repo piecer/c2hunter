@@ -81,6 +81,57 @@ def _refused(result, reason):
     assert any(w.startswith(reason) for w in result.warnings)
 
 
+@pytest.mark.parametrize("peer", [PEER, "2001:db8::1"])
+def test_repeated_ips_parse_per_job_but_each_measurement_is_checked(monkeypatch, peer):
+    from c2hunter_analysis import beacon_streams, behavior_discovery, domain
+
+    rows = [_row(at=i * 100000, inbound=bool(i % 2), peer=peer) for i in range(16)]
+    original = domain.ip_address
+    parsed = []
+
+    def count(value):
+        parsed.append(value)
+        return original(value)
+
+    monkeypatch.setattr(domain, "ip_address", count)
+    monkeypatch.setattr(behavior_discovery, "ip_address", count)
+    for _ in range(2):
+        parsed.clear()
+        assert beacon_streams._admit(_context(rows)).flows == rows
+        assert parsed == [HOST, peer]
+    for bad in (replace(rows[-1], total_bytes=-1), replace(rows[-1], source_ip="invalid")):
+        _refused(_collect([*rows[:-1], bad]), "INVALID_FLOW")
+
+
+def test_empty_windows_are_local_and_keep_missing_separate_from_observed_zero(monkeypatch):
+    from c2hunter_analysis import beacon_features as features
+
+    rows = [replace(_legacy(), destination_port=port) for port in range(8000, 8008)]
+    context = _context([*rows, _row(bursts=(), peer="203.0.113.3")])
+    measured = []
+    original = features.measure_windows
+
+    def track(*args, **kwargs):
+        measured.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(features, "measure_windows", track)
+    for partial in (False, True):
+        measured.clear()
+        report = features.analyze_beacons(
+            context, allowlist=(), as_of=EPOCH, source_incomplete=partial
+        )
+        assert len(report.streams) == 9
+        assert [s.key[-1] for s in report.streams] == [*range(8000, 8008), 9000]
+        for series in report.streams:
+            assert series.best is None and series.retained_count == series.observed_count == 0
+            reason = "OBSERVATION_MISSING" if series.key[-1] != 9000 else "OBSERVED_ZERO_PAYLOAD"
+            for window in series.windows:
+                assert reason in window.warnings and window.available_us == window.seconds * 10**6
+                assert ("SOURCE_PARTIAL" in window.warnings) == partial
+        assert len(measured) <= 2
+
+
 def test_absolute_bursts_merge_across_flushes_only_on_same_direction_and_client():
     rows = [
         _row(50_010),

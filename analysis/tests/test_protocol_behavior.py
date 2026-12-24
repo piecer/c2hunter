@@ -97,6 +97,30 @@ def test_admitted_packets_retain_exact_ordinals_and_transport_roles(endian):
         assert a.domain is a.payload_hash is None
 
 
+def test_repeated_endpoints_are_classified_once_per_direction_and_capture(monkeypatch):
+    from c2hunter_analysis import pcap
+
+    classify = pcap._direction
+    calls = []
+
+    def counted(source, destination, networks):
+        calls.append((source, destination))
+        return classify(source, destination, networks)
+
+    monkeypatch.setattr(pcap, "_direction", counted)
+    rows = [*dns_pair("news.example.test"), *exchange([b"AB", b"CD"], start=1000)]
+    wire = capture(rows)
+    batch = _read(wire)
+    assert len(batch.flows) == len(rows) == len({id(flow) for flow in batch.flows})
+    assert calls == [(HOST, PEER), (PEER, HOST)]
+    assert batch.flows[0].source_ip is batch.flows[2].source_ip
+    assert batch.flows[1].source_ip is batch.flows[3].source_ip
+    reversed_batch = _read(wire, networks=("203.0.113.0/24",))
+    assert reversed_batch.flows[0].direction == "INBOUND"
+    assert reversed_batch.flows[1].direction == "OUTBOUND"
+    assert calls == [(HOST, PEER), (PEER, HOST)] * 2
+
+
 def test_same_instant_ipv6_has_zero_observed_span_and_unknown_direction_is_not_external():
     six = frame(host="fd00::1", peer="2001:db8::1")
     batch = _read(capture([(0, six), (0, frame())]), networks=("fd00::/8",))
@@ -125,6 +149,19 @@ def test_unsupported_container_or_clipping_never_yields_an_eligible_prefix():
     ):
         with pytest.raises(ValueError, match="^PROTOCOL_[A-Z_]+$"):
             _read(content)
+
+
+def test_repeated_service_retains_one_scope_not_one_per_packet():
+    rows = [row for i in range(5) for row in dns_pair("news.example.test", number=i, start=i * 500)]
+    wire = capture([*rows, (3000, frame(port=123))])
+    batch = _read(wire)
+    assert len(batch.scopes) == len(batch.parts) == len(rows) + 1
+    assert len({id(scope) for scope in batch.scopes}) == 2
+    assert batch.scopes[-1].service == 123
+    dns, _ = _options(content=wire, source_complete=True).streams
+    (signal,) = dns.evidence.signals
+    assert signal.ordinals == (0, 2, 4, 6, 8)
+    assert signal.supported is False and dict(signal.metrics)["paired"] == 5
 
 
 def test_raw_scope_caps_precede_filtering_and_count_both_directions():
@@ -262,6 +299,20 @@ def test_unknown_direction_and_unsupported_service_are_not_measured_negatives():
     (stream,) = other.streams
     assert stream.packets == stream.qualified_packets == 2 and not stream.evidence.signals
     assert other.warnings == ("OUT_OF_SCOPE_PACKETS", "SOURCE_UNVERIFIED", "UNSUPPORTED_SERVICE")
+
+
+def test_complete_attestation_reuses_unchanged_signals_but_still_normalizes_warnings():
+    from c2hunter_analysis.protocol_behavior import _attest
+    from c2hunter_analysis.protocol_types import Group, Signal
+
+    warnings = ("INSUFFICIENT_SAMPLES", "RESPONSE_UNAVAILABLE")
+    signal = Signal("DNS", (1,), 1, 0, None, (("paired", 0),), warnings)
+    repeated = replace(signal, ordinals=(2,), warnings=(*reversed(warnings), warnings[0]))
+    group = Group((signal, repeated))
+    observed, normalized = _attest(group, True).signals
+    assert observed is signal
+    assert normalized == replace(signal, ordinals=(2,))
+    assert _attest(Group((signal,)), False).signals[0].warnings == (*warnings, "SOURCE_PARTIAL")
 
 
 def test_untrusted_source_cannot_assert_either_a_positive_or_a_negative():

@@ -26,8 +26,9 @@ class BeaconFeatures:
     version: str = "job-beacon-v1"
 
 
-def _describe(stream: Stream, data: Collection, minimum: int, source: tuple[str, ...]) -> Series:
-    reasons = tuple(sorted((*source, *stream.warnings)))
+def _measure(
+    stream: Stream, data: Collection, minimum: int, reasons: tuple[str, ...]
+) -> tuple[Window, ...]:
     windows = measure_windows(
         stream.outbound,
         stream.inbound,
@@ -49,13 +50,36 @@ def _describe(stream: Stream, data: Collection, minimum: int, source: tuple[str,
             )
             for w in windows
         )
+    return windows
+
+
+def _best(windows: tuple[Window, ...]) -> Window | None:
     # Pick one window without optimizing for the desired answer. A short suffix
     # must not overturn an equally eligible longer series with greater support.
-    best = max(
+    return max(
         (w for w in windows if w.cadence is not None and not w.warnings),
         key=lambda w: (w.event_count, w.reply_count, -w.seconds),
         default=None,
     )
+
+
+def _describe(
+    stream: Stream,
+    data: Collection,
+    minimum: int,
+    source: tuple[str, ...],
+    empty_windows: dict[tuple[str, ...], tuple[Window, ...]],
+) -> Series:
+    reasons = tuple(sorted((*source, *stream.warnings)))
+    if stream.outbound or stream.inbound:
+        windows = _measure(stream, data, minimum, reasons)
+        best = _best(windows)
+    else:
+        # Time bounds and minimum are fixed within this collection. Share only
+        # immutable empty cuts, not stream counts, keys or nonempty support.
+        if reasons not in empty_windows:
+            empty_windows[reasons] = _measure(stream, data, minimum, reasons)
+        windows, best = empty_windows[reasons], None
     return Series(stream.key, stream.observed_count, stream.retained_count, windows, best, reasons)
 
 
@@ -77,7 +101,8 @@ def analyze_beacons(
     if type(minimum) is not int or not 3 <= minimum <= 100_000:
         return BeaconFeatures((), ("INVALID_SAMPLE_MINIMUM",))
     data = collect_streams(context, allowlist=allowlist, as_of=as_of)
-    streams = tuple(_describe(stream, data, minimum, source) for stream in data.streams)
+    empty_windows: dict[tuple[str, ...], tuple[Window, ...]] = {}
+    streams = tuple(_describe(s, data, minimum, source, empty_windows) for s in data.streams)
     warnings = set(data.warnings).union(source)
     if any(series.best and series.best.cadence for series in streams):
         warnings.add("BENIGN_POLLING_POSSIBLE")
