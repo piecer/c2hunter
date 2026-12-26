@@ -1,0 +1,174 @@
+dataset,priority,sample,input,preset,records,skipped_packets,positive,tp,top5,benign,fp,top5_fp,c2,unknown_hits,other_hits,communication,omitted,service_pos,strict_pos,strict_neg
+CTU-IDSEVAL-6 v1,P0,ctu-idseval-6-malicious-malware-2,pcap,default,438641,312241,8,0,0,3,1,1,2,1,0,0,0,9,0,0
+CTU-IDSEVAL-6 v1,P0,ctu-idseval-6-malicious-malware-2,pcap,host,438641,312241,8,0,0,3,1,1,2,1,0,0,0,9,0,0
+CTU-IDSEVAL-6 v1,P0,ctu-idseval-6-malicious-malware-2,flow,default,28225,,8,0,0,5,1,1,4,3,0,0,0,9,0,0
+CTU-IDSEVAL-6 v1,P0,ctu-idseval-6-malicious-malware-2,flow,host,28225,,8,0,0,5,1,1,4,3,0,0,0,9,0,0
+CTU-IDSEVAL-6 v1,P0,ctu-idseval-6-benign-user-traffic-1,pcap,default,70085,5271,0,0,0,51,2,0,57,55,0,0,0,0,0,0
+CTU-IDSEVAL-6 v1,P0,ctu-idseval-6-benign-user-traffic-1,pcap,host,70085,5271,0,0,0,51,2,0,57,55,0,0,0,0,0,0
+CTU-IDSEVAL-6 v1,P0,ctu-idseval-6-benign-user-traffic-1,flow,default,35064,,0,0,0,53,4,0,58,54,0,0,0,0,0,0
+CTU-IDSEVAL-6 v1,P0,ctu-idseval-6-benign-user-traffic-1,flow,host,35064,,0,0,0,53,4,0,58,54,0,0,0,0,0,0
+CESNET-CC25 v1,P0,12-u7_4,pcap,default,548,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0
+CESNET-CC25 v1,P0,12-u7_4,pcap,host,548,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0
+CESNET-CC25 v1,P0,13-u8_4,pcap,default,4300,0,1,1,1,0,0,0,1,0,0,0,0,1,0,0
+CESNET-CC25 v1,P0,13-u8_4,pcap,host,4300,0,1,1,1,0,0,0,1,0,0,0,0,1,0,0
+CESNET-CC25 v1,P0,30-u11_8,pcap,default,298,0,1,0,0,0,0,0,0,0,0,0,0,1,0,0
+CESNET-CC25 v1,P0,30-u11_8,pcap,host,298,0,1,0,0,0,0,0,0,0,0,0,0,1,0,0
+CTU-IDSEVAL-6 v1,P1,ctu-idseval-6-malicious-portscan-1,pcap,default,2009,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+CTU-IDSEVAL-6 v1,P1,ctu-idseval-6-malicious-portscan-1,pcap,host,2009,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+CTU-IDSEVAL-6 v1,P1,ctu-idseval-6-malicious-portscan-1,flow,default,2001,,0,0,0,0,0,0,1,0,1,0,0,0,0,0
+CTU-IDSEVAL-6 v1,P1,ctu-idseval-6-malicious-portscan-1,flow,host,2001,,0,0,0,0,0,0,1,0,1,0,0,0,0,0
+CTU-IDSEVAL-6 v1,P1,ctu-idseval-6-malicious-portscan-2,pcap,default,206,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+CTU-IDSEVAL-6 v1,P1,ctu-idseval-6-malicious-portscan-2,pcap,host,206,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+CTU-IDSEVAL-6 v1,P1,ctu-idseval-6-malicious-portscan-2,flow,default,202,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+CTU-IDSEVAL-6 v1,P1,ctu-idseval-6-malicious-portscan-2,flow,host,202,,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+CTU-IDSEVAL-6 v1,P1,ctu-idseval-6-malicious-portscan-3,pcap,default,131237,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+CTU-IDSEVAL-6 v1,P1,ctu-idseval-6-malicious-portscan-3,pcap,host,131237,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+CTU-IDSEVAL-6 v1,P1,ctu-idseval-6-malicious-portscan-3,flow,default,131150,,0,0,0,0,0,0,1,0,1,0,0,0,0,0
+CTU-IDSEVAL-6 v1,P1,ctu-idseval-6-malicious-portscan-3,flow,host,131150,,0,0,0,0,0,0,1,0,1,0,0,0,0,0
+CESNET-CC25 v1,P1,4-u7,pcap,default,6256,0,1,1,1,0,0,0,1,0,0,0,0,1,0,0
+CESNET-CC25 v1,P1,4-u7,pcap,host,6256,0,1,1,1,0,0,0,1,0,0,0,0,1,0,0
+CESNET-CC25 v1,P1,9-u0_0,pcap,default,19889,0,1,1,1,0,0,0,1,0,0,0,0,1,0,0
+CESNET-CC25 v1,P1,9-u0_0,pcap,host,19889,0,1,1,1,0,0,0,1,0,0,0,0,1,0,0
+TQH-C2 v1.2.5,P1,C_i1800_j0,pcap,default,38753,14084,2,2,2,0,0,0,3,0,1,0,0,80,0,0
+TQH-C2 v1.2.5,P1,C_i1800_j0,pcap,host,38753,14084,2,2,2,0,0,0,3,0,1,0,0,80,0,0
+TQH-C2 v1.2.5,P1,C_i1800_j0,flow,default,2104,,2,2,2,0,0,0,3,0,1,0,0,80,0,0
+TQH-C2 v1.2.5,P1,C_i1800_j0,flow,host,2104,,2,2,2,0,0,0,3,0,1,0,0,80,1,0
+TQH-C2 v1.2.5,P1,C_i1800_j30,pcap,default,39053,13466,2,2,2,0,0,0,3,0,1,0,0,85,0,0
+TQH-C2 v1.2.5,P1,C_i1800_j30,pcap,host,39053,13466,2,2,2,0,0,0,3,0,1,0,0,85,0,0
+TQH-C2 v1.2.5,P1,C_i1800_j30,flow,default,2104,,2,2,2,0,0,0,3,0,1,0,0,85,0,0
+TQH-C2 v1.2.5,P1,C_i1800_j30,flow,host,2104,,2,2,2,0,0,0,3,0,1,0,0,85,1,0
+TQH-C2 v1.2.5,P1,C_i1800_j70,pcap,default,39028,13226,2,2,2,0,0,0,3,0,1,0,0,70,0,0
+TQH-C2 v1.2.5,P1,C_i1800_j70,pcap,host,39028,13226,2,2,2,0,0,0,3,0,1,0,0,70,0,0
+TQH-C2 v1.2.5,P1,C_i1800_j70,flow,default,2048,,2,2,2,0,0,0,3,0,1,0,0,70,0,0
+TQH-C2 v1.2.5,P1,C_i1800_j70,flow,host,2048,,2,2,2,0,0,0,3,0,1,0,0,70,0,0
+TQH-C2 v1.2.5,P1,C_i300_j0,pcap,default,16879,4204,2,1,1,0,0,0,1,0,0,0,0,45,0,0
+TQH-C2 v1.2.5,P1,C_i300_j0,pcap,host,16879,4204,2,1,1,0,0,0,1,0,0,0,0,45,0,0
+TQH-C2 v1.2.5,P1,C_i300_j0,flow,default,1511,,2,1,1,0,0,0,1,0,0,0,0,45,0,0
+TQH-C2 v1.2.5,P1,C_i300_j0,flow,host,1511,,2,1,1,0,0,0,1,0,0,0,0,45,1,0
+TQH-C2 v1.2.5,P1,C_i300_j30,pcap,default,16636,3764,1,1,1,0,0,0,1,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P1,C_i300_j30,pcap,host,16636,3764,1,1,1,0,0,0,1,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P1,C_i300_j30,flow,default,1450,,1,1,1,0,0,0,1,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P1,C_i300_j30,flow,host,1450,,1,1,1,0,0,0,1,0,0,0,0,40,1,0
+TQH-C2 v1.2.5,P1,C_i300_j70,pcap,default,16677,3868,2,1,1,0,0,0,1,0,0,0,0,45,0,0
+TQH-C2 v1.2.5,P1,C_i300_j70,pcap,host,16677,3868,2,1,1,0,0,0,1,0,0,0,0,45,0,0
+TQH-C2 v1.2.5,P1,C_i300_j70,flow,default,1498,,2,1,1,0,0,0,1,0,0,0,0,45,0,0
+TQH-C2 v1.2.5,P1,C_i300_j70,flow,host,1498,,2,1,1,0,0,0,1,0,0,0,0,45,1,0
+TQH-C2 v1.2.5,P1,C_i30_j0,pcap,default,2843,292,1,1,1,0,0,0,1,0,0,0,0,4,0,0
+TQH-C2 v1.2.5,P1,C_i30_j0,pcap,host,2843,292,1,1,1,0,0,0,1,0,0,0,0,4,0,0
+TQH-C2 v1.2.5,P1,C_i30_j0,flow,default,207,,1,1,1,0,0,0,1,0,0,0,0,4,0,0
+TQH-C2 v1.2.5,P1,C_i30_j0,flow,host,207,,1,1,1,0,0,0,1,0,0,0,0,4,1,0
+TQH-C2 v1.2.5,P1,C_i30_j30,pcap,default,29234,3414,1,1,1,0,0,0,1,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P1,C_i30_j30,pcap,host,29234,3414,1,1,1,0,0,0,1,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P1,C_i30_j30,flow,default,2745,,1,1,1,0,0,0,1,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P1,C_i30_j30,flow,host,2745,,1,1,1,0,0,0,1,0,0,0,0,40,1,0
+TQH-C2 v1.2.5,P1,C_i30_j70,pcap,default,29152,4482,2,1,1,0,0,0,1,0,0,0,0,50,0,0
+TQH-C2 v1.2.5,P1,C_i30_j70,pcap,host,29152,4482,2,1,1,0,0,0,1,0,0,0,0,50,0,0
+TQH-C2 v1.2.5,P1,C_i30_j70,flow,default,2759,,2,1,1,0,0,0,1,0,0,0,0,50,0,0
+TQH-C2 v1.2.5,P1,C_i30_j70,flow,host,2759,,2,1,1,0,0,0,1,0,0,0,0,50,0,0
+TQH-C2 v1.2.5,P1,C_i3600_j0,pcap,default,55649,23746,2,2,2,0,0,0,3,0,1,0,0,85,0,0
+TQH-C2 v1.2.5,P1,C_i3600_j0,pcap,host,55649,23746,2,2,2,0,0,0,3,0,1,0,0,85,0,0
+TQH-C2 v1.2.5,P1,C_i3600_j0,flow,default,2292,,2,2,2,0,0,0,3,0,1,0,0,85,0,0
+TQH-C2 v1.2.5,P1,C_i3600_j0,flow,host,2292,,2,2,2,0,0,0,3,0,1,0,0,85,1,0
+TQH-C2 v1.2.5,P1,C_i3600_j30,pcap,default,55800,22890,2,2,2,0,0,0,3,0,1,0,0,90,0,0
+TQH-C2 v1.2.5,P1,C_i3600_j30,pcap,host,55800,22890,2,2,2,0,0,0,3,0,1,0,0,90,0,0
+TQH-C2 v1.2.5,P1,C_i3600_j30,flow,default,2263,,2,2,2,0,0,0,3,0,1,0,0,90,0,0
+TQH-C2 v1.2.5,P1,C_i3600_j30,flow,host,2263,,2,2,2,0,0,0,3,0,1,0,0,90,1,0
+TQH-C2 v1.2.5,P1,C_i3600_j70,pcap,default,56567,23128,2,2,2,0,0,0,3,0,1,0,0,95,0,0
+TQH-C2 v1.2.5,P1,C_i3600_j70,pcap,host,56567,23128,2,2,2,0,0,0,3,0,1,0,0,95,0,0
+TQH-C2 v1.2.5,P1,C_i3600_j70,flow,default,2311,,2,2,2,0,0,0,3,0,1,0,0,95,0,0
+TQH-C2 v1.2.5,P1,C_i3600_j70,flow,host,2311,,2,2,2,0,0,0,3,0,1,0,0,95,0,0
+TQH-C2 v1.2.5,P1,B_i1800_j0,flow,default,1858,,1,1,1,55,39,4,40,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,B_i1800_j0,flow,host,1858,,1,1,1,55,39,4,40,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,B_i1800_j30,flow,default,1853,,1,1,0,60,43,5,44,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,B_i1800_j30,flow,host,1853,,1,1,0,60,43,5,44,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,B_i1800_j70,flow,default,1872,,1,1,0,64,41,5,42,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,B_i1800_j70,flow,host,1872,,1,1,0,64,41,5,42,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,B_i300_j0,flow,default,1599,,1,1,0,55,34,5,35,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,B_i300_j0,flow,host,1599,,1,1,0,55,34,5,35,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,B_i300_j30,flow,default,1572,,1,1,0,59,41,5,42,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,B_i300_j30,flow,host,1572,,1,1,0,59,41,5,42,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,B_i300_j70,flow,default,1573,,1,1,0,51,35,5,36,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,B_i300_j70,flow,host,1573,,1,1,0,51,35,5,36,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,B_i30_j0,flow,default,1965,,1,1,0,52,35,5,36,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,B_i30_j0,flow,host,1965,,1,1,0,52,35,5,36,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,B_i30_j30,flow,default,2009,,1,1,1,50,34,4,35,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,B_i30_j30,flow,host,2009,,1,1,1,50,34,4,35,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,B_i30_j70,flow,default,1964,,1,1,1,54,36,4,37,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,B_i30_j70,flow,host,1964,,1,1,1,54,36,4,37,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,B_i3600_j0,flow,default,1829,,1,1,0,61,44,5,45,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,B_i3600_j0,flow,host,1829,,1,1,0,61,44,5,45,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,B_i3600_j30,flow,default,1863,,1,1,0,60,39,5,40,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,B_i3600_j30,flow,host,1863,,1,1,0,60,39,5,40,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,B_i3600_j70,flow,default,1839,,1,1,0,61,44,5,45,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,B_i3600_j70,flow,host,1839,,1,1,0,61,44,5,45,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,D_i1800_j0,flow,default,847,,1,1,1,57,39,4,40,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,D_i1800_j0,flow,host,847,,1,1,1,57,39,4,40,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,D_i1800_j30,flow,default,835,,1,1,1,58,40,4,41,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,D_i1800_j30,flow,host,835,,1,1,1,58,40,4,41,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,D_i1800_j70,flow,default,826,,1,1,1,55,38,4,39,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,D_i1800_j70,flow,host,826,,1,1,1,55,38,4,39,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,D_i300_j0,flow,default,684,,1,1,1,48,37,4,38,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,D_i300_j0,flow,host,684,,1,1,1,48,37,4,38,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,D_i300_j30,flow,default,662,,1,1,1,48,34,4,35,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,D_i300_j30,flow,host,662,,1,1,1,48,34,4,35,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,D_i300_j70,flow,default,663,,1,1,1,53,34,4,35,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,D_i300_j70,flow,host,663,,1,1,1,53,34,4,35,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,D_i30_j0,flow,default,1230,,1,1,1,53,36,4,37,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,D_i30_j0,flow,host,1230,,1,1,1,53,36,4,37,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,D_i30_j30,flow,default,1169,,1,1,1,50,35,4,36,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,D_i30_j30,flow,host,1169,,1,1,1,50,35,4,36,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,D_i30_j70,flow,default,1067,,1,1,1,51,35,4,36,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,D_i30_j70,flow,host,1067,,1,1,1,51,35,4,36,0,0,0,0,15,0,0
+TQH-C2 v1.2.5,P1,D_i3600_j0,flow,default,1175,,1,1,1,57,41,4,42,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,D_i3600_j0,flow,host,1175,,1,1,1,57,41,4,42,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,D_i3600_j30,flow,default,1176,,1,1,1,59,37,4,38,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,D_i3600_j30,flow,host,1176,,1,1,1,59,37,4,38,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,D_i3600_j70,flow,default,1194,,1,1,1,53,36,4,37,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P1,D_i3600_j70,flow,host,1194,,1,1,1,53,36,4,37,0,0,0,0,12,0,0
+TQH-C2 v1.2.5,P2,A_i1800_j0,flow,default,9697,,1,1,1,76,49,4,50,0,0,0,0,30,0,0
+TQH-C2 v1.2.5,P2,A_i1800_j0,flow,host,9697,,1,1,1,76,49,4,50,0,0,0,0,30,0,0
+TQH-C2 v1.2.5,P2,A_i1800_j30,flow,default,10003,,1,1,1,86,51,4,52,0,0,0,0,30,0,0
+TQH-C2 v1.2.5,P2,A_i1800_j30,flow,host,10003,,1,1,1,86,51,4,52,0,0,0,0,30,0,0
+TQH-C2 v1.2.5,P2,A_i1800_j70,flow,default,9992,,1,1,1,84,47,4,48,0,0,0,0,30,0,0
+TQH-C2 v1.2.5,P2,A_i1800_j70,flow,host,9992,,1,1,1,84,47,4,48,0,0,0,0,30,0,0
+TQH-C2 v1.2.5,P2,A_i300_j0,flow,default,5649,,1,1,1,62,42,4,43,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P2,A_i300_j0,flow,host,5649,,1,1,1,62,42,4,43,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P2,A_i300_j30,flow,default,5566,,1,1,1,58,42,4,43,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P2,A_i300_j30,flow,host,5566,,1,1,1,58,42,4,43,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P2,A_i300_j70,flow,default,5491,,1,1,1,61,43,4,44,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P2,A_i300_j70,flow,host,5491,,1,1,1,61,43,4,44,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P2,A_i30_j0,flow,default,5382,,1,1,1,48,37,4,38,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P2,A_i30_j0,flow,host,5382,,1,1,1,48,37,4,38,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P2,A_i30_j30,flow,default,4505,,1,1,1,49,37,4,38,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P2,A_i30_j30,flow,host,4505,,1,1,1,49,37,4,38,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P2,A_i30_j70,flow,default,4079,,1,1,1,53,36,4,37,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P2,A_i30_j70,flow,host,4079,,1,1,1,53,36,4,37,0,0,0,0,40,0,0
+TQH-C2 v1.2.5,P2,A_i3600_j0,flow,default,11428,,1,1,1,76,49,4,50,0,0,0,0,30,0,0
+TQH-C2 v1.2.5,P2,A_i3600_j0,flow,host,11428,,1,1,1,76,49,4,50,0,0,0,0,30,0,0
+TQH-C2 v1.2.5,P2,A_i3600_j30,flow,default,12710,,1,1,1,87,45,4,46,0,0,0,0,30,0,0
+TQH-C2 v1.2.5,P2,A_i3600_j30,flow,host,12710,,1,1,1,87,45,4,46,0,0,0,0,30,0,0
+TQH-C2 v1.2.5,P2,A_i3600_j70,flow,default,11647,,1,1,1,77,48,4,49,0,0,0,0,30,0,0
+TQH-C2 v1.2.5,P2,A_i3600_j70,flow,host,11647,,1,1,1,77,48,4,49,0,0,0,0,30,0,0
+IoT-23,P2,CTU-IoT-Malware-Capture-60-1,first64,default,880747,764,1,1,1,0,0,0,1,0,0,0,0,1,0,0
+IoT-23,P2,CTU-IoT-Malware-Capture-60-1,first64,host,880747,764,1,1,1,0,0,0,1,0,0,0,0,1,0,0
+IoT-23,P2,CTU-IoT-Malware-Capture-60-1,flow,default,624,,1,1,1,0,0,0,7,6,0,0,0,1,0,0
+IoT-23,REPLAY,CTU-IoT-Malware-Capture-42-1,prefix,default,22748,1736,1,0,0,0,0,0,2,2,0,5,0,1,0,0
+IoT-23,REPLAY,CTU-IoT-Malware-Capture-42-1,prefix,host,22748,1736,1,0,0,0,0,0,2,2,0,5,0,1,0,0
+IoT-23,REPLAY,CTU-IoT-Malware-Capture-42-1,flow,default,2086,,1,0,0,0,0,0,1,1,0,0,0,1,0,0
+IoT-23,REPLAY,CTU-IoT-Malware-Capture-42-1,flow,host,2086,,1,0,0,0,0,0,1,1,0,0,0,1,0,0
+IoT-23,REPLAY,CTU-IoT-Malware-Capture-44-1,tcp_only,default,3479,0,1,0,0,0,0,0,0,0,0,1,0,2,0,0
+IoT-23,REPLAY,CTU-IoT-Malware-Capture-44-1,tcp_only,host,3479,0,1,0,0,0,0,0,0,0,0,1,0,2,0,0
+IoT-23,REPLAY,CTU-IoT-Malware-Capture-44-1,flow,default,61,,1,0,0,0,0,0,0,0,0,0,0,2,0,0
+IoT-23,REPLAY,CTU-IoT-Malware-Capture-44-1,flow,host,61,,1,0,0,0,0,0,0,0,0,0,0,2,0,0
+IoT-23,REPLAY,CTU-Honeypot-Capture-4-1,pcap,default,16921,4743,0,0,0,13,3,3,4,1,0,0,0,0,0,0
+IoT-23,REPLAY,CTU-Honeypot-Capture-4-1,pcap,host,16921,4743,0,0,0,13,3,3,4,1,0,0,0,0,0,1
+IoT-23,REPLAY,CTU-Honeypot-Capture-4-1,flow,default,246,,0,0,0,13,2,2,2,0,0,0,0,0,0,0
+IoT-23,REPLAY,CTU-Honeypot-Capture-4-1,flow,host,246,,0,0,0,13,2,2,2,0,0,0,0,0,0,2
+CTU-IDSEVAL-6 v1,HOLD,ctu-idseval-6-malicious-malware-1,pcap,default,133247,13179,0,0,0,2,2,1,40,38,0,0,0,0,0,0
+CTU-IDSEVAL-6 v1,HOLD,ctu-idseval-6-malicious-malware-1,pcap,host,133247,13179,0,0,0,2,2,0,40,38,0,0,0,0,0,0
+CTU-IDSEVAL-6 v1,HOLD,ctu-idseval-6-malicious-malware-1,flow,default,90060,,0,0,0,33,31,2,39,8,0,0,0,0,0,0
+CTU-IDSEVAL-6 v1,HOLD,ctu-idseval-6-malicious-malware-1,flow,host,90060,,0,0,0,33,31,4,39,8,0,0,0,0,0,1
+CESNET-CC25 v1,HOLD,27-u12_7,pcap,default,388,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0
+CESNET-CC25 v1,HOLD,27-u12_7,pcap,host,388,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0
+CESNET-CC25 v1,HOLD,25-u9_7,pcap,default,15952,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+CESNET-CC25 v1,HOLD,25-u9_7,pcap,host,15952,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
