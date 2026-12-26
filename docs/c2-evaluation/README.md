@@ -2,6 +2,8 @@
 
 2026-12-26 KST · 대상 `c5ca2de326187f0088c87211363a325f198801fb` · **탐색 평가, 운영 검증 아님**
 
+후속 [원인 연구와 독립 검증 설계](research.md)에서 CTU 양성 상대 8개 중 7개는 연결 시도만, 1개는 양방향 데이터 교환까지 관측됐음을 확인했다. 모두 미선정이었다. **공개 라벨 기준 점수는 그대로 보존한다.** 연결 시도와 명령 수행은 같은 의미가 아니다.
+
 원본 5개에서 판정 가능한 양성 상대 10개 중 1개만 선정됐다. 반대로 통제된 TQH-C2 연결 요약에서는 57개 중 54개가 선정됐지만 정상 대조 상대도 2,141개 중 1,433개가 선정됐다. 두 모집단을 합치거나 어느 한쪽의 결과를 제품의 탐지율로 인용하지 않는다. 이 자료는 이미 열람했으므로 새 방법의 최종 시험에 사용할 수 없다.
 
 ## 무엇을 셌나
@@ -61,6 +63,13 @@ PY
 
 측정은 동일 소스·입력으로 두 번 실행해 경과 시간 외 결과가 일치했다. P0는 격리한 실제 앱에서 업로드 → `Worker.run` → SQLite 재연결 → API 조회 71건으로 대조했다. 대규모 연결 요약은 워커 함수에 직접 전달했다. 별도의 [오프라인 평가 CLI](../../testdata/c2-evaluation/README.md)나 운영 환경의 파일 수용성까지 검증한 것은 아니다.
 
-원본은 [CTU-IDSEVAL-6](https://doi.org/10.5281/zenodo.21027042), [CESNET-CC25](https://doi.org/10.5281/zenodo.16752462), [TQH-C2 v1.2.5](https://doi.org/10.5281/zenodo.23905375), [IoT-23](https://doi.org/10.5281/zenodo.4743746)에서 파생한 집계다. 원 데이터 제작자와 라이선스는 각 배포 기록을 따른다. [입력 지문](inputs.sha256)은 당시 로컬 파일을 식별한다. `iot60.head64`는 선두 구간, `description.txt`는 CESNET 배포표 원문, `frozen/observed-span--default.json`은 이전 IoT-23 요약이다.
+이 문서와 후속 연구의 집계는 다음 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 자료를 선별·변환해 C2Hunter로 측정한 결과다. 원 저자의 성능 평가가 아니다.
+
+- [CTU-IDSEVAL-6 v1](https://doi.org/10.5281/zenodo.21027042) — Garcia, Sebastian; Valeros, Veronica; Alya, Gomaa.
+- [CESNET-CC25 PCAP](https://doi.org/10.5281/zenodo.16752462) — D. Oškera, J. Koumar, A. Pokorná, K. Jeřábek, T. Čejka. 관련 논문: *Botnet Detection Through Periodic Patterns in Command-and-Control Network Traffic*, CNSM 2025.
+- [TQH-C2 v1.2.5](https://doi.org/10.5281/zenodo.23905375) — Deokjo Jeon, DongGue Park.
+- [IoT-23 v1.0.0](https://doi.org/10.5281/zenodo.4743746) — Sebastian Garcia, Agustin Parmisano, Maria Jose Erquiaga.
+
+[입력 지문](inputs.sha256)은 당시 로컬 파일을 식별한다. `iot60.head64`는 선두 구간, `description.txt`는 CESNET 배포표 원문, `frozen/observed-span--default.json`은 이전 IoT-23 요약이다.
 
 원본 패킷·주소·세션 기록은 Git에 넣지 않는다. 로컬 성적서 묶음 `artifacts/c2-evaluation/external-benchmark-c5ca2de/`가 있다면 `python3 -B artifacts/c2-evaluation/external-benchmark-c5ca2de/verify.py`로 표와 영수증을 대조할 수 있다. Git만으로 가능한 것은 수치 검산이지 원본 재실행이 아니다. 당시 `receipts.json`의 SHA-256은 `2efbe6b582e04517148fc4da98f3ab55ff965f3af796678e74a59158aacb2652`다.

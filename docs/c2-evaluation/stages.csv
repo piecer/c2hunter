@@ -1,0 +1,10 @@
+sample,input,positive_services,positive_linked_peers,source_rows_on_positive_services,qualified_service_count,qualified_service_rows,qualified_positive_hosts,regular_services,post_gate_c2,scored_c2,selected_c2,status_only,omitted,original_hash_verified
+ctu-idseval-6-malicious-malware-2,pcap,9,9,91117,9,91117,1,0,0,0,0,0,0,yes
+ctu-idseval-6-benign-user-traffic-1,pcap,0,0,0,,,,,0,0,0,0,0,yes
+12-u7_4,pcap,0,0,0,,,,,0,0,0,0,0,yes
+13-u8_4,pcap,1,1,4300,1,4300,1,0,1,1,1,0,0,yes
+30-u11_8,pcap,1,1,298,1,298,1,0,0,0,0,0,0,yes
+4-u7,pcap,1,1,6256,1,6256,1,0,1,1,1,0,0,yes
+9-u0_0,pcap,1,1,19889,1,19889,1,0,1,1,1,0,0,yes
+ctu-idseval-6-malicious-malware-2,flow,9,9,8320,9,8320,1,0,0,0,0,0,0,yes
+ctu-idseval-6-benign-user-traffic-1,flow,0,0,0,,,,,0,0,0,0,0,yes
