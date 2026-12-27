@@ -1,0 +1,3 @@
+day,host_utc_from,host_utc_to,net_utc_from,net_utc_to,gap_us,outbound,network,host_in_net_range,source_in_net,relation_in_net,tuple_in_net,unique_at_1s,rate,status,has_start,ended,start_only,missing_start,clock_conflict,process_keys
+day1,2020-05-02T02:55:54.907000+00:00,2020-05-02T03:27:55.239000+00:00,2020-04-30T00:06:38.899710+00:00,2020-04-30T00:45:00.760719+00:00,180654146281,734,613,0,534,487,10,0,NA,disjoint,447,418,29,269,18,32
+day2,2020-05-02T07:51:06.334000+00:00,2020-05-02T08:29:22.009000+00:00,2020-05-01T07:02:02.186129+00:00,2020-05-01T07:34:21.415109+00:00,87404918891,1634,1172,0,1527,1250,387,0,NA,disjoint,1327,490,837,300,7,59
