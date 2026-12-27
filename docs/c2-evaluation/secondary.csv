@@ -1,0 +1,9 @@
+day,mode,outgoing,wfp,scoped_absent,outside,multiple,shared,mutual,pid_same,pid_different,pid_missing,started,bounded,process_keys
+day1,exact,734,2671,43,553,24,0,114,113,1,0,72,72,4
+day1,wide,734,2671,43,40,109,0,542,542,0,0,383,378,19
+day1,early,734,2671,43,691,0,0,0,0,0,0,0,0,0
+day1,late,734,2671,43,691,0,0,0,0,0,0,0,0,0
+day2,exact,1634,2328,885,304,88,0,357,357,0,0,215,209,13
+day2,wide,1634,2328,885,267,106,0,376,376,0,0,223,217,13
+day2,early,1634,2328,885,748,0,0,1,1,0,0,1,1,1
+day2,late,1634,2328,885,749,0,0,0,0,0,0,0,0,0
