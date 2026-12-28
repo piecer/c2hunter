@@ -1,0 +1,2 @@
+case,byte_end,data,end_delta_us,from_eof,index,log_ip_bytes,log_packets,log_span_us,lost,observed_ip_bytes,rows,start_diff_us,state,tag,terminal
+M60,467559391,588,80346342906,4,3581025,1003718,18565,84970742165,0,59282,1076,0,S1,P,0
