@@ -1,0 +1,11 @@
+axis,unit,whole,behavior,even,B_not_0,lost_vs_0,B_not_E,E_not_B,B_and_E
+J,pass,23,28,28,6,1,2,2,26
+J,series,17,24,22,7,0,2,0,22
+J,peer_day,0,6,4,6,0,2,0,4
+J,swap5,0,0,0,0,0,0,0,0
+J,spare5,0,1,1,1,0,0,0,1
+T,pass,62,60,62,0,2,0,2,60
+T,series,43,43,45,0,0,0,2,43
+T,peer_day,11,11,11,0,0,0,0,11
+T,swap5,0,0,0,0,0,0,0,0
+T,spare5,7,7,7,0,0,0,0,7
