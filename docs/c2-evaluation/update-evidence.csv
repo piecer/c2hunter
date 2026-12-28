@@ -1,0 +1,4 @@
+case,prior,outcome,status_items,unique_syn,same_service,same_stream,prior_rows,prior_streams,prior_carry,prior_carry_up,prior_carry_down,prior_other,prior_other_missing,current_carry,next_rows,gap_ns
+C06,C2,not_applicable,na,na,na,na,3886,1,3886,1,34,0,na,2741,8576,216541640
+M21,COMMUNICATION_STATUS,ESTABLISHED_OBSERVED,1,4,1,1,15559,6,1618,41,41,13941,1,10429,9188,164210574000
+M21,COMMUNICATION_STATUS,NO_COMPLETION_OBSERVED,3,15,3,0,15559,6,1618,41,41,13941,1,10429,9188,164210574000
