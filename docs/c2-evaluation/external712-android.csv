@@ -1,0 +1,9 @@
+case,pair,pair_rows,at_or_after,all_tcp_pair,all_tcp_after,transport_or_port_text,eligible,pair_eligible,pair_after,strict
+A01,0,0,0,0,0,0,0,0,0,na
+A02,0,0,0,0,0,0,0,0,0,na
+A03,0,0,0,0,0,0,0,0,0,na
+A04,0,0,0,0,0,0,0,0,0,na
+A05,0,0,0,0,0,0,2,0,0,na
+A06,0,0,0,0,0,0,0,0,0,na
+A07,0,0,0,0,0,0,0,0,0,na
+A08,0,0,0,456,456,0,0,0,0,na
