@@ -1,0 +1,13 @@
+case,h,day,peer,svc,direction,admitted,reason
+C06,1,1,1,1,INBOUND,7575,missing_data
+C28,1,0,1,1,INBOUND,6836,missing_data
+C28,1,1,1,1,INBOUND,15071,no_separation
+C28,1,2,1,1,INBOUND,5043,missing_data
+C31,1,0,1,1,INBOUND,1775,missing_data
+C31,1,1,1,1,INBOUND,2073,no_separation
+M20,1,0,7,3,OUTBOUND,9106,missing_data
+M20,1,0,7,3,INBOUND,9541,missing_data
+M21,1,0,5,2,OUTBOUND,7588,missing_data
+M21,1,0,5,2,INBOUND,7956,missing_data
+M21,1,1,5,1,INBOUND,10024,missing_data
+M21,1,1,5,1,OUTBOUND,9593,missing_data
