@@ -1,0 +1,5 @@
+case,rule,N,U,missing,daily_N,daily_U,queued_N,queued_U
+H4,literal,0,16393,142,0,25,0,6
+H4,normalized,16393,0,142,12,13,0,6
+H5,literal,0,33442,14,0,20,0,1
+H5,normalized,33442,0,14,15,5,0,1
