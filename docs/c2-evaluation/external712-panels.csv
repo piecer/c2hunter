@@ -1,0 +1,7 @@
+case,h,day,panel,peer,service,direction,rows,streams,large,span_us,long,any_tie,role,record_pair,baseline,A,F,K,P,S1,S2,S3,S4,S5,S6,S7,V
+A05,1,0,6,13,13,OUTBOUND,2282,8,7,26968818,0,0,unknown,0,absent,0,0,0,0,0,0,0,0,0,0,0,0
+A05,1,0,7,13,13,INBOUND,3038,8,7,26965357,0,0,unknown,0,absent,0,0,0,0,0,0,0,0,0,0,0,0
+B7,1,0,9,69,91,INBOUND,426,3,2,454557648,0,1,scenario,na,absent,0,0,0,0,0,0,0,0,0,0,0,0
+B7,1,0,24,123,158,OUTBOUND,82,2,2,222050710,0,0,scenario,na,absent,0,0,0,0,0,0,0,0,0,0,0,0
+B7,1,0,25,123,158,INBOUND,149,2,2,222050553,0,1,scenario,na,absent,0,0,0,0,0,0,0,0,0,0,0,0
+B7,1,0,27,126,161,INBOUND,82,2,2,201677214,0,1,scenario,na,absent,0,0,0,0,0,0,0,0,0,0,0,0
