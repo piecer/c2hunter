@@ -13,13 +13,19 @@ from c2hunter_analysis.pcap_index import (
 )
 
 from c2hunter_controller.pcap_offset_index_queue import eligible_live_segment
-from c2hunter_controller.repositories import CaptureSource
+from c2hunter_controller.repositories import ArtifactStorageError, CaptureSource
 
-from ._postgres_session import _JOB_TERMINAL_STATUSES, PostgresSession, deepcopy, logger
+from ._postgres_session import (
+    _JOB_TERMINAL_STATUSES,
+    PostgresBlobKeys,
+    PostgresSession,
+    deepcopy,
+    logger,
+)
 from .minio_blob_store import _is_missing_object_error
 
 
-class PostgresSensorStorage(PostgresSession):
+class PostgresSensorStorage(PostgresSession, PostgresBlobKeys):
     def upsert_sensor(self, sensor: dict[str, Any]) -> dict[str, Any]:
         return self._put("sensor", sensor["sensor_id"], sensor)
 
@@ -76,6 +82,38 @@ class PostgresSensorStorage(PostgresSession):
             raise RuntimeError(f"sensor PCAP save failed: {status}")
         return stored
 
+    def _reserve_sensor_upload(
+        self, segment: dict[str, Any], cleanup_id: str, intent: dict[str, str]
+    ) -> tuple[dict[str, Any] | None, str] | None:
+        segment_path = intent["segment_path"]
+        with self._owned_export_cursor() as cursor:
+            cursor.execute(
+                "SELECT data FROM controller_objects WHERE kind='sensor_pcap' AND id=%s",
+                (str(segment["id"]),),
+            )
+            row = cursor.fetchone()
+            if row is not None:
+                value = row[0]
+                existing = value if isinstance(value, dict) else json.loads(value)
+                matches = all(
+                    existing.get(field) == segment.get(field)
+                    for field in ("sensor_id", "analysis_job_id", "sha256")
+                )
+                return (deepcopy(existing), "EXISTS") if matches else (None, "CONFLICT")
+            if segment_path.count("/") != 1 or {"", ".", ".."}.intersection(
+                segment_path.split("/")
+            ):
+                raise ArtifactStorageError("invalid sensor capture owner")
+            cursor.execute(
+                "INSERT INTO controller_objects(kind,id,data) "
+                "VALUES('pcap_export_cleanup',%s,%s::jsonb) ON CONFLICT(kind,id) DO NOTHING",
+                (cleanup_id, self._json(intent)),
+            )
+            if cursor.rowcount != 1:
+                raise ArtifactStorageError("sensor upload ID already reserved")
+            self._check_capture_reservation(cursor, cleanup_id, intent, consume=False)
+        return None
+
     def save_sensor_pcap_limited(
         self,
         segment: dict[str, Any],
@@ -90,29 +128,28 @@ class PostgresSensorStorage(PostgresSession):
         source_id = str(segment["id"])
         lock_key = f"sensor-pcap:{analysis_job_id or source_id}"
 
-        # Cheap duplicate/conflict check avoids an unnecessary upload in the common replay case.
-        with self._lock, self._rollback_on_error(), connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT data FROM controller_objects WHERE kind='sensor_pcap' AND id=%s",
-                (source_id,),
-            )
-            row = cursor.fetchone()
-            if row is not None:
-                value = row[0]
-                existing = value if isinstance(value, dict) else json.loads(value)
-                matches = all(
-                    existing.get(field) == segment.get(field)
-                    for field in ("sensor_id", "analysis_job_id", "sha256")
-                )
-                connection.commit()
-                return (deepcopy(existing), "EXISTS") if matches else (None, "CONFLICT")
-            connection.commit()
-
-        # Every accepted attempt owns a non-reused key, so compensation can never delete a winner.
-        object_key = f"sensor-pcaps/{segment['sensor_id']}/{source_id}/{uuid4().hex}.pcap"
-        self.blob_store.put(object_key, content)
+        # Commit the candidate's cleanup owner before the provider sees the
+        # request. A failure before publication may also prevent DB readback.
+        segment_path = f"{segment['sensor_id']}/{source_id}"
+        object_key = f"sensor-pcaps/{segment_path}/{uuid4().hex}.pcap"
+        cleanup_id = self._pcap_cleanup_id(f"sensor-upload:{segment_path}", object_key)
+        intent = {
+            "object_key": object_key,
+            "segment_path": segment_path,
+            "created_at": datetime.now(UTC).isoformat(),
+            "state": "UPLOADING",
+        }
+        replay = self._reserve_sensor_upload(segment, cleanup_id, intent)
+        if replay is not None:
+            return replay
+        try:
+            self.blob_store.put(object_key, content)
+        except Exception:
+            self._cleanup_failed_capture_upload(cleanup_id, intent, confirmed=False)
+            raise
         stored: dict[str, Any] | None = None
         status = "ERROR"
+        publishing = False
         try:
             with self._lock, self._rollback_on_error(), connection.cursor() as cursor:
                 cursor.execute(
@@ -180,6 +217,9 @@ class PostgresSensorStorage(PostgresSession):
                                         PCAP_OFFSET_INDEX_PARSER_CONTRACT_VERSION
                                     ),
                                 )
+                            self._check_capture_reservation(
+                                cursor, cleanup_id, intent, consume=True
+                            )
                             cursor.execute(
                                 "INSERT INTO controller_objects(kind,id,data) "
                                 "VALUES('sensor_pcap',%s,%s::jsonb)",
@@ -190,30 +230,36 @@ class PostgresSensorStorage(PostgresSession):
                                 "VALUES('sensor_pcap',%s,%s,%s::jsonb)",
                                 (source_id, datetime.now(UTC), self._json(stored)),
                             )
+                            publishing = True
                             connection.commit()
                             status = "OK"
         except Exception:
-            connection.rollback()
-            # A commit can fail ambiguously. Retain the candidate if metadata names it;
-            # otherwise it is provably unowned and safe to compensate by exact key.
-            authoritative: dict[str, Any] | None = None
-            try:
-                authoritative = self._get("sensor_pcap", source_id)
-            except Exception:
-                logger.warning("Could not resolve ambiguous sensor PCAP commit", exc_info=True)
-            if authoritative is None or authoritative.get("object_key") != object_key:
-                try:
-                    self.blob_store.delete(object_key)
-                except Exception:
-                    logger.warning("Failed to delete unowned sensor PCAP %s", object_key)
+            # _rollback_on_error already rolled back under the facade lock.
+            # The shared connection may now belong to an export transaction.
+            self._resolve_failed_sensor_upload(source_id, cleanup_id, intent, publishing)
             raise
 
         if status != "OK":
-            try:
-                self.blob_store.delete(object_key)
-            except Exception:
-                logger.warning("Failed to delete race-losing sensor PCAP %s", object_key)
+            self._cleanup_failed_capture_upload(cleanup_id, intent)
         return deepcopy(stored) if stored is not None else None, status
+
+    def _resolve_failed_sensor_upload(
+        self, source_id: str, cleanup_id: str, intent: dict[str, str], publishing: bool
+    ) -> None:
+        try:
+            authoritative = self._get("sensor_pcap", source_id)
+            if (
+                authoritative is not None
+                and authoritative.get("object_key") == intent["object_key"]
+            ):
+                return
+        except Exception:
+            if publishing:
+                logger.warning("Sensor PCAP cleanup held for %s: readback unavailable", source_id)
+                return
+        # A committed sensor publication consumed this exact reservation.
+        # Missing segment metadata cannot take ownership back from deletion.
+        self._cleanup_failed_capture_upload(cleanup_id, intent)
 
     def get_sensor_pcap(self, segment_id: str) -> tuple[dict[str, Any], bytes] | None:
         opened = self.open_sensor_pcap(segment_id)

@@ -676,14 +676,21 @@ def test_postgres_pcap_cleanup_claims_only_unreferenced_objects(adapter):
             ("a" * 64, now),
         )
         # Protected rows sort first, so filtering after LIMIT would lose eligible work.
+        # Neither an unbound ID nor a digest-bound empty key may consume a slot.
+        cleanup_ids = {}
         for key, state, created, lease in [
             ("active", "UPLOADING", cutoff, "current"),
+            ("bad-id", "READY", cutoff, None),
             ("capture", "DELETING", cutoff, None),
+            ("", "READY", cutoff, None),
             ("fresh", "UPLOADING", now, "old"),
             ("published", "READY", cutoff, None),
             ("ready", "READY", now, None),
             ("stale", "UPLOADING", cutoff, "old"),
         ]:
+            cleanup_ids[key] = (
+                key if key == "bad-id" else adapter._pcap_cleanup_id(key or "empty", key)
+            )
             data = {
                 "object_key": key,
                 "state": state,
@@ -694,24 +701,26 @@ def test_postgres_pcap_cleanup_claims_only_unreferenced_objects(adapter):
             }
             control.execute(
                 "INSERT INTO controller_objects(kind,id,data) VALUES ('pcap_export_cleanup',%s,%s)",
-                (key, json.dumps(data)),
+                (cleanup_ids[key], json.dumps(data)),
             )
 
         states = "SELECT id,data->>'state' FROM controller_objects WHERE kind='pcap_export_cleanup'"
         deleted = []
 
         def delete(key):
-            deleted.append((key, dict(control.execute(states))[key]))
+            deleted.append((key, dict(control.execute(states))[cleanup_ids[key]]))
 
         adapter.blob_store.delete = delete
         removed = adapter.cleanup_pcap_export_orphans(now=now, max_age_seconds=60, limit=2)
         assert removed == ["ready", "stale"]
         assert deleted == [("ready", "DELETING"), ("stale", "DELETING")]
         assert dict(control.execute(states)) == {
-            "active": "UPLOADING",
-            "capture": "DELETING",
-            "fresh": "UPLOADING",
-            "published": "READY",
+            cleanup_ids["active"]: "UPLOADING",
+            "bad-id": "READY",
+            cleanup_ids["capture"]: "DELETING",
+            cleanup_ids[""]: "READY",
+            cleanup_ids["fresh"]: "UPLOADING",
+            cleanup_ids["published"]: "READY",
         }
 
 

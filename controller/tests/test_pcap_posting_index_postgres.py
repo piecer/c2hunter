@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -444,8 +444,15 @@ class ScriptedConnection(MigrationConnection):
         self.info.transaction_status = TS.IDLE
 
 
+class _ScriptedRepository(PostgresRepository):
+    """Use the scripted driver for the private deletion session as well."""
+
+    def _deletion_session(self) -> nullcontext[PostgresRepository]:
+        return nullcontext(self)
+
+
 def _runtime_repository(connection: ScriptedConnection) -> PostgresRepository:
-    repository = PostgresRepository(
+    repository = _ScriptedRepository(
         "postgresql://stage11.invalid/controller", cast(MinioBlobStore, SimpleNamespace())
     )
     repository._connection = connection
@@ -556,9 +563,17 @@ def _assert_deletion_boundaries(events: list[tuple[Any, ...]], object_key: str) 
     assert committed_queries[-2].startswith("DELETE FROM controller_objects WHERE kind='job'")
     assert committed_queries[-1].startswith("INSERT INTO audit_events")
     assert events[3] == ("blob", object_key)
-    ack_queries = [query for query, _params in events[4][2]][len(committed_queries) :]
-    assert len(ack_queries) == 1
-    assert "WHERE kind='pcap_export_cleanup'" in ack_queries[0]
+    claim, check, ack = events[4][2][len(committed_queries) :]
+    assert claim[0].startswith("UPDATE controller_objects SET data=jsonb_set")
+    assert "data->>'state'='READY'" in claim[0]
+    assert check[0].startswith("SELECT 1 FROM controller_objects WHERE kind='pcap_export_cleanup'")
+    assert "data->>'state'='DELETING'" in check[0]
+    assert "NOT (data ? 'cleanup_claim')" in check[0]
+    assert PostgresRepository._CLEANUP_UNREFERENCED in check[0]
+    assert check[1] == claim[1]
+    assert ack[0].startswith("DELETE FROM controller_objects WHERE kind='pcap_export_cleanup'")
+    assert "data->>'state'='DELETING'" in ack[0]
+    assert claim[1] == ack[1] and ack[1][1] == object_key
 
 
 def _spec_values(spec: PostingIndexTaskSpec) -> tuple[Any, ...]:
@@ -1594,11 +1609,14 @@ def test_postgres_job_deletion_removes_exact_posting_lifecycle_before_blob_clean
     assert connection.info.transaction_status == TS.IDLE
     assert connection.commits == 2 and connection.rollbacks == 0
 
-    source_cases: list[tuple[str, list[str], tuple[Any, ...]]] = [
-        ("PCAP_UPLOAD", [job_id], (job_id,))
-    ]
+    source_cases: list[tuple[str, list[str], tuple[Any, ...]]] = []
     if mode == "LIVE":
         source_cases.append(("LIVE_SEGMENT", expected_sources, (expected_sources,)))
+        assert not any(
+            "PCAP_UPLOAD" in sql for sql, _ in connection.calls if sql.startswith("DELETE")
+        )
+    else:
+        source_cases.append(("PCAP_UPLOAD", [job_id], (job_id,)))
 
     expected_lock_templates = [
         "SELECT source_id FROM pcap_capture_source_versions WHERE source_kind=%s "
@@ -1657,13 +1675,6 @@ def test_postgres_job_deletion_removes_exact_posting_lifecycle_before_blob_clean
         )
         for source_kind, _source_ids, delete_params in source_cases
     ]
-    if mode == "LIVE":
-        expected_posting_deletes = [
-            expected_posting_deletes[0],
-            expected_posting_deletes[2],
-            expected_posting_deletes[1],
-            expected_posting_deletes[3],
-        ]
     actual_posting_deletes = [
         (query, params)
         for query, params in connection.calls

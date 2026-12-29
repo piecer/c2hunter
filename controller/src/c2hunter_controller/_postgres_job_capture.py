@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from abc import abstractmethod
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, LiteralString
 from uuid import uuid4
 
 from c2hunter_controller.pcap_indexed_export import (
@@ -31,73 +32,160 @@ class PostgresJobCapture(PostgresSession, PostgresBlobKeys):
     def _capture_generation_key(job_id: str) -> str:
         return f"captures/{job_id}/{uuid4().hex}.pcap"
 
-    def _queue_capture_cleanup(self, cursor: Any, scope: str, object_key: str) -> str:
-        cleanup_id = self._pcap_cleanup_id(scope, object_key)
+    @staticmethod
+    def _may_have_legacy_capture(cursor: Any, job_id: str) -> bool:
+        # Only a hint for an unlocked STAT. Publication rechecks the locked
+        # job and version; a concurrent writer may have installed a generation.
+        cursor.execute(
+            "SELECT data->'parent_job_id',data->'source'->'packet_bytes_retained' "
+            "FROM controller_objects AS job WHERE kind='job' AND id=%s "
+            "AND data->>'id'=job.id AND data->>'mode'='PCAP_UPLOAD' "
+            "AND NOT EXISTS (SELECT 1 FROM pcap_capture_source_versions "
+            "WHERE source_kind='PCAP_UPLOAD' AND source_id=job.id)",
+            (job_id,),
+        )
+        row = cursor.fetchone()
+        return row is not None and not row[0] and row[1] is True
+
+    def _legacy_capture_exists(self, job_id: str) -> bool:
+        # One-shot uploads already say retained before their first PUT. Do
+        # not invent cleanup work for them, or treat a failed STAT as absence.
+        try:
+            self.blob_store.client.stat_object(self.blob_store.bucket, self._capture_key(job_id))
+        except Exception as exc:
+            if _is_missing_object_error(exc):
+                return False
+            logger.warning("PCAP cleanup held for job %s: legacy capture check failed", job_id)
+            raise
+        return True
+
+    @staticmethod
+    def _pending_capture(job: dict[str, Any]) -> bool:
+        processing = job.get("processing")
+        source = job.get("source")
+        return (
+            isinstance(processing, dict)
+            and (job.get("status"), processing.get("phase"))
+            in {("CREATED", "UPLOAD_PENDING"), ("UPLOADING", "UPLOADING")}
+            and isinstance(source, dict)
+            and source.get("packet_bytes_retained") is not True
+        )
+
+    def _prior_capture_key(
+        self, cursor: Any, job: dict[str, Any], *, publishing: bool, legacy_present: bool | None
+    ) -> str | None:
+        # Recheck under the job lock. An installed version always takes
+        # precedence over the result of the earlier, unlocked legacy probe.
+        job_id = job["id"]
+        cursor.execute(
+            "SELECT object_key FROM pcap_capture_source_versions "
+            "WHERE source_kind='PCAP_UPLOAD' AND source_id=%s FOR UPDATE",
+            (job_id,),
+        )
+        prior = cursor.fetchone()
+        if prior is not None:
+            return str(prior[0])
+        if publishing or job.get("parent_job_id"):
+            return None
+        # The retained source is the stored pre-image, not proposed metadata.
+        # None means the pre-image did not qualify at the start of the upload.
+        if legacy_present is None:
+            logger.warning("PCAP cleanup held for job %s: legacy owner changed", job_id)
+            raise ArtifactStorageError("legacy capture ownership changed")
+        return self._capture_key(job_id) if legacy_present else None
+
+    def _check_capture_reservation(
+        self, cursor: Any, cleanup_id: str, intent: dict[str, str], *, consume: bool
+    ) -> None:
+        # Even a retryable cleanup or a late-write watch precludes assigning
+        # this key to a new owner. Only publication consumes the original row.
+        query: LiteralString = (
+            "DELETE FROM controller_objects " if consume else "SELECT 1 FROM controller_objects "
+        )
+        query += (
+            "WHERE kind='pcap_export_cleanup' AND id=%s AND data=%s::jsonb "
+            "AND NOT EXISTS (SELECT 1 FROM controller_objects AS other "
+            "WHERE (other.kind='pcap_export_expiry' OR "
+            "(other.kind='pcap_export_cleanup' AND other.id<>controller_objects.id)) "
+            "AND (other.data->>'object_key'=controller_objects.data->>'object_key' "
+            "OR right(other.id,17)=right(controller_objects.id,17))) "
+        )
+        query += self._CLEANUP_UNREFERENCED
+        cursor.execute(query, (cleanup_id, self._json(intent)))
+        if cursor.rowcount != 1:
+            logger.warning(
+                "PCAP cleanup held for %s: capture reservation or owner changed", cleanup_id
+            )
+            raise ArtifactStorageError("capture object is not exclusively owned")
+
+    def _reserve_capture_cleanup(
+        self, cursor: Any, job_id: str, object_key: str, *, uploading: bool
+    ) -> tuple[str, dict[str, str]]:
+        if job_id in {"", ".", ".."} or "/" in job_id:
+            raise ArtifactStorageError("invalid capture owner")
+        if uploading or object_key != self._capture_key(job_id):
+            folder, _, name = object_key.rpartition("/")
+            if folder != f"captures/{job_id}" or not name.endswith(".pcap") or name == ".pcap":
+                logger.warning("PCAP cleanup held for job %s: invalid capture key", job_id)
+                raise ArtifactStorageError("invalid capture generation key")
+        scope = "capture-upload" if uploading else "capture-replacement"
+        cleanup_id = self._pcap_cleanup_id(f"{scope}:{job_id}", object_key)
+        intent = {
+            "object_key": object_key,
+            "created_at": datetime.now(UTC).isoformat(),
+            "state": "UPLOADING" if uploading else "READY",
+        }
+        if uploading:
+            intent["capture_id"] = job_id
         cursor.execute(
             "INSERT INTO controller_objects(kind,id,data) "
             "VALUES('pcap_export_cleanup',%s,%s::jsonb) "
-            "ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data",
-            (
-                cleanup_id,
-                self._json(
-                    {
-                        "object_key": object_key,
-                        "created_at": datetime.now(UTC).isoformat(),
-                        "state": "READY",
-                    }
-                ),
-            ),
+            "ON CONFLICT(kind,id) DO NOTHING",
+            (cleanup_id, self._json(intent)),
         )
-        return cleanup_id
+        if cursor.rowcount != 1:
+            logger.warning("PCAP cleanup held for %s: existing capture reservation", cleanup_id)
+            raise ArtifactStorageError("capture cleanup ID already reserved")
+        # For replacements, inspect the post-image after switching the version.
+        # Any remaining reference vetoes both the switch and the cleanup.
+        self._check_capture_reservation(cursor, cleanup_id, intent, consume=False)
+        return cleanup_id, intent
+
+    @abstractmethod
+    def _cleanup_retained_export(self, cleanup_id: str, object_key: str) -> None: ...
 
     def _perform_capture_cleanup(self, cleanup_id: str, object_key: str) -> None:
         try:
-            self.blob_store.delete(object_key)
+            self._cleanup_retained_export(cleanup_id, object_key)
         except Exception:
             logger.warning(
                 "Failed to delete obsolete capture object %s; cleanup remains queued",
                 object_key,
                 exc_info=True,
             )
-            return
-        try:
-            with self._lock, self._rollback_on_error(), self.connection.cursor() as cursor:
-                cursor.execute(
-                    "DELETE FROM controller_objects WHERE kind='pcap_export_cleanup' AND id=%s "
-                    "AND data->>'object_key'=%s",
-                    (cleanup_id, object_key),
-                )
-                self.connection.commit()
-        except Exception:
-            logger.warning(
-                "Failed to acknowledge capture object cleanup %s",
-                object_key,
-                exc_info=True,
-            )
 
-    def _cleanup_failed_capture_upload(self, job_id: str, object_key: str) -> None:
-        cleanup_id = self._pcap_cleanup_id(f"capture-upload:{job_id}", object_key)
+    def _cleanup_failed_capture_upload(
+        self, cleanup_id: str, intent: dict[str, str], *, confirmed: bool = True
+    ) -> None:
+        # Only the original, unconsumed reservation authorizes compensation.
+        # A committed winner may already have been handed off to job deletion.
         try:
-            with self._lock, self._rollback_on_error(), self.connection.cursor() as cursor:
+            with self._owned_export_cursor() as cursor:
+                ready = {**intent, "state": "READY", "expired_upload": not confirmed}
                 cursor.execute(
-                    "SELECT object_key FROM pcap_capture_source_versions "
-                    "WHERE source_kind='PCAP_UPLOAD' AND source_id=%s FOR UPDATE",
-                    (job_id,),
+                    "UPDATE controller_objects SET data=%s::jsonb "
+                    "WHERE kind='pcap_export_cleanup' AND id=%s AND data=%s::jsonb",
+                    (self._json(ready), cleanup_id, self._json(intent)),
                 )
-                current = cursor.fetchone()
-                if current is not None and str(current[0]) == object_key:
-                    cursor.execute(
-                        "DELETE FROM controller_objects WHERE kind='pcap_export_cleanup' "
-                        "AND data->>'object_key'=%s",
-                        (object_key,),
-                    )
-                    self.connection.commit()
+                if cursor.rowcount != 1:
                     return
-                self._queue_capture_cleanup(cursor, f"capture-upload:{job_id}", object_key)
-                self.connection.commit()
-        except Exception as exc:
-            raise ArtifactStorageError("capture cleanup intent unavailable") from exc
-        self._perform_capture_cleanup(cleanup_id, object_key)
+        except Exception:
+            logger.warning("Failed to ready capture cleanup %s", cleanup_id, exc_info=True)
+            return
+        # An unconfirmed PUT can still land after DELETE. Only the worker
+        # records a late-write watch when acknowledging this obligation.
+        if confirmed:
+            self._perform_capture_cleanup(cleanup_id, intent["object_key"])
 
     def save_job_capture(self, job_id: str, content: bytes) -> None:
         self._save_job_capture(job_id, content, published_job=None)
@@ -112,10 +200,20 @@ class PostgresJobCapture(PostgresSession, PostgresBlobKeys):
         object_key = self._capture_generation_key(job_id)
         expected_size = len(content)
         expected_sha256 = hashlib.sha256(content).hexdigest()
-        upload_attempted = False
         try:
-            upload_attempted = True
+            with self._owned_export_cursor() as cursor:
+                cleanup_id, intent = self._reserve_capture_cleanup(
+                    cursor, job_id, object_key, uploading=True
+                )
+                probe_legacy = published_job is None and self._may_have_legacy_capture(
+                    cursor, job_id
+                )
+        except Exception as exc:
+            raise ArtifactStorageError("capture cleanup intent unavailable") from exc
+        confirmed = False
+        try:
             self.blob_store.put(object_key, content)
+            confirmed = True
             source = self.blob_store.open(object_key)
             with source:
                 digest = hashlib.sha256()
@@ -125,18 +223,18 @@ class PostgresJobCapture(PostgresSession, PostgresBlobKeys):
                     digest.update(chunk)
                 source_version_id = source.version_id
         except Exception as exc:
-            if upload_attempted:
-                self._cleanup_failed_capture_upload(job_id, object_key)
+            self._cleanup_failed_capture_upload(cleanup_id, intent, confirmed=confirmed)
             if isinstance(exc, ArtifactStorageError):
                 raise
             raise ArtifactStorageError("MinIO capture upload verification failed") from exc
         if actual_size != expected_size or digest.hexdigest() != expected_sha256:
-            self._cleanup_failed_capture_upload(job_id, object_key)
+            self._cleanup_failed_capture_upload(cleanup_id, intent)
             raise ArtifactStorageError("MinIO capture upload verification mismatch")
 
         prior_cleanup: tuple[str, str] | None = None
         try:
-            with self._lock, self._rollback_on_error(), self.connection.cursor() as cursor:
+            legacy_present = self._legacy_capture_exists(job_id) if probe_legacy else None
+            with self._owned_export_cursor() as cursor:
                 cursor.execute(
                     "SELECT data FROM controller_objects WHERE kind='job' AND id=%s FOR UPDATE",
                     (job_id,),
@@ -149,39 +247,23 @@ class PostgresJobCapture(PostgresSession, PostgresBlobKeys):
                 source_metadata = (
                     published_job.get("source") if published_job is not None else current_source
                 )
-                processing = job.get("processing") if isinstance(job, dict) else None
-                current_matches_upload = (
-                    published_job is not None
-                    and isinstance(job, dict)
-                    and isinstance(processing, dict)
-                    and (
-                        (job.get("status"), processing.get("phase"))
-                        in {("CREATED", "UPLOAD_PENDING"), ("UPLOADING", "UPLOADING")}
-                    )
-                    and isinstance(current_source, dict)
-                    and current_source.get("packet_bytes_retained") is not True
-                )
                 if (
                     not isinstance(job, dict)
                     or job.get("id") != job_id
                     or job.get("mode") != "PCAP_UPLOAD"
-                    or (published_job is not None and not current_matches_upload)
+                    or (published_job is not None and not self._pending_capture(job))
                     or not isinstance(source_metadata, dict)
                     or source_metadata.get("packet_bytes_retained") is not True
                     or int(source_metadata.get("size_bytes", -1)) != expected_size
                     or source_metadata.get("sha256") != expected_sha256
                 ):
-                    self.connection.rollback()
                     if published_job is not None:
                         raise _CapturePublishRejected
                     raise ArtifactStorageError("canonical capture metadata does not match upload")
-                cursor.execute(
-                    "SELECT object_key FROM pcap_capture_source_versions "
-                    "WHERE source_kind='PCAP_UPLOAD' AND source_id=%s FOR UPDATE",
-                    (job_id,),
+                prior_key = self._prior_capture_key(
+                    cursor, job, publishing=published_job is not None, legacy_present=legacy_present
                 )
-                prior_row = cursor.fetchone()
-                prior_key = str(prior_row[0]) if prior_row is not None else None
+                self._check_capture_reservation(cursor, cleanup_id, intent, consume=True)
                 cursor.execute(
                     "INSERT INTO pcap_capture_source_versions("
                     "source_kind,source_id,object_key,source_version_id,source_size_bytes,"
@@ -202,15 +284,12 @@ class PostgresJobCapture(PostgresSession, PostgresBlobKeys):
                 )
                 stored = cursor.fetchone()
                 if cursor.rowcount != 1 or stored != (object_key,):
-                    self.connection.rollback()
                     raise ArtifactStorageError("capture version persistence rowcount mismatch")
-                if prior_key is not None and prior_key != object_key:
-                    prior_cleanup = (
-                        self._queue_capture_cleanup(
-                            cursor, f"capture-replacement:{job_id}", prior_key
-                        ),
-                        prior_key,
+                if prior_key is not None:
+                    prior_id, _ = self._reserve_capture_cleanup(
+                        cursor, job_id, prior_key, uploading=False
                     )
+                    prior_cleanup = prior_id, prior_key
                 if published_job is not None:
                     metadata = {
                         key: value
@@ -223,12 +302,11 @@ class PostgresJobCapture(PostgresSession, PostgresBlobKeys):
                     )
                     if cursor.rowcount != 1:
                         raise ArtifactStorageError("capture metadata publication rowcount mismatch")
-                self.connection.commit()
         except _CapturePublishRejected:
-            self._cleanup_failed_capture_upload(job_id, object_key)
+            self._cleanup_failed_capture_upload(cleanup_id, intent)
             return False
         except Exception as exc:
-            self._cleanup_failed_capture_upload(job_id, object_key)
+            self._cleanup_failed_capture_upload(cleanup_id, intent)
             raise ArtifactStorageError("capture version persistence failed") from exc
         if prior_cleanup is not None:
             self._perform_capture_cleanup(*prior_cleanup)

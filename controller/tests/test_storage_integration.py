@@ -7,14 +7,16 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import psycopg
 import pytest
 from minio.error import S3Error
 from psycopg.errors import ForeignKeyViolation
@@ -23,6 +25,7 @@ from c2hunter_controller.config import Settings
 from c2hunter_controller.pcap_export_queue import (
     ExportPrincipalLimitError,
     ExportQueueFullError,
+    ExportQueueStorageError,
     ExportSourceChangedError,
 )
 from c2hunter_controller.pcap_export_service import (
@@ -51,6 +54,7 @@ from c2hunter_controller.pcap_posting_index import (
 )
 from c2hunter_controller.production import MinioBlobStore, PostgresRepository
 from c2hunter_controller.queueing import RedisControllerQueue
+from c2hunter_controller.repositories import ArtifactStorageError
 from c2hunter_controller.schemas import PcapExportCreate
 from c2hunter_controller.storage import ClickHouseFlowStore
 
@@ -1063,7 +1067,8 @@ def test_real_stage11_postgres_minio_posting_lifecycle_is_fenced_and_cascading()
         try:
             # Deletion must start idle and acquire its own real source locks.
             with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(first, "_lock_posting_lifecycle_for_sources", publish_after_lock)
+                owner = _deletion_owner(first, patch)
+                patch.setattr(owner, "_lock_posting_lifecycle_for_sources", publish_after_lock)
                 assert first.delete_retained_source(upload_id)
             created_upload = False
             assert publication is not None
@@ -1283,6 +1288,1274 @@ def test_real_stage12_postgres_minio_immutable_upload_and_live_exact_ranges() ->
         if live_created:
             repository.delete_job(live_job_id)
         repository.close()
+
+
+@pytest.fixture
+def live_export() -> Iterator[tuple[PostgresRepository, MinioBlobStore, Any, str, str, str]]:
+    suffix = uuid.uuid4().hex
+    blob = MinioBlobStore(
+        os.environ["C2HUNTER_S3_ENDPOINT"],
+        os.environ["C2HUNTER_S3_ACCESS_KEY"],
+        os.environ["C2HUNTER_S3_SECRET_KEY"],
+        os.getenv("C2HUNTER_S3_BUCKET", "c2hunter"),
+    )
+    repo = PostgresRepository(os.environ["C2HUNTER_DATABASE_URL"], blob)
+    job_id = f"live-{suffix}"
+    created = False
+    try:
+        _, created = repo.create_job(
+            {"id": job_id, "idempotency_key": job_id, "mode": "LIVE", "status": "COMPLETED"}
+        )
+        assert created
+        metadata = repo.save_export({"job_id": job_id, "id": suffix}, _stage12_capture())
+        assert metadata and blob.get(metadata["object_key"]) == _stage12_capture()
+        with psycopg.connect(repo.database_url, autocommit=True) as control:
+            yield repo, blob, control, job_id, suffix, metadata["object_key"]
+    finally:
+        repo.close()
+        if created:
+            try:
+                repo.delete_job(job_id)
+            finally:
+                repo.close()
+
+
+def _deletion_owner(repo: PostgresRepository, patch: pytest.MonkeyPatch) -> PostgresRepository:
+    owner = repo.for_background_worker()
+    patch.setattr(repo, "for_background_worker", lambda: owner)
+    return owner
+
+
+def _cleanup_rows(control: Any, key: str) -> list[tuple[str, str | None]]:
+    return control.execute(
+        "SELECT id,data->>'state' FROM controller_objects WHERE kind='pcap_export_cleanup' "
+        "AND data->>'object_key'=%s",
+        (key,),
+    ).fetchall()
+
+
+def _queued_live_segment(
+    repo: PostgresRepository, job_id: str, segment_id: str, *, content: bytes | None = None
+) -> str:
+    sensor = f"sensor-{segment_id}"
+    repo.upsert_sensor({"sensor_id": sensor, "name": "deletion-order"})
+    job = repo.get_job_summary(job_id)
+    assert job
+    repo.save_job_metadata(
+        dict(
+            job, sensor_ids=[sensor], capture={"store_pcap": True}, internal_networks=["10.0.0.0/8"]
+        )
+    )
+    if content is None:
+        content = _stage9_capture()
+    stored = repo.save_sensor_pcap(
+        {
+            "id": segment_id,
+            "sensor_id": sensor,
+            "analysis_job_id": job_id,
+            "filename": f"{segment_id}.pcap",
+            "size_bytes": len(content),
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "uploaded_at": datetime.now(UTC).isoformat(),
+        },
+        content,
+    )
+    admission = repo.admit_live_segment_index(segment_id, capacity=1, max_attempts=2)
+    assert admission.value == "QUEUED"
+    return str(stored["object_key"])
+
+
+@_postgres_minio_integration
+def test_live_delete_waits_for_index_task_before_locking_segment(
+    live_export: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, blob, control, job_id, export_id, key = live_export
+    segment_id = f"segment-{export_id}"
+    segment_key = _queued_live_segment(repo, job_id, segment_id)
+    owner = _deletion_owner(repo, monkeypatch)
+    pid = owner.connection.info.backend_pid
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with control.transaction():
+                # Failure and recovery both own the task before updating its segment.
+                assert control.execute(
+                    "SELECT 1 FROM pcap_offset_index_jobs WHERE source_kind='LIVE_SEGMENT' "
+                    "AND source_id=%s FOR UPDATE",
+                    (segment_id,),
+                ).fetchone()
+                deleted = pool.submit(repo.delete_job, job_id)
+                deadline = time.monotonic() + 5
+                while not control.execute(
+                    "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))", (pid,)
+                ).fetchone()[0]:
+                    assert not deleted.done() and time.monotonic() < deadline
+                    time.sleep(0.01)
+                # Observe the opposite lock edge without causing a real deadlock.
+                assert control.execute(
+                    "SELECT 1 FROM controller_objects WHERE kind='sensor_pcap' "
+                    "AND id=%s FOR UPDATE NOWAIT",
+                    (segment_id,),
+                ).fetchone()
+                repo._mark_live_index_intent(control, segment_id, "PENDING")
+            assert deleted.result(timeout=10)
+        assert repo.get_live_segment_index_task(segment_id) is None
+        for target in (segment_key, key):
+            assert not _cleanup_rows(control, target)
+            _assert_minio_object_missing(blob, target)
+    finally:
+        owner.close()
+        control.execute(
+            "DELETE FROM controller_objects WHERE kind='sensor' AND id=%s",
+            (f"sensor-{segment_id}",),
+        )
+
+
+@_postgres_minio_integration
+def test_live_export_refuses_shared_object_before_cleanup(live_export: Any) -> None:
+    repo, blob, control, job_id, export_id, key = live_export
+    other = f"other-{export_id}"
+    control.execute(
+        "INSERT INTO controller_objects(kind,id,data) VALUES ('export',%s,%s)",
+        (other, psycopg.types.json.Jsonb({"id": other, "job_id": other, "object_key": key})),
+    )
+    try:
+        before = _cleanup_rows(control, key)
+        with pytest.raises(ExportQueueStorageError):
+            repo.delete_job(job_id)
+        assert repo.get_job_summary(job_id) and repo.get_export(export_id)
+        assert repo.get_export(other) and blob.get(key) == _stage12_capture()
+        assert _cleanup_rows(control, key) == before
+    finally:
+        control.execute("DELETE FROM controller_objects WHERE kind='export' AND id=%s", (other,))
+    assert repo.delete_job(job_id)
+    _assert_minio_object_missing(blob, key)
+
+
+def _restart_export_worker(repo: PostgresRepository, blob: MinioBlobStore) -> None:
+    repo.close()
+    restarted = PostgresRepository(repo.database_url, blob)
+    try:
+        create_pcap_export_worker(restarted, Settings(environment="test")).run_once()
+    finally:
+        restarted.close()
+
+
+@_postgres_minio_integration
+def test_live_deletion_survives_late_rollback_on_shared_session(
+    live_export: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, blob, control, job_id, export_id, key = live_export
+    shared = repo.connection
+    audit = PostgresRepository._audit
+    fired = []
+
+    def interfere(owner: PostgresRepository, *args: Any) -> None:
+        audit(owner, *args)
+        if args[:2] == ("job-delete", job_id):
+            # A prior publisher already captured this connection before releasing its lock.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(shared.rollback).result(timeout=5)
+            fired.append(True)
+
+    monkeypatch.setattr(PostgresRepository, "_audit", interfere)
+    assert repo.delete_job(job_id)
+    assert fired == [True]
+    assert not control.execute(
+        "SELECT kind FROM controller_objects WHERE id=ANY(%s)", ([job_id, export_id],)
+    ).fetchall()
+    assert control.execute(
+        "SELECT count(*) FROM audit_events WHERE kind='job-delete' AND object_id=%s", (job_id,)
+    ).fetchone() == (1,)
+    _assert_minio_object_missing(blob, key)
+    assert not _cleanup_rows(control, key)
+
+
+@_postgres_minio_integration
+def test_lost_delete_reply_during_other_export_upload(
+    live_export: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, blob, control, job_id, _, key = live_export
+    other = f"other-{uuid.uuid4().hex}"
+    _, created = repo.create_job(
+        {"id": other, "idempotency_key": other, "mode": "LIVE", "status": "COMPLETED"}
+    )
+    assert created
+    shared = repo.connection
+    upload = blob.put_stream
+    commit = psycopg.Connection.commit
+    fired = []
+
+    def lose_reply(connection: Any) -> None:
+        commit(connection)
+        if not fired and not connection.autocommit:
+            fired.append(True)
+            raise psycopg.OperationalError("lost deletion commit reply")
+
+    def overlap(*args: Any, **kwargs: Any) -> Any:
+        result = upload(*args, **kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(psycopg.Connection, "commit", lose_reply)
+            assert repo.delete_job(job_id)
+        return result
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(blob, "put_stream", overlap)
+            stored = repo.save_export({"id": other, "job_id": other}, _stage9_capture())
+        assert fired == [True] and not shared.closed and repo.connection is shared
+        assert stored and blob.get(stored["object_key"]) == _stage9_capture()
+        assert control.execute(
+            "SELECT data->>'object_key' FROM controller_objects WHERE kind='export' AND id=%s",
+            (other,),
+        ).fetchone() == (stored["object_key"],)
+        assert shared.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+        assert _cleanup_rows(control, key)[0][1] == "READY"
+        _restart_export_worker(repo, blob)
+        _assert_minio_object_missing(blob, key)
+        assert blob.get(stored["object_key"]) == _stage9_capture()
+    finally:
+        repo.close()
+        repo.delete_job(other)
+
+
+@_postgres_minio_integration
+@pytest.mark.parametrize("committed", [True, False])
+def test_live_export_uncertain_commit_requires_exact_receipt(
+    live_export: Any, monkeypatch: pytest.MonkeyPatch, committed: bool
+) -> None:
+    repo, blob, control, job_id, export_id, key = live_export
+    before = _cleanup_rows(control, key)
+    # A previous deletion of the same ID is not evidence for this transaction.
+    control.execute(
+        "INSERT INTO audit_events(kind,object_id,occurred_at,data) "
+        "VALUES('job-delete',%s,now(),'{\"deletion_id\":\"prior\"}')",
+        (job_id,),
+    )
+    shared = repo.connection
+    calls: list[str] = []
+
+    def lose_reply() -> None:
+        calls.append("commit")
+        if committed:
+            commit()
+        raise psycopg.OperationalError("simulated lost reply")
+
+    with monkeypatch.context() as patch:
+        connection = _deletion_owner(repo, patch).connection
+        commit = connection.commit
+        patch.setattr(connection, "commit", lose_reply)
+        patch.setattr(blob, "delete", lambda key: calls.append("delete"))
+        if committed:
+            assert repo.delete_job(job_id)
+        else:
+            with pytest.raises(ExportQueueStorageError):
+                repo.delete_job(job_id)
+    assert calls == ["commit"] and connection.closed
+    assert not shared.closed and repo.connection is shared
+    assert blob.get(key) == _stage12_capture()
+    if committed:
+        assert not repo.get_job_summary(job_id)
+        assert _cleanup_rows(control, key) == [(before[0][0], "READY")]
+        _restart_export_worker(repo, blob)
+        assert not _cleanup_rows(control, key)
+        _assert_minio_object_missing(blob, key)
+    else:
+        assert repo.get_job_summary(job_id) and repo.get_export(export_id)
+        assert _cleanup_rows(control, key) == before
+
+
+def _inventory(blob: MinioBlobStore) -> dict[str, tuple[Any, ...]]:
+    return {
+        obj.object_name: (obj.size, obj.etag, obj.last_modified)
+        for obj in blob.client.list_objects(blob.bucket, recursive=True)
+    }
+
+
+@pytest.fixture
+def surviving_exports(live_export: Any) -> Iterator[Callable[[], None]]:
+    repo, blob, control, parent, suffix, target = live_export
+    copies = []
+    with ExitStack() as stack:
+        for mode in ("REANALYSIS", "LIVE"):
+            job_id = f"{mode}-{suffix}"
+            source = parent if mode == "REANALYSIS" else job_id
+            job = {"id": job_id, "idempotency_key": job_id, "mode": mode, "status": "COMPLETED"}
+            if mode == "REANALYSIS":
+                job["parent_job_id"] = parent
+            _, created = repo.create_job(job)
+            assert created
+            stack.callback(repo.delete_job, job_id)
+            body = _stage12_capture(packet_count=len(copies) + 1)
+            export_id = f"copy-{job_id}"
+            saved = repo.save_export(
+                {"job_id": job_id, "id": export_id, "source_job_id": source}, body
+            )
+            assert saved and saved["source_job_id"] == source
+            key = saved["object_key"]
+            copies.append(
+                (export_id, repo.get_export(export_id), key, body, _cleanup_rows(control, key))
+            )
+        before = _inventory(blob)
+        assert target in before and all(row[2] in before for row in copies)
+        del before[target]
+
+        def verify() -> None:
+            assert _inventory(blob) == before
+            for export_id, original, key, body, cleanup in copies:
+                assert original and repo.get_export(export_id) == original
+                assert blob.get(key) == body
+                assert _cleanup_rows(control, key) == cleanup
+
+        yield verify
+
+
+@_postgres_minio_integration
+@pytest.mark.parametrize("fault", ["before_io", "provider", "ack"])
+def test_live_export_restart_recovers_one_exact_cleanup(
+    live_export: Any,
+    surviving_exports: Callable[[], None],
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    repo, blob, control, job_id, export_id, key = live_export
+    # This duplicate sorts first but does not own the original STAGED intent.
+    alias = f"!alias-{export_id}"
+    control.execute(
+        "INSERT INTO controller_objects(kind,id,data) VALUES ('export',%s,%s)",
+        (alias, psycopg.types.json.Jsonb({"id": alias, "job_id": job_id, "object_key": key})),
+    )
+    [(owner, state)] = _cleanup_rows(control, key)
+    assert state == "STAGED"
+    observations = []
+    delete = blob.delete
+
+    def observe_delete(target: str) -> None:
+        visible = control.execute(
+            "SELECT kind FROM controller_objects WHERE id=ANY(%s) ORDER BY kind",
+            ([job_id, alias, export_id],),
+        ).fetchall()
+        audit = control.execute(
+            "SELECT count(*) FROM audit_events WHERE kind='job-delete' AND object_id=%s",
+            (job_id,),
+        ).fetchone()
+        observations.append((target, visible, audit, _cleanup_rows(control, target)))
+        if fault == "provider":
+            raise OSError("injected MinIO outage")
+        delete(target)
+
+    def commit_unless_ack() -> None:
+        if observations:
+            raise psycopg.OperationalError("injected ACK failure")
+        commit()
+
+    def stop_after_commit(_cleanup: Any) -> None:
+        raise InterruptedError("stopped after commit")
+
+    with monkeypatch.context() as patch:
+        session = _deletion_owner(repo, patch)
+        patch.setattr(blob, "delete", observe_delete)
+        if fault == "before_io":
+            patch.setattr(session, "_cleanup_deleted_job", stop_after_commit)
+            with pytest.raises(InterruptedError, match="stopped after commit"):
+                repo.delete_job(job_id)
+            assert not observations
+        else:
+            if fault == "ack":
+                commit = session.connection.commit
+                patch.setattr(session.connection, "commit", commit_unless_ack)
+            assert repo.delete_job(job_id)
+            assert observations == [(key, [], (1,), [(owner, "DELETING")])]
+    assert repo.get_job_summary(job_id) is None and repo.get_export_metadata(export_id) is None
+    state = "READY" if fault == "before_io" else "DELETING"
+    assert _cleanup_rows(control, key) == [(owner, state)]
+    if fault == "ack":
+        _assert_minio_object_missing(blob, key)
+    else:
+        assert blob.get(key) == _stage12_capture()
+    _restart_export_worker(repo, blob)
+    _assert_minio_object_missing(blob, key)
+    assert not _cleanup_rows(control, key)
+    assert not repo.delete_job(job_id)
+    surviving_exports()
+
+
+@_postgres_minio_integration
+def test_running_export_worker_drains_deletion_accepted_after_startup(
+    live_export: Any, surviving_exports: Callable[[], None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, blob, control, job_id, _, key = live_export
+    stopped = threading.Event()
+    elapsed = 0
+
+    def idle(_timeout: float) -> bool:
+        nonlocal elapsed
+        if elapsed:
+            stopped.set()
+            return True
+        assert blob.get(key) == _stage12_capture()
+        with monkeypatch.context() as patch:
+            patch.setattr(_deletion_owner(repo, patch), "_cleanup_deleted_job", lambda _: None)
+            assert repo.delete_job(job_id)
+        assert _cleanup_rows(control, key)[0][1] == "READY"
+        elapsed = 30
+        return False
+
+    background = repo.for_background_worker()
+    try:
+        worker = create_pcap_export_worker(background, Settings(environment="test"))
+        monkeypatch.setattr(worker, "monotonic_clock", lambda: elapsed)
+        monkeypatch.setattr(stopped, "wait", idle)
+        worker.run(stopped)
+        assert elapsed == 30 and not _cleanup_rows(control, key)
+        _assert_minio_object_missing(blob, key)
+        surviving_exports()
+    finally:
+        background.close()
+
+
+@_postgres_minio_integration
+def test_live_export_audit_failure_rolls_back_cleanup(
+    live_export: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, blob, control, job_id, export_id, key = live_export
+    before = _cleanup_rows(control, key)
+    deleted: list[str] = []
+
+    def abort(*args: Any) -> None:
+        audit(*args)
+        owner.connection.execute("SELECT 1/0")
+
+    with monkeypatch.context() as patch:
+        owner = _deletion_owner(repo, patch)
+        audit = owner._audit
+        patch.setattr(blob, "delete", deleted.append)
+        patch.setattr(owner, "_audit", abort)
+        with pytest.raises(psycopg.errors.DivisionByZero):
+            repo.delete_job(job_id)
+    assert not deleted and _cleanup_rows(control, key) == before
+    receipt = control.execute(
+        "SELECT 1 FROM audit_events WHERE kind='job-delete' AND object_id=%s", (job_id,)
+    ).fetchone()
+    assert receipt is None
+    assert repo.get_job_summary(job_id) and repo.get_export(export_id)
+    assert blob.get(key) == _stage12_capture()
+    assert repo.delete_job(job_id)
+    _assert_minio_object_missing(blob, key)
+
+
+@_postgres_minio_integration
+@pytest.mark.parametrize("change", ["owner", "held", "different_key"])
+def test_inline_cleanup_rechecks_obligation_after_commit(
+    live_export: Any, monkeypatch: pytest.MonkeyPatch, change: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    repo, blob, control, job_id, export_id, key = live_export
+    [(cleanup_id, _)] = _cleanup_rows(control, key)
+    owner = _deletion_owner(repo, monkeypatch)
+    cleanup = owner._cleanup_deleted_job
+    observed = []
+
+    def intervene(items: list[tuple[str, str]]) -> None:
+        observed.append(_cleanup_rows(control, key))
+        if change == "owner":
+            control.execute(
+                "INSERT INTO controller_objects(kind,id,data) VALUES ('export',%s,%s)",
+                (export_id, psycopg.types.json.Jsonb({"id": export_id, "object_key": key})),
+            )
+        else:
+            update = {"state": "HELD"} if change == "held" else {"object_key": key + ".new"}
+            control.execute(
+                "UPDATE controller_objects SET data=data || %s::jsonb "
+                "WHERE kind='pcap_export_cleanup' AND id=%s",
+                (psycopg.types.json.Jsonb(update), cleanup_id),
+            )
+        cleanup(items)
+
+    monkeypatch.setattr(owner, "_cleanup_deleted_job", intervene)
+    try:
+        if change == "different_key":
+            blob.put(key + ".new", _stage9_capture())
+        assert repo.delete_job(job_id)
+        assert observed == [[(cleanup_id, "READY")]]
+        reason = {
+            "owner": "shared reference",
+            "held": "reservation held",
+            "different_key": "invalid key binding",
+        }[change]
+        assert f"PCAP cleanup held for {cleanup_id}: {reason}" in caplog.text
+        assert blob.get(key) == _stage12_capture()
+        expected = key + ".new" if change == "different_key" else key
+        assert _cleanup_rows(control, expected) == [
+            (cleanup_id, "HELD" if change == "held" else "READY")
+        ]
+        before = _inventory(blob)
+        caplog.clear()
+        _restart_export_worker(repo, blob)
+        assert f"PCAP cleanup held for {cleanup_id}: {reason}" in caplog.text
+        assert _inventory(blob) == before
+        assert _cleanup_rows(control, expected) == [
+            (cleanup_id, "HELD" if change == "held" else "READY")
+        ]
+        if change == "different_key":
+            assert blob.get(expected) == _stage9_capture()
+    finally:
+        control.execute(
+            "DELETE FROM controller_objects WHERE kind='export' AND id=%s", (export_id,)
+        )
+        control.execute(
+            "DELETE FROM controller_objects WHERE kind='pcap_export_cleanup' AND id=%s",
+            (cleanup_id,),
+        )
+        blob.delete(key)
+        if change == "different_key":
+            blob.delete(key + ".new")
+
+
+@_postgres_minio_integration
+@pytest.mark.parametrize("payload_owner", ["another-export", None, 42])
+def test_live_export_refuses_conflicting_staged_owner(
+    live_export: Any, payload_owner: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, blob, control, job_id, export_id, key = live_export
+    [(owner, state)] = _cleanup_rows(control, key)
+    assert state == "STAGED"
+    change = (
+        "UPDATE controller_objects SET data=data || %s::jsonb "
+        "WHERE kind='pcap_export_cleanup' AND id=%s RETURNING data"
+    )
+    before = control.execute(
+        change, (psycopg.types.json.Jsonb({"export_id": payload_owner}), owner)
+    ).fetchone()
+    deleted = []
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(blob, "delete", deleted.append)
+            with pytest.raises(ExportQueueStorageError):
+                repo.delete_job(job_id)
+        assert not deleted and repo.get_job_summary(job_id) and repo.get_export(export_id)
+        assert blob.get(key) == _stage12_capture()
+        after = control.execute(
+            "SELECT data FROM controller_objects WHERE kind='pcap_export_cleanup' AND id=%s",
+            (owner,),
+        ).fetchone()
+        assert after == before
+        assert not control.execute(
+            "SELECT 1 FROM audit_events WHERE kind='job-delete' AND object_id=%s", (job_id,)
+        ).fetchall()
+    finally:
+        control.execute(change, (psycopg.types.json.Jsonb({"export_id": export_id}), owner))
+    assert repo.delete_job(job_id)
+    _assert_minio_object_missing(blob, key)
+
+
+@_postgres_minio_integration
+@pytest.mark.parametrize("conflict_kind", ["changed_key", "missing_key", "alias_owner"])
+def test_live_delete_checks_staged_id_even_when_an_alias_sorts_first(
+    live_export: Any, monkeypatch: pytest.MonkeyPatch, conflict_kind: str
+) -> None:
+    repo, blob, control, job_id, export_id, key = live_export
+    alias = f"!alias-{export_id}"
+    control.execute(
+        "INSERT INTO controller_objects(kind,id,data) VALUES ('export',%s,%s)",
+        (alias, psycopg.types.json.Jsonb({"id": alias, "job_id": job_id, "object_key": key})),
+    )
+    [(owner, state)] = _cleanup_rows(control, key)
+    assert state == "STAGED" and owner == repo._pcap_cleanup_id(f"publication:{export_id}", key)
+    alias_id = repo._pcap_cleanup_id(f"publication:{alias}", key)
+    read = "SELECT kind,id,data FROM controller_objects WHERE id=ANY(%s) ORDER BY kind,id"
+    ids = [job_id, alias, export_id, owner, alias_id]
+    change = "UPDATE controller_objects SET data=%s WHERE kind='pcap_export_cleanup' AND id=%s"
+    original = control.execute(read, ([owner],)).fetchone()[2]
+    other_key = key + ".other"
+    conflict = dict(original, object_key=other_key)
+    if conflict_kind == "alias_owner":
+        conflict = dict(original, export_id=alias)
+    elif conflict_kind == "missing_key":
+        del conflict["object_key"]
+    blob.put(other_key, _stage9_capture())
+    try:
+        assert control.execute(change, (psycopg.types.json.Jsonb(conflict), owner)).rowcount == 1
+        before = control.execute(read, (ids,)).fetchall()
+        assert [row[1] for row in before if row[0] == "export"] == [alias, export_id]
+        inventory = _inventory(blob)
+        deleted = []
+        with monkeypatch.context() as patch:
+            patch.setattr(blob, "delete", deleted.append)
+            with pytest.raises(ExportQueueStorageError):
+                repo.delete_job(job_id)
+        assert not deleted and control.execute(read, (ids,)).fetchall() == before
+        assert not control.execute(
+            "SELECT 1 FROM audit_events WHERE kind='job-delete' AND object_id=%s", (job_id,)
+        ).fetchall()
+        _restart_export_worker(repo, blob)
+        assert control.execute(read, (ids,)).fetchall() == before
+        assert _inventory(blob) == inventory
+        assert blob.get(key) == _stage12_capture() and blob.get(other_key) == _stage9_capture()
+    finally:
+        control.execute(change, (psycopg.types.json.Jsonb(original), owner))
+        blob.delete(other_key)
+    assert repo.delete_job(job_id)
+    _assert_minio_object_missing(blob, key)
+    assert not control.execute(read, (ids,)).fetchall()
+
+
+def _async_live_worker(live_export: Any, *, match: bool = True) -> tuple[Any, str]:
+    repo, _, _, parent, suffix, _ = live_export
+    _queued_live_segment(repo, parent, f"seg-{suffix}", content=_stage12_capture())
+    request = {"job_id": parent, "include_filters": [{"source_port": 40_000 if match else 45_000}]}
+    snapshot = repo.snapshot_pcap_export_source(parent, request, {})
+    assert snapshot and len(snapshot["source_manifest"]) == 1
+    settings = Settings(environment="test")
+    job = build_async_job(
+        settings=settings,
+        principal_scope=suffix,
+        requested_job_id=parent,
+        snapshot=snapshot,
+        candidate_id=None,
+        idempotency_key=suffix,
+    )
+    _, created = repo.enqueue_pcap_export_job(job, capacity=8, per_principal_limit=1)
+    assert created
+    return create_pcap_export_worker(repo, settings), job["id"]
+
+
+@_postgres_minio_integration
+@pytest.mark.parametrize("case", ["completed", "no_match", "missing", "changed", "legacy"])
+def test_parent_delete_and_retention_agree_on_async_copy(live_export: Any, case: str) -> None:
+    repo, blob, control, parent, _, sync_key = live_export
+    worker, export_id = _async_live_worker(live_export, match=case != "no_match")
+    assert worker.run_once()
+    result = repo.get_pcap_export_job(export_id)
+    assert result and result["status"] == ("FAILED" if case == "no_match" else "COMPLETED")
+    key = result["object_key"]
+    body = blob.get(key)
+    if case == "no_match":
+        assert result["error_code"] == "PCAP_NO_MATCH"
+        assert _cleanup_rows(control, key)[0][1] == "STAGED"
+    else:
+        assert body and not _cleanup_rows(control, key)
+    if case in {"missing", "changed", "legacy"}:
+        scope = f"job-delete:{parent}:{export_id}" if case == "legacy" else f"retention:{export_id}"
+        blocker = repo._pcap_cleanup_id(scope, key)
+        hold = {"state": "HELD"}
+        if case == "changed":
+            hold["object_key"] = key + ".other"
+        control.execute(
+            "INSERT INTO controller_objects(kind,id,data) VALUES ('pcap_export_cleanup',%s,%s)",
+            (blocker, psycopg.types.json.Jsonb(hold)),
+        )
+        try:
+            before = _inventory(blob)
+            with pytest.raises(ExportQueueStorageError):
+                repo.delete_job(parent)
+            assert repo.get_job_summary(parent) and repo.get_pcap_export_job(export_id) == result
+            assert _inventory(blob) == before and blob.get(key) == body
+            assert control.execute(
+                "SELECT data FROM controller_objects WHERE kind='pcap_export_cleanup' AND id=%s",
+                (blocker,),
+            ).fetchone() == (hold,)
+        finally:
+            control.execute(
+                "DELETE FROM controller_objects WHERE kind='pcap_export_cleanup' AND id=%s",
+                (blocker,),
+            )
+    control.execute(
+        "UPDATE pcap_export_jobs SET completed_at=%s,data=data||%s WHERE export_id=%s",
+        (
+            "2000-01-01",
+            psycopg.types.json.Jsonb({"completed_at": "2000-01-01T00:00:00Z"}),
+            export_id,
+        ),
+    )
+    _restart_export_worker(repo, blob)
+    assert not repo.get_pcap_export_job(export_id) and not _cleanup_rows(control, key)
+    _assert_minio_object_missing(blob, key)
+    assert blob.get(sync_key) == _stage12_capture()
+
+
+@_postgres_minio_integration
+@pytest.mark.parametrize("case", ["own", "retention", "legacy"])
+def test_async_cancellation_only_compensates_its_own_copy(
+    live_export: Any, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    repo, blob, control, parent, _, sync_key = live_export
+    worker, export_id = _async_live_worker(live_export)
+    complete = repo.complete_pcap_export_job
+    staged = []
+    held = psycopg.types.json.Jsonb({"state": "HELD"})
+
+    def cancel(*args: Any, **kwargs: Any) -> bool:
+        key = kwargs["artifact"]["object_key"]
+        [(owner, state)] = _cleanup_rows(control, key)
+        assert state == "STAGED"
+        scope = f"job-delete:{parent}:{export_id}" if case == "legacy" else f"retention:{export_id}"
+        blocker = repo._pcap_cleanup_id(scope, key)
+        staged.append((key, owner, blocker, blob.get(key)))
+        if case != "own":
+            control.execute(
+                "INSERT INTO controller_objects(kind,id,data) VALUES ('pcap_export_cleanup',%s,%s)",
+                (blocker, held),
+            )
+        repo.cancel_pcap_export_job(export_id)
+        return complete(*args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(repo, "complete_pcap_export_job", cancel)
+            assert worker.run_once()
+        [(key, owner, blocker, content)] = staged
+        assert repo.get_pcap_export_job(export_id)["status"] == "CANCELLED"
+        if case == "own":
+            assert not _cleanup_rows(control, key)
+            _assert_minio_object_missing(blob, key)
+        else:
+            assert _cleanup_rows(control, key) == [(owner, "STAGED")]
+            assert blob.get(key) == content
+            assert control.execute(
+                "SELECT data FROM controller_objects WHERE kind='pcap_export_cleanup' AND id=%s",
+                (blocker,),
+            ).fetchone() == ({"state": "HELD"},)
+        assert blob.get(sync_key) == _stage12_capture()
+    finally:
+        if staged and case != "own":
+            control.execute(
+                "DELETE FROM controller_objects WHERE kind='pcap_export_cleanup' AND id=%s",
+                (staged[0][2],),
+            )
+
+
+@_postgres_minio_integration
+@pytest.mark.parametrize("case", ["held", "restored", "winner_held", "ready"])
+def test_lost_completion_reply_cannot_reclaim_another_cleanup(
+    live_export: Any, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    repo, blob, control, parent, _, _ = live_export
+    worker, export_id = _async_live_worker(live_export)
+    complete = repo.complete_pcap_export_job
+    compensate = repo.compensate_pcap_export_artifact
+    restored = f"restored-{export_id}"
+    published = []
+    observed = []
+
+    def lose_reply(*args: Any, **kwargs: Any) -> None:
+        assert complete(*args, **kwargs)
+        key = kwargs["artifact"]["object_key"]
+        assert not _cleanup_rows(control, key)
+        owner = repo._pcap_cleanup_id(f"publication:{export_id}", key)
+        published.append((key, blob.get(key), owner))
+        raise ExportQueueStorageError("lost completion reply")
+
+    def intervene(*args: Any, **kwargs: Any) -> None:
+        [(key, _, owner)] = published
+        if case == "winner_held":
+            control.execute(
+                "INSERT INTO controller_objects(kind,id,data) VALUES ('pcap_export_cleanup',%s,%s)",
+                (owner, psycopg.types.json.Jsonb({"state": "HELD", "object_key": key})),
+            )
+        else:
+            with monkeypatch.context() as patch:
+                patch.setattr(_deletion_owner(repo, patch), "_cleanup_deleted_job", lambda _: None)
+                assert repo.delete_job(parent)
+            assert _cleanup_rows(control, key) == [(owner, "READY")]
+            if case == "held":
+                control.execute(
+                    "UPDATE controller_objects SET data=data||%s WHERE kind='pcap_export_cleanup' "
+                    "AND id=%s",
+                    (psycopg.types.json.Jsonb({"state": "HELD"}), owner),
+                )
+            if case == "restored":
+                data = {"object_key": key, "id": restored, "job_id": "other"}
+                control.execute(
+                    "INSERT INTO controller_objects(kind,id,data) VALUES ('export',%s,%s)",
+                    (restored, psycopg.types.json.Jsonb(data)),
+                )
+        before = _cleanup_rows(control, key)
+        compensate(*args, **kwargs)
+        observed.append(before)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(repo, "complete_pcap_export_job", lose_reply)
+            patch.setattr(repo, "compensate_pcap_export_artifact", intervene)
+            assert worker.run_once()
+        [(key, body, owner)] = published
+        assert observed and observed[0] and _cleanup_rows(control, key) == observed[0]
+        assert blob.get(key) == body
+        _restart_export_worker(repo, blob)
+        if case == "ready":
+            _assert_minio_object_missing(blob, key)
+            assert not _cleanup_rows(control, key)
+        else:
+            assert blob.get(key) == body and _cleanup_rows(control, key) == observed[0]
+    finally:
+        control.execute("DELETE FROM controller_objects WHERE kind='export' AND id=%s", (restored,))
+        if published:
+            owner = published[0][2]
+            if case == "winner_held":
+                control.execute(
+                    "DELETE FROM controller_objects WHERE kind='pcap_export_cleanup' AND id=%s",
+                    (owner,),
+                )
+            else:
+                control.execute(
+                    "UPDATE controller_objects SET data=data||%s WHERE kind='pcap_export_cleanup' "
+                    "AND id=%s",
+                    (psycopg.types.json.Jsonb({"state": "READY"}), owner),
+                )
+                _restart_export_worker(repo, blob)
+
+
+@_postgres_minio_integration
+@pytest.mark.parametrize("swept", [False, True])
+def test_late_upload_compensates_only_after_committed_claim(
+    live_export: Any, monkeypatch: pytest.MonkeyPatch, swept: bool
+) -> None:
+    repo, blob, control, parent, suffix, _ = live_export
+    before = _inventory(blob)
+    upload, delete = blob.put_stream, blob.delete
+    observed = []
+    export_id = f"late-{suffix}"
+
+    def observe(key: str) -> None:
+        observed.append((key, _cleanup_rows(control, key), repo.connection.info.transaction_status))
+        delete(key)
+
+    def late(key: str, *args: Any, **kwargs: Any) -> Any:
+        if swept:
+            assert repo.cleanup_pcap_export_orphans(
+                now=datetime.now(UTC) + timedelta(days=1), max_age_seconds=60, limit=1
+            ) == [key]
+            assert not _cleanup_rows(control, key)
+        result = upload(key, *args, **kwargs)
+        monkeypatch.setattr(blob, "delete", observe)
+        return result
+
+    monkeypatch.setattr(blob, "put_stream", late)
+    absent = {"id": export_id, "job_id": f"absent-{parent}"}
+    assert repo.save_export(absent, _stage9_capture()) is None
+    [(key, rows, status)] = observed
+    assert rows == [(repo._pcap_cleanup_id(f"publication:{export_id}", key), "DELETING")]
+    assert status == psycopg.pq.TransactionStatus.IDLE and not repo.connection.autocommit
+    assert not _cleanup_rows(control, key) and _inventory(blob) == before
+    _assert_minio_object_missing(blob, key)
+
+
+@_postgres_minio_integration
+def test_lost_synchronous_publication_reply_preserves_deletion_hold(
+    live_export: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, blob, control, parent, suffix, _ = live_export
+    export_id = f"sync-{suffix}"
+    commit = repo.connection.commit
+    published = []
+    update = (
+        "UPDATE controller_objects SET data=data||%s WHERE kind='pcap_export_cleanup' AND id=%s"
+    )
+
+    def lose_reply() -> None:
+        commit()
+        row = control.execute(
+            "SELECT data->>'object_key' FROM controller_objects WHERE kind='export' AND id=%s",
+            (export_id,),
+        ).fetchone()
+        if row is None or published:
+            return
+        key = row[0]
+        with monkeypatch.context() as patch:
+            patch.setattr(_deletion_owner(repo, patch), "_cleanup_deleted_job", lambda _: None)
+            assert repo.delete_job(parent)
+        [(owner, state)] = _cleanup_rows(control, key)
+        assert state == "READY"
+        control.execute(update, (psycopg.types.json.Jsonb({"state": "HELD"}), owner))
+        published.append((key, owner))
+        raise psycopg.OperationalError("lost export commit reply")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo.connection, "commit", lose_reply)
+        with pytest.raises(ArtifactStorageError):
+            repo.save_export({"job_id": parent, "id": export_id}, _stage9_capture())
+    [(key, owner)] = published
+    try:
+        _restart_export_worker(repo, blob)
+        assert _cleanup_rows(control, key) == [(owner, "HELD")]
+        assert blob.get(key) == _stage9_capture()
+    finally:
+        control.execute(update, (psycopg.types.json.Jsonb({"state": "READY"}), owner))
+        _restart_export_worker(repo, blob)
+
+
+def _expire_published_copy(control: Any, parent: str, export_id: str, key: str) -> None:
+    # Model the committed async publication: the STAGED intent is already gone.
+    [(publication, state)] = _cleanup_rows(control, key)
+    assert state == "STAGED"
+    control.execute(
+        "DELETE FROM controller_objects WHERE kind='pcap_export_cleanup' AND id=%s", (publication,)
+    )
+    old = "2000-01-01T00:00:00Z"
+    data = psycopg.types.json.Jsonb(
+        {
+            "id": export_id,
+            "job_id": parent,
+            "object_key": key,
+            "status": "COMPLETED",
+            "completed_at": old,
+            "published": True,
+        }
+    )
+    control.execute(
+        "UPDATE controller_objects SET data=data||%s WHERE kind='export' AND id=%s",
+        (data, export_id),
+    )
+    control.execute(
+        "INSERT INTO pcap_export_jobs (export_id,principal_scope,request_fingerprint,"
+        "coalesce_fingerprint,parent_job_id,source_job_id,source_generation,status,"
+        "attempt,queued_at,completed_at,data) VALUES (%s,'test',%s,%s,%s,%s,'v',"
+        "'COMPLETED',1,%s,%s,%s)",
+        (export_id, export_id, export_id, parent, parent, old, old, data),
+    )
+
+
+@_postgres_minio_integration
+@pytest.mark.parametrize("conflict", ["shared", "held", "retention", "publication"])
+def test_worker_retention_preserves_protected_copy_and_expires_other(
+    live_export: Any, conflict: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    repo, blob, control, parent, export_id, key = live_export
+    _expire_published_copy(control, parent, export_id, key)
+    later = f"other-{export_id}"
+    other_key = repo.save_export({"job_id": parent, "id": later}, _stage9_capture())["object_key"]
+    _expire_published_copy(control, parent, later, other_key)
+    kind = "export" if conflict == "shared" else "pcap_export_cleanup"
+    blocker = repo._pcap_cleanup_id(f"{conflict}:{export_id}", key)
+    data = {"object_key": key, "state": "HELD"}
+    if conflict == "shared":
+        data = {"id": blocker, "job_id": f"child-{parent}", "object_key": key}
+    elif conflict == "publication":
+        del data["object_key"]
+    control.execute(
+        "INSERT INTO controller_objects(kind,id,data) VALUES (%s,%s,%s)",
+        (kind, blocker, psycopg.types.json.Jsonb(data)),
+    )
+    try:
+        before = _inventory(blob)
+        del before[other_key]
+        metadata = repo.get_export_metadata(export_id)
+        lifecycle = repo.get_pcap_export_job(export_id)
+        assert metadata and lifecycle
+        _restart_export_worker(repo, blob)
+        assert _inventory(blob) == before and blob.get(key) == _stage12_capture()
+        assert repo.get_export_metadata(export_id) == metadata
+        assert repo.get_pcap_export_job(export_id) == lifecycle
+        assert control.execute(
+            "SELECT data FROM controller_objects WHERE kind=%s AND id=%s", (kind, blocker)
+        ).fetchone() == (data,)
+        assert any("held" in msg.lower() and export_id in msg for msg in caplog.messages)
+        _assert_minio_object_missing(blob, other_key)
+        assert not repo.get_pcap_export_job(later) and not repo.get_export_metadata(later)
+        assert not _cleanup_rows(control, other_key)
+    finally:
+        control.execute("DELETE FROM controller_objects WHERE kind=%s AND id=%s", (kind, blocker))
+    _restart_export_worker(repo, blob)
+    _assert_minio_object_missing(blob, key)
+    assert not _cleanup_rows(control, key) and not repo.get_pcap_export_job(export_id)
+
+
+@_postgres_minio_integration
+@pytest.mark.parametrize("phase", ["claim", "ack"])
+def test_retention_rechecks_committed_reservation_on_claim_and_ack(
+    live_export: Any, phase: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, blob, control, parent, export_id, key = live_export
+    _expire_published_copy(control, parent, export_id, key)
+    owner = repo._pcap_cleanup_id(f"retention:{export_id}", key)
+    update = (
+        "UPDATE controller_objects SET data=jsonb_set(data,'{state}',to_jsonb(%s::text)) "
+        "WHERE kind='pcap_export_cleanup' AND id=%s AND data->>'object_key'=%s"
+    )
+    claims = []
+    deleted = []
+    commit = repo.connection.commit
+    delete = blob.delete
+
+    def observe_commit() -> None:
+        commit()
+        if not claims:
+            claims.append(_cleanup_rows(control, key))
+            if phase == "claim":
+                control.execute(update, ("HELD", owner, key))
+
+    def observe_delete(target: str) -> None:
+        deleted.append((target, _cleanup_rows(control, key)))
+        delete(target)
+        control.execute(update, ("HELD", owner, key))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo.connection, "commit", observe_commit)
+        patch.setattr(blob, "delete", observe_delete)
+        assert repo.retain_pcap_export_jobs(
+            now=datetime.now(UTC), max_age_seconds=60, max_count=10, max_artifact_bytes=10**6
+        ) == [export_id]
+    assert claims == [[(owner, "READY")]]
+    assert not repo.get_pcap_export_job(export_id) and not repo.get_export_metadata(export_id)
+    assert _cleanup_rows(control, key) == [(owner, "HELD")]
+    if phase == "claim":
+        assert not deleted and blob.get(key) == _stage12_capture()
+    else:
+        assert deleted == [(key, [(owner, "DELETING")])]
+        _assert_minio_object_missing(blob, key)
+    assert control.execute(update, ("READY", owner, key)).rowcount == 1
+    _restart_export_worker(repo, blob)
+    assert not _cleanup_rows(control, key)
+    _assert_minio_object_missing(blob, key)
+
+
+@_postgres_minio_integration
+def test_cleanup_reports_later_holds_without_spending_the_delete_limit(
+    live_export: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    repo, blob, control, _, export_id, key = live_export
+    blocked = [repo._pcap_cleanup_id(f"hold:{name}:{export_id}", key) for name in ("a", "b")]
+    other = key + ".expired"
+    ready = repo._pcap_cleanup_id(f"retention:{export_id}", other)
+    blob.put(other, _stage9_capture())
+    try:
+        for owner, target, state in [(x, key, "HELD") for x in blocked] + [(ready, other, "READY")]:
+            control.execute(
+                "INSERT INTO controller_objects(kind,id,data) VALUES ('pcap_export_cleanup',%s,%s)",
+                (owner, psycopg.types.json.Jsonb({"object_key": target, "state": state})),
+            )
+        for expected, held in zip(([other], []), blocked, strict=True):
+            caplog.clear()
+            assert (
+                repo.cleanup_pcap_export_orphans(now=datetime.now(UTC), max_age_seconds=60, limit=1)
+                == expected
+            )
+            warnings = [msg for msg in caplog.messages if "PCAP cleanup held" in msg]
+            assert warnings == [f"PCAP cleanup held for {held}: reservation held"]
+        assert blob.get(key) == _stage12_capture()
+        _assert_minio_object_missing(blob, other)
+        assert not _cleanup_rows(control, other)
+    finally:
+        control.execute(
+            "DELETE FROM controller_objects WHERE kind='pcap_export_cleanup' AND id=ANY(%s)",
+            (blocked + [ready],),
+        )
+        blob.delete(other)
+
+
+@_postgres_minio_integration
+def test_legacy_job_cleanup_cannot_supersede_staged_owner(live_export: Any) -> None:
+    repo, blob, control, job_id, export_id, key = live_export
+    [(owner, state)] = _cleanup_rows(control, key)
+    assert state == "STAGED"
+    legacy = repo._pcap_cleanup_id(f"job-delete:{job_id}:{export_id}", key)
+    control.execute(
+        "INSERT INTO controller_objects(kind,id,data) VALUES ('pcap_export_cleanup',%s,%s)",
+        (legacy, psycopg.types.json.Jsonb({"object_key": key})),
+    )
+    try:
+        control.execute(
+            "DELETE FROM controller_objects WHERE kind='export' AND id=%s", (export_id,)
+        )
+        _restart_export_worker(repo, blob)
+        assert set(_cleanup_rows(control, key)) == {(owner, "STAGED"), (legacy, None)}
+        assert blob.get(key) == _stage12_capture()
+    finally:
+        control.execute(
+            "DELETE FROM controller_objects WHERE kind='pcap_export_cleanup' AND id=ANY(%s)",
+            ([owner, legacy],),
+        )
+        blob.delete(key)
+
+
+@_postgres_minio_integration
+@pytest.mark.parametrize("conflict", ["held", "wrong_id"])
+def test_orphan_worker_respects_held_unpublished_copy(live_export: Any, conflict: str) -> None:
+    repo, blob, control, _, export_id, key = live_export
+    [(owner, _)] = _cleanup_rows(control, key)
+    control.execute(
+        "UPDATE controller_objects SET data=data || %s::jsonb WHERE kind='export' AND id=%s",
+        (psycopg.types.json.Jsonb({"published": False, "created_at": "2000-01-01"}), export_id),
+    )
+    state = (
+        "UPDATE controller_objects SET data=jsonb_set(data,'{state}',to_jsonb(%s::text)),id=%s "
+        "WHERE kind='pcap_export_cleanup' AND id=%s"
+    )
+    actual_id = owner if conflict == "held" else f"unexpected:{owner}"
+    actual_state = "HELD" if conflict == "held" else "STAGED"
+    control.execute(state, (actual_state, actual_id, owner))
+    try:
+        _restart_export_worker(repo, blob)
+        assert _cleanup_rows(control, key) == [(actual_id, actual_state)]
+        assert blob.get(key) == _stage12_capture()
+    finally:
+        control.execute(state, ("STAGED", owner, actual_id))
+    _restart_export_worker(repo, blob)
+    _assert_minio_object_missing(blob, key)
+    assert not _cleanup_rows(control, key)
+
+
+@_postgres_minio_integration
+@pytest.mark.parametrize("phase", ["unpublished", "ready"])
+def test_worker_respects_retention_id_even_without_payload_key(
+    live_export: Any, phase: str
+) -> None:
+    repo, blob, control, parent, export_id, key = live_export
+    if phase == "unpublished":
+        data = {"published": False, "created_at": "2000-01-01T00:00:00Z"}
+        control.execute(
+            "UPDATE controller_objects SET data=data||%s WHERE kind='export' AND id=%s",
+            (psycopg.types.json.Jsonb(data), export_id),
+        )
+    else:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(_deletion_owner(repo, patch), "_cleanup_deleted_job", lambda _: None)
+            assert repo.delete_job(parent)
+    before = _cleanup_rows(control, key)
+    blocker = repo._pcap_cleanup_id(f"retention:{export_id}", key)
+    control.execute(
+        "INSERT INTO controller_objects(kind,id,data) VALUES ('pcap_export_cleanup',%s,%s)",
+        (blocker, psycopg.types.json.Jsonb({"state": "HELD"})),
+    )
+    try:
+        _restart_export_worker(repo, blob)
+        assert before and _cleanup_rows(control, key) == before
+        assert blob.get(key) == _stage12_capture()
+    finally:
+        control.execute(
+            "DELETE FROM controller_objects WHERE kind='pcap_export_cleanup' AND id=%s", (blocker,)
+        )
+    _restart_export_worker(repo, blob)
+    _assert_minio_object_missing(blob, key)
+    assert not _cleanup_rows(control, key)
+
+
+@_postgres_minio_integration
+def test_retry_cannot_replace_an_unpublished_copy_on_hold(live_export: Any) -> None:
+    repo, blob, control, parent, export_id, key = live_export
+    [(owner, _)] = _cleanup_rows(control, key)
+    update = "UPDATE controller_objects SET data=data||%s WHERE kind=%s AND id=%s"
+    control.execute(update, (psycopg.types.json.Jsonb({"published": False}), "export", export_id))
+    control.execute(
+        update, (psycopg.types.json.Jsonb({"state": "HELD"}), "pcap_export_cleanup", owner)
+    )
+    try:
+        before = _inventory(blob)
+        with pytest.raises(ArtifactStorageError):
+            repo.save_export({"id": export_id, "job_id": parent}, _stage9_capture())
+        _restart_export_worker(repo, blob)
+        assert _inventory(blob) == before and blob.get(key) == _stage12_capture()
+        assert _cleanup_rows(control, key) == [(owner, "HELD")]
+    finally:
+        control.execute(
+            update, (psycopg.types.json.Jsonb({"state": "STAGED"}), "pcap_export_cleanup", owner)
+        )
+    replacement = repo.save_export({"id": export_id, "job_id": parent}, _stage9_capture())
+    assert replacement and replacement["object_key"] != key
+    assert _cleanup_rows(control, key) == [(owner, "READY")]
+    assert blob.get(key) == _stage12_capture()
+    _restart_export_worker(repo, blob)
+    _assert_minio_object_missing(blob, key)
+    assert not _cleanup_rows(control, key)
+    assert repo.get_export(export_id) == (replacement, _stage9_capture())
+
+
+@_postgres_minio_integration
+@pytest.mark.parametrize("conflict", ["changed_key", "missing_key", "held"])
+def test_unpublished_conflict_does_not_consume_cleanup_limit(
+    live_export: Any, conflict: str
+) -> None:
+    repo, blob, control, job_id, export_id, key = live_export
+    [(owner, state)] = _cleanup_rows(control, key)
+    assert state == "STAGED" and owner == repo._pcap_cleanup_id(f"publication:{export_id}", key)
+    control.execute(
+        "UPDATE controller_objects SET data=data || %s WHERE kind='export' AND id=%s",
+        (psycopg.types.json.Jsonb({"published": False, "created_at": "2000-01-01"}), export_id),
+    )
+    later_id = f"later-{export_id}"
+    later = repo.save_export(
+        {"job_id": job_id, "id": later_id, "published": False, "created_at": "2000-01-02"},
+        _stage9_capture(),
+    )
+    assert later and blob.get(later["object_key"]) == _stage9_capture()
+    later_key = later["object_key"]
+    [(later_owner, state)] = _cleanup_rows(control, later_key)
+    assert state == "STAGED" and later_owner != owner
+    other_key = key + ".other"
+    read = "SELECT data FROM controller_objects WHERE kind=%s AND id=%s"
+    write = "UPDATE controller_objects SET data=%s WHERE kind='pcap_export_cleanup' AND id=%s"
+    original = control.execute(read, ("pcap_export_cleanup", owner)).fetchone()[0]
+    artifact = control.execute(read, ("export", export_id)).fetchone()[0]
+    changed = dict(original, object_key=other_key)
+    if conflict == "missing_key":
+        del changed["object_key"]
+    elif conflict == "held":
+        changed = dict(original, state="HELD")
+    blob.put(other_key, _stage9_capture())
+    try:
+        assert control.execute(write, (psycopg.types.json.Jsonb(changed), owner)).rowcount == 1
+        expected = _inventory(blob)
+        assert {key, other_key, later_key} <= expected.keys()
+        del expected[later_key]
+        for removed in ([later_key], []):
+            result = repo.cleanup_pcap_export_orphans(
+                now=datetime(2026, 1, 1, tzinfo=UTC), max_age_seconds=60, limit=1
+            )
+            assert result == removed
+            assert control.execute(read, ("pcap_export_cleanup", owner)).fetchone() == (changed,)
+            assert control.execute(read, ("export", export_id)).fetchone() == (artifact,)
+            assert _inventory(blob) == expected
+            assert blob.get(key) == _stage12_capture() and blob.get(other_key) == _stage9_capture()
+        assert not control.execute(read, ("export", later_id)).fetchone()
+        assert not control.execute(read, ("pcap_export_cleanup", later_owner)).fetchone()
+        assert not _cleanup_rows(control, later_key)
+        _assert_minio_object_missing(blob, later_key)
+    finally:
+        control.execute(write, (psycopg.types.json.Jsonb(original), owner))
+        blob.delete(other_key)
+
+
+@_postgres_minio_integration
+@pytest.mark.parametrize("kind", ["export", "sensor_pcap"])
+def test_live_export_retry_rechecks_references(live_export: Any, kind: str) -> None:
+    repo, blob, control, job_id, export_id, key = live_export
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_deletion_owner(repo, patch), "_cleanup_deleted_job", lambda _: None)
+        assert repo.delete_job(job_id)
+    before = _cleanup_rows(control, key)
+    assert len(before) == 1 and before[0][1] == "READY"
+    # Simulate independently restored metadata between commit and worker restart.
+    other = f"restored-{export_id}"
+    control.execute(
+        "INSERT INTO controller_objects(kind,id,data) VALUES (%s,%s,%s)",
+        (kind, other, psycopg.types.json.Jsonb({"id": other, "object_key": key})),
+    )
+    try:
+        _restart_export_worker(repo, blob)
+        assert _cleanup_rows(control, key) == before
+        assert blob.get(key) == _stage12_capture()
+    finally:
+        control.execute("DELETE FROM controller_objects WHERE kind=%s AND id=%s", (kind, other))
+    _restart_export_worker(repo, blob)
+    assert not _cleanup_rows(control, key)
+    _assert_minio_object_missing(blob, key)
+
+
+@_postgres_minio_integration
+def test_live_export_preserves_held_cleanup_intent(live_export: Any) -> None:
+    repo, blob, control, job_id, export_id, key = live_export
+    [(owner, _)] = _cleanup_rows(control, key)
+    change = (
+        "UPDATE controller_objects SET data=jsonb_set(data,'{state}',to_jsonb(%s::text)) "
+        "WHERE kind='pcap_export_cleanup' AND id=%s AND data->>'object_key'=%s"
+    )
+    control.execute(change, ("HELD", owner, key))
+    try:
+        with pytest.raises(ExportQueueStorageError):
+            repo.delete_job(job_id)
+        assert _cleanup_rows(control, key) == [(owner, "HELD")]
+        assert repo.get_export_metadata(export_id) and blob.get(key) == _stage12_capture()
+    finally:
+        control.execute(change, ("STAGED", owner, key))
 
 
 @_postgres_minio_integration
@@ -1661,11 +2934,38 @@ def test_real_stage12_postgres_minio_active_factory_executor_parity_and_fallback
         assert replaced_bytes == sequential_bytes
         assert replaced["source_manifest"] == sequential["source_manifest"]
 
+        live_exports: dict[str, str] = {}
+        upload_exports: dict[str, str] = {}
+        for export_id in export_ids:
+            item = repository.get_export_metadata(export_id)
+            assert item and item["job_id"] in (live_job_id, upload_id)
+            owned = live_exports if item["job_id"] == live_job_id else upload_exports
+            owned[export_id] = item["object_key"]
+            assert hashlib.sha256(blob.get(item["object_key"])).hexdigest() == item["sha256"]
+        assert pending["id"] in live_exports and len(live_exports) > 1 and upload_exports
         assert repository.delete_job(live_job_id)
         live_created = False
         for key in source_keys:
             if key.startswith("sensor-pcaps/"):
                 _assert_minio_object_missing(blob, key)
+        for export_id, key in live_exports.items():
+            assert repository.get_export_metadata(export_id) is None
+            _assert_minio_object_missing(blob, key)
+        assert repository.get_pcap_export_job(pending["id"]) is None
+        listed = {obj.object_name for obj in blob.client.list_objects(blob.bucket, recursive=True)}
+        assert listed.isdisjoint(live_exports.values())
+        assert listed.issuperset(upload_exports.values())
+        assert blob.get(replacement.object_key) == upload_capture
+        for export_id in upload_exports:
+            assert repository.get_export(export_id) is not None
+        with repository.connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id FROM controller_objects WHERE kind='pcap_export_cleanup' "
+                "AND data->>'object_key'=ANY(%s)",
+                (list(live_exports.values()),),
+            )
+            assert not cursor.fetchall()
+        repository.connection.commit()
     finally:
         repository.blob_store = blob
         try:

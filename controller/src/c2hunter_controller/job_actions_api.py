@@ -154,20 +154,20 @@ def job_actions_router(
         }:
             raise ApiError(409, "JOB_NOT_TERMINAL", "진행 중인 분석 작업은 삭제할 수 없습니다")
         try:
-            has_active_exports = repo.has_active_pcap_exports(job_id)
+            if repo.has_active_pcap_exports(job_id):
+                raise ApiError(
+                    409,
+                    "JOB_HAS_ACTIVE_PCAP_EXPORT",
+                    "활성 PCAP export가 있는 분석 작업은 삭제할 수 없습니다",
+                )
+            deleted = repo.delete_job(job_id)
         except ExportQueueStorageError as exc:
             raise ApiError(
                 503,
                 "PCAP_EXPORT_STORAGE_ERROR",
                 "PCAP export storage is temporarily unavailable",
             ) from exc
-        if has_active_exports:
-            raise ApiError(
-                409,
-                "JOB_HAS_ACTIVE_PCAP_EXPORT",
-                "활성 PCAP export가 있는 분석 작업은 삭제할 수 없습니다",
-            )
-        if not repo.delete_job(job_id):
+        if not deleted:
             if repo.get_job_summary(job_id) is not None:
                 raise ApiError(
                     409,

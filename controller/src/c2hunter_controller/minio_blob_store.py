@@ -176,7 +176,9 @@ class MinioBlobStore:
         *,
         size_hint: int,
         content_type: str,
+        defer_cleanup: bool = False,
     ) -> ArtifactWriteResult:
+        """Leave removal to the durable owner when it has reserved this upload."""
         if size_hint < 0:
             raise ArtifactProducerError("artifact size hint must be non-negative")
 
@@ -187,7 +189,6 @@ class MinioBlobStore:
                 self.size = 0
                 self.digest = hashlib.sha256()
                 self.ended = False
-                self.validated = False
 
             def _next(self) -> bytes:
                 try:
@@ -231,16 +232,15 @@ class MinioBlobStore:
                     chunk = self._next()
                     if chunk:
                         raise ArtifactProducerError("artifact producer yielded more than size hint")
-                self.validated = True
                 return ArtifactWriteResult(self.size, self.digest.hexdigest())
 
         bounded_reader = BoundedReader()
         reader: BinaryIO = io.BufferedReader(bounded_reader, buffer_size=1024 * 1024)
-        upload_attempted = False
+        remove_on_error = False
         try:
             if not self.client.bucket_exists(self.bucket):
                 self.client.make_bucket(self.bucket)
-            upload_attempted = True
+            remove_on_error = not defer_cleanup
             self.client.put_object(
                 self.bucket,
                 key,
@@ -256,24 +256,17 @@ class MinioBlobStore:
                     raise ArtifactStorageError("MinIO artifact size unavailable")
                 remote_size = int(remote.size)
             except Exception as exc:
-                try:
-                    self.client.remove_object(self.bucket, key)
-                except Exception:
-                    logger.warning("Failed to clean up unverifiable artifact object %s", key)
                 raise ArtifactStorageError("MinIO artifact verification failed") from exc
             if remote_size != result.size_bytes:
-                try:
-                    self.client.remove_object(self.bucket, key)
-                except Exception:
-                    logger.warning("Failed to clean up mismatched artifact object %s", key)
                 raise ArtifactStorageError("MinIO artifact remote size mismatch")
+            remove_on_error = False
             return result
         except ArtifactProducerError:
             raise
         except Exception as exc:
             raise ArtifactStorageError("MinIO artifact upload failed") from exc
         finally:
-            if upload_attempted and not bounded_reader.validated:
+            if remove_on_error:
                 try:
                     self.client.remove_object(self.bucket, key)
                 except Exception:

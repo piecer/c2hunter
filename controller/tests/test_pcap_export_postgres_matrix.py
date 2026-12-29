@@ -9,6 +9,8 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from psycopg.pq import TransactionStatus as TS
+from test_pcap_posting_index_postgres import _ScriptedRepository, _TransactionState
 
 from c2hunter_controller.pcap_export_queue import (
     ExportPrincipalLimitError,
@@ -42,6 +44,10 @@ class MatrixCursor:
         return None
 
     def execute(self, query: str, params: Any = None) -> None:
+        with self.connection._statement():
+            self._execute(query, params)
+
+    def _execute(self, query: str, params: Any) -> None:
         self.connection.calls.append((query, params))
         assert self.connection.steps, f"unexpected SQL: {query}"
         step = self.connection.steps.pop(0)
@@ -59,10 +65,11 @@ class MatrixCursor:
         return rows
 
 
-class MatrixConnection:
+class MatrixConnection(_TransactionState):
     def __init__(
         self, *steps: Step, fail_commit: bool = False, fail_rollback: bool = False
     ) -> None:
+        super().__init__()
         self.steps = list(steps)
         self.calls: list[tuple[str, Any]] = []
         self.commits = 0
@@ -79,11 +86,13 @@ class MatrixConnection:
         self.commits += 1
         if self.fail_commit:
             raise RuntimeError("private commit outage")
+        self.info.transaction_status = TS.IDLE
 
     def rollback(self) -> None:
         self.rollbacks += 1
         if self.fail_rollback:
             raise RuntimeError("private rollback outage")
+        self.info.transaction_status = TS.IDLE
 
     def close(self) -> None:
         self.closed = True
@@ -93,7 +102,7 @@ def repository(
     connection: MatrixConnection, deleted: list[str] | None = None
 ) -> PostgresRepository:
     removed = deleted if deleted is not None else []
-    result = PostgresRepository(
+    result = _ScriptedRepository(
         "postgresql://matrix.invalid/controller",
         cast(MinioBlobStore, SimpleNamespace(delete=removed.append)),
     )
@@ -411,6 +420,13 @@ def test_postgres_completion_consumes_staged_cleanup_intent_atomically(
         "sha256": hashlib.sha256(b"abc").hexdigest(),
     }
     cleanup_id = PostgresRepository._pcap_cleanup_id("publication:export-1", object_key)
+    staged = {
+        "export_id": "export-1",
+        "state": "STAGED",
+        "attempt": 1,
+        "lease_token": "token",
+        "object_key": object_key,
+    }
     monkeypatch.setattr(
         "c2hunter_controller.production._pcap_export_snapshot",
         lambda *_args, **_kwargs: {
@@ -424,7 +440,7 @@ def test_postgres_completion_consumes_staged_cleanup_intent_atomically(
         Step("kind='export' AND id=%s FOR UPDATE", [(json.dumps(artifact),)]),
         Step(
             "kind='pcap_export_cleanup' AND data->>'object_key'=%s FOR UPDATE",
-            [(cleanup_id, json.dumps({"object_key": object_key, "state": "STAGED"}))],
+            [(cleanup_id, json.dumps(staged))],
         ),
         Step("UPDATE controller_objects SET data=%s::jsonb", rowcount=1),
         Step("data->>'state'='STAGED'", rowcount=1),
@@ -435,7 +451,8 @@ def test_postgres_completion_consumes_staged_cleanup_intent_atomically(
         "export-1", attempt=1, lease_token="token", artifact=dict(artifact)
     )
     assert connection.calls[3][1] == (object_key,)
-    assert connection.calls[5][1] == (cleanup_id, object_key)
+    owner, key, expected = connection.calls[5][1]
+    assert (owner, key) == (cleanup_id, object_key) and json.loads(expected) == staged
     assert connection.commits == 1
 
     duplicate_connection = MatrixConnection(
@@ -445,7 +462,7 @@ def test_postgres_completion_consumes_staged_cleanup_intent_atomically(
         Step(
             "kind='pcap_export_cleanup' AND data->>'object_key'=%s FOR UPDATE",
             [
-                (cleanup_id, json.dumps({"object_key": object_key, "state": "STAGED"})),
+                (cleanup_id, json.dumps(staged)),
                 ("duplicate", json.dumps({"object_key": object_key, "state": "DELETING"})),
             ],
         ),
@@ -600,12 +617,276 @@ def test_postgres_retry_recovery_source_generation_and_parent_validation(
     )
 
 
-def test_postgres_guarded_compensation_and_bounded_orphan_cleanup() -> None:
+def _compensation_owners(key: str) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    attempt = {"object_key": key, "attempt": 1, "lease_token": "token"}
+    return (
+        {**attempt, "id": "export-1", "published": False},
+        PostgresRepository._pcap_cleanup_id("publication:export-1", key),
+        {**attempt, "export_id": "export-1", "state": "STAGED"},
+    )
+
+
+def _compensation_locks(
+    stored: dict[str, Any] | None, intents: list[tuple[str, dict[str, Any]]]
+) -> list[Step]:
+    return [
+        Step(
+            "data->>'object_key',parent_job_id FROM pcap_export_jobs WHERE export_id=%s FOR UPDATE"
+        ),
+        Step(
+            "SELECT data FROM controller_objects WHERE kind='export' AND id=%s "
+            "AND data->'object_key'=to_jsonb(%s::text) FOR UPDATE",
+            [({**stored, "job_id": "analysis-1"},)] if stored is not None else [],
+        ),
+        Step(
+            "SELECT id,data FROM controller_objects WHERE kind='pcap_export_cleanup' "
+            "AND (data->>'object_key'=%s OR id=ANY(%s)) ORDER BY id FOR UPDATE",
+            intents,
+        ),
+    ]
+
+
+def _committed_claim(*, worker: bool = False) -> Step:
+    generation = "data->>'cleanup_claim'=%s" if worker else "NOT (data ? 'cleanup_claim')"
+    return Step(
+        "SELECT 1 FROM controller_objects WHERE kind='pcap_export_cleanup' AND id=%s "
+        "AND data->>'object_key'=%s AND data->>'state'='DELETING' AND " + generation,
+        [(1,)],
+    )
+
+
+def _compensation_connection(
+    key: str, *, duplicate_only: bool = False, failure: str | None = None
+) -> MatrixConnection:
+    stored, owner, intent = _compensation_owners(key)
+    steps = _compensation_locks(None if duplicate_only else stored, [(owner, intent)])
+    steps.append(
+        Step(
+            "UPDATE controller_objects SET data=jsonb_set(data,'{state}','\"READY\"'::jsonb) "
+            "WHERE kind='pcap_export_cleanup' AND id=%s AND data @> %s::jsonb",
+            rowcount=int(failure != "ready"),
+        )
+    )
+    if failure == "ready":
+        return MatrixConnection(*steps)
+    if not duplicate_only:
+        steps.append(
+            Step(
+                "DELETE FROM controller_objects WHERE kind='export' "
+                "AND id=%s AND data @> %s::jsonb",
+                rowcount=int(failure != "artifact"),
+            )
+        )
+    if failure == "artifact":
+        return MatrixConnection(*steps)
+    steps.append(
+        Step(
+            "UPDATE controller_objects SET data=jsonb_set(data,'{state}','\"DELETING\"'::jsonb) "
+            "WHERE kind='pcap_export_cleanup' AND id=%s "
+            "AND data->>'object_key'=%s AND data->>'state'='READY'",
+            rowcount=int(failure != "claim"),
+        )
+    )
+    if failure != "claim":
+        steps.append(_committed_claim())
+    if failure not in ("claim", "delete"):
+        steps.append(
+            Step(
+                "DELETE FROM controller_objects WHERE kind='pcap_export_cleanup' AND id=%s "
+                "AND data->>'object_key'=%s AND data->>'state'='DELETING'",
+                error=RuntimeError("forced compensation ack outage") if failure == "ack" else None,
+            )
+        )
+    return MatrixConnection(*steps)
+
+
+def _assert_compensation_claim(
+    connection: MatrixConnection, key: str, *, duplicate_only: bool = False
+) -> None:
+    stored, owner, intent = _compensation_owners(key)
+    retention = PostgresRepository._pcap_cleanup_id("retention:export-1", key)
+    ids = [owner, retention]
+    if not duplicate_only:
+        ids.append(PostgresRepository._pcap_cleanup_id("job-delete:analysis-1:export-1", key))
+    assert not connection.steps
+    assert [params for _, params in connection.calls[:3]] == [
+        ("export-1",),
+        ("export-1", key),
+        (key, ids),
+    ]
+    ready_id, ready_guard = connection.calls[3][1]
+    assert ready_id == owner
+    assert json.loads(ready_guard) == intent
+    if not duplicate_only:
+        export_id, artifact_guard = connection.calls[4][1]
+        assert export_id == "export-1"
+        assert json.loads(artifact_guard) == stored
+    claim_sql, claim_params = connection.calls[4 if duplicate_only else 5]
+    assert PostgresRepository._CLEANUP_UNREFERENCED in claim_sql
+    assert claim_params == (owner, key)
+
+
+@pytest.mark.parametrize("failure", ["ready", "artifact"])
+def test_postgres_compensation_stops_on_lost_ownership(failure: str) -> None:
+    key = "exports/attempt.pcap"
+    connection = _compensation_connection(key, failure=failure)
+    deleted: list[str] = []
+    repo = repository(connection, deleted)
+    if failure == "ready":
+        repo.compensate_pcap_export_artifact(
+            "export-1", attempt=1, lease_token="token", artifact={"object_key": key}
+        )
+        assert connection.commits == 1
+    else:
+        with pytest.raises(ExportQueueStorageError, match="compensation failed") as caught:
+            repo.compensate_pcap_export_artifact(
+                "export-1", attempt=1, lease_token="token", artifact={"object_key": key}
+            )
+        assert "lost artifact ownership" in str(caught.value.__cause__)
+        assert connection.rollbacks == 1
+        assert connection.commits == 0
+    assert not connection.steps
+    assert deleted == []
+
+
+@pytest.mark.parametrize("failure", ["claim", "delete", "ack"])
+def test_postgres_compensation_leaves_guarded_retries(failure: str) -> None:
+    key = "exports/failed-compensation.pcap"
+    owner = PostgresRepository._pcap_cleanup_id("publication:export-1", key)
+    connection = _compensation_connection(key, failure=failure)
+    deleted: list[str] = []
+
+    def record_delete(object_key: str) -> None:
+        assert connection.info.transaction_status == TS.IDLE
+        assert connection.commits == 2
+        deleted.append(object_key)
+        if failure == "delete":
+            raise RuntimeError("forced compensation delete outage")
+
+    repo = repository(connection)
+    repo.blob_store = cast(MinioBlobStore, SimpleNamespace(delete=record_delete))
+
+    def compensate() -> None:
+        repo.compensate_pcap_export_artifact(
+            "export-1", attempt=1, lease_token="token", artifact={"object_key": key}
+        )
+
+    if failure == "claim":
+        compensate()
+        assert deleted == []
+    else:
+        with pytest.raises(ExportQueueStorageError, match="compensation failed") as caught:
+            compensate()
+        assert str(caught.value.__cause__) == f"forced compensation {failure} outage"
+        assert deleted == [key]
+    _assert_compensation_claim(connection, key)
+    assert connection.commits == 2
+    assert connection.rollbacks == int(failure == "ack")
+    if failure == "ack":
+        assert connection.calls[6][1] == connection.calls[7][1] == (owner, key)
+        assert connection.calls[7][0].startswith("DELETE")
+
+    retry = MatrixConnection(
+        Step("WHERE kind='pcap_export_expiry' AND jsonb_typeof(data)='object' ORDER BY"),
+        Step("IN ('READY','DELETING')", [("pcap_export_cleanup", owner, key, False)]),
+        Step("SET data=jsonb_set(data,'{state}','\"DELETING\"'::jsonb)"),
+        Step("SELECT id,CASE WHEN data->>'state'='HELD'"),
+        _committed_claim(worker=True),
+        Step("data->>'object_key'=%s AND data->>'state'='DELETING'"),
+    )
+    retried: list[str] = []
+    assert repository(retry, retried).cleanup_pcap_export_orphans(
+        now=datetime(2026, 8, 24, tzinfo=UTC), max_age_seconds=60, limit=1
+    ) == [key]
+    assert not retry.steps
+    assert retried == [key]
+    claim = retry.calls[2][1][0]
+    assert claim and "data->>'cleanup_claim'=%s" in retry.calls[5][0]
+    assert retry.calls[4][1] == retry.calls[5][1] == (owner, key, claim)
+    assert PostgresRepository._CLEANUP_UNREFERENCED in retry.calls[4][0]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"state": "HELD"},
+        {"state": "READY"},
+        {"state": "DELETING"},
+        {"state": "UPLOADING"},
+        {"object_key": "exports/other.pcap"},
+        {"object_key": None},
+        {"export_id": "export-2"},
+        {"attempt": True},
+        {"attempt": 2},
+        {"lease_token": "other"},
+    ],
+)
+def test_postgres_delayed_compensation_cannot_adopt_another_intent(change: dict[str, Any]) -> None:
+    key = "exports/attempt.pcap"
+    _, owner, intent = _compensation_owners(key)
+    connection = MatrixConnection(*_compensation_locks(None, [(owner, {**intent, **change})]))
+    deleted: list[str] = []
+    repository(connection, deleted).compensate_pcap_export_artifact(
+        "export-1", attempt=1, lease_token="token", artifact={"object_key": key}
+    )
+    assert not connection.steps
+    assert connection.commits == 1
+    assert deleted == []
+
+
+@pytest.mark.parametrize(
+    "case", ["no-intent", "wrong-id", "sibling", "retention", "published", "lease", "attempt", "id"]
+)
+def test_postgres_compensation_requires_sole_matching_owner(case: str) -> None:
+    key = "exports/attempt.pcap"
+    stored, owner, intent = _compensation_owners(key)
+    intents = [(owner, intent)]
+    if case == "no-intent":
+        intents.clear()
+    elif case == "wrong-id":
+        intents = [(PostgresRepository._pcap_cleanup_id("publication:export-2", key), intent)]
+    elif case == "sibling":
+        intents.append(("sibling", {"state": "HELD", "object_key": key}))
+    elif case == "retention":
+        retention = PostgresRepository._pcap_cleanup_id("retention:export-1", key)
+        intents.append((retention, {"state": "HELD", "object_key": "exports/other.pcap"}))
+    else:
+        stored.update(
+            {
+                "published": {"published": True},
+                "lease": {"lease_token": "new-token"},
+                "attempt": {"attempt": 2},
+                "id": {"id": "export-2"},
+            }[case]
+        )
+    connection = MatrixConnection(*_compensation_locks(stored, intents))
+    deleted: list[str] = []
+    repository(connection, deleted).compensate_pcap_export_artifact(
+        "export-1", attempt=1, lease_token="token", artifact={"object_key": key}
+    )
+    assert not connection.steps
+    assert connection.commits == 1
+    assert deleted == []
+
+
+@pytest.mark.parametrize("key", [None, 123, "", "captures/other", "exports/../other"])
+def test_postgres_compensation_rejects_invalid_object_key(key: object) -> None:
+    connection = MatrixConnection()
+    deleted: list[str] = []
+    repository(connection, deleted).compensate_pcap_export_artifact(
+        "export-1", attempt=1, lease_token="token", artifact={"object_key": key}
+    )
+    assert not connection.calls
+    assert not deleted
+
+
+def test_postgres_compensation_never_mutates_winner_reservations() -> None:
     deleted: list[str] = []
     winner_connection = MatrixConnection(
-        Step("data->>'object_key' FROM pcap_export_jobs", [("exports/winner.pcap",)]),
-        Step("kind='pcap_export_cleanup' AND data->>'object_key'=%s", [("stale",)]),
-        Step("kind='pcap_export_cleanup' AND data->>'object_key'=%s"),
+        Step(
+            "data->>'object_key',parent_job_id FROM pcap_export_jobs WHERE export_id=%s FOR UPDATE",
+            [("exports/winner.pcap", "analysis-1")],
+        ),
     )
     repository(winner_connection, deleted).compensate_pcap_export_artifact(
         "export-1",
@@ -614,103 +895,38 @@ def test_postgres_guarded_compensation_and_bounded_orphan_cleanup() -> None:
         artifact={"object_key": "exports/winner.pcap"},
     )
     assert deleted == []
-    assert winner_connection.calls[2][1] == ("exports/winner.pcap",)
+    # Not even a stale-looking reservation belongs to a delayed worker after publication.
+    assert not winner_connection.steps
+    assert [params for _, params in winner_connection.calls] == [("export-1",)]
+    assert winner_connection.commits == 1
 
-    loser_connection = MatrixConnection(
-        Step("data->>'object_key' FROM pcap_export_jobs"),
-        Step("kind='pcap_export_cleanup' AND data->>'object_key'=%s", [("canonical",)]),
-        Step("DELETE FROM controller_objects", rowcount=1),
-        Step("kind='pcap_export_cleanup' AND data->>'object_key'=%s AND id<>%s"),
-        Step("VALUES('pcap_export_cleanup'"),
-        Step("kind='pcap_export_cleanup' AND id=%s", rowcount=1),
-    )
-    repository(loser_connection, deleted).compensate_pcap_export_artifact(
-        "export-1",
-        attempt=1,
-        lease_token="token",
-        artifact={"object_key": "exports/attempt-loser.pcap"},
-    )
-    assert deleted == ["exports/attempt-loser.pcap"]
-    assert loser_connection.commits == 2
-    publication_cleanup_id = PostgresRepository._pcap_cleanup_id(
-        "publication:export-1", "exports/attempt-loser.pcap"
-    )
-    assert loser_connection.calls[1][1] == ("exports/attempt-loser.pcap",)
-    assert loser_connection.calls[3][1] == (
-        "exports/attempt-loser.pcap",
-        publication_cleanup_id,
-    )
-    assert loser_connection.calls[5][1] == (
-        publication_cleanup_id,
-        "exports/attempt-loser.pcap",
-    )
 
-    def fail_delete(object_key: str) -> None:
-        assert object_key == "exports/failed-compensation.pcap"
-        raise RuntimeError("forced compensation delete outage")
-
-    failed_connection = MatrixConnection(
-        Step("data->>'object_key' FROM pcap_export_jobs"),
-        Step("kind='pcap_export_cleanup' AND data->>'object_key'=%s", [("canonical",)]),
-        Step("DELETE FROM controller_objects", rowcount=1),
-        Step("kind='pcap_export_cleanup' AND data->>'object_key'=%s AND id<>%s"),
-        Step("VALUES('pcap_export_cleanup'"),
-    )
-    failed_repository = PostgresRepository(
-        "postgresql://matrix.invalid/controller",
-        cast(MinioBlobStore, SimpleNamespace(delete=fail_delete)),
-    )
-    failed_repository._connection = failed_connection
-    with pytest.raises(ExportQueueStorageError, match="compensation failed"):
-        failed_repository.compensate_pcap_export_artifact(
-            "export-1",
-            attempt=1,
-            lease_token="token",
-            artifact={"object_key": "exports/failed-compensation.pcap"},
+def test_postgres_guarded_compensation_and_bounded_orphan_cleanup() -> None:
+    deleted: list[str] = []
+    for key, duplicate_only in [
+        ("exports/attempt-loser.pcap", False),
+        ("exports/duplicate-only.pcap", True),
+    ]:
+        connection = _compensation_connection(key, duplicate_only=duplicate_only)
+        repository(connection, deleted).compensate_pcap_export_artifact(
+            "export-1", attempt=1, lease_token="token", artifact={"object_key": key}
         )
-    failed_cleanup_id = PostgresRepository._pcap_cleanup_id(
-        "publication:export-1", "exports/failed-compensation.pcap"
-    )
-    assert failed_connection.calls[3][1] == (
-        "exports/failed-compensation.pcap",
-        failed_cleanup_id,
-    )
-    assert failed_connection.calls[4][1][0] == failed_cleanup_id
-    assert json.loads(failed_connection.calls[4][1][1])["state"] == "READY"
-    assert failed_connection.commits == 1
-
-    duplicate_only_connection = MatrixConnection(
-        Step("data->>'object_key' FROM pcap_export_jobs"),
-        Step("kind='pcap_export_cleanup' AND data->>'object_key'=%s", [("attempt-cleanup",)]),
-        Step("DELETE FROM controller_objects", rowcount=0),
-        Step("kind='pcap_export_cleanup' AND data->>'object_key'=%s AND id<>%s"),
-        Step("VALUES('pcap_export_cleanup'"),
-        Step("kind='pcap_export_cleanup' AND id=%s", rowcount=1),
-    )
-    repository(duplicate_only_connection, deleted).compensate_pcap_export_artifact(
-        "export-1",
-        attempt=1,
-        lease_token="token",
-        artifact={"object_key": "exports/duplicate-only.pcap"},
-    )
-    duplicate_cleanup_id = PostgresRepository._pcap_cleanup_id(
-        "publication:export-1", "exports/duplicate-only.pcap"
-    )
-    assert deleted[-1] == "exports/duplicate-only.pcap"
-    assert duplicate_only_connection.calls[3][1] == (
-        "exports/duplicate-only.pcap",
-        duplicate_cleanup_id,
-    )
-    assert duplicate_only_connection.calls[5][1] == (
-        duplicate_cleanup_id,
-        "exports/duplicate-only.pcap",
-    )
+        assert deleted[-1] == key
+        assert connection.commits == 3
+        _assert_compensation_claim(connection, key, duplicate_only=duplicate_only)
+        owner = PostgresRepository._pcap_cleanup_id("publication:export-1", key)
+        assert connection.calls[-1][1] == (owner, key)
 
     orphan_connection = MatrixConnection(
-        Step("kind='pcap_export_cleanup'"),
-        Step("FOR UPDATE SKIP LOCKED LIMIT %s", [("loser", "exports/loser.pcap")]),
-        Step("VALUES('pcap_export_cleanup'"),
+        Step("WHERE kind='pcap_export_expiry' AND jsonb_typeof(data)='object' ORDER BY"),
+        Step(
+            "FOR UPDATE OF target SKIP LOCKED LIMIT %s",
+            [("export", "loser", "exports/loser.pcap", False)],
+        ),
+        Step("SELECT 'pcap_export_cleanup',%s,%s::jsonb || jsonb_build_object("),
         Step("data->>'published'='false'", rowcount=1),
+        Step("SELECT id,CASE WHEN data->>'state'='HELD'"),
+        _committed_claim(worker=True),
         Step("kind='pcap_export_cleanup' AND id=%s", rowcount=1),
     )
     removed = repository(orphan_connection, deleted).cleanup_pcap_export_orphans(
@@ -722,27 +938,42 @@ def test_postgres_guarded_compensation_and_bounded_orphan_cleanup() -> None:
         "exports/duplicate-only.pcap",
         "exports/loser.pcap",
     ]
-    assert orphan_connection.calls[1][1][1] == 1
-    assert "active.status='RUNNING'" in orphan_connection.calls[0][0]
-    assert "published.status='COMPLETED'" in orphan_connection.calls[0][0]
-    assert "FROM pcap_capture_source_versions AS capture" in orphan_connection.calls[0][0]
-    assert (
-        "capture.object_key=controller_objects.data->>'object_key'" in orphan_connection.calls[0][0]
-    )
-    assert "FROM pcap_capture_source_versions AS capture" in orphan_connection.calls[1][0]
+    _, (selection, limits), (claim, params), _, _, check, ack = orphan_connection.calls
+    assert check[1] == ack[1] and PostgresRepository._CLEANUP_UNREFERENCED in check[0]
+    assert limits[0] == limits[1] == params[2] and limits[2] == 1
+    pending, aged = selection.split("UNION ALL")
+    assert "kind='pcap_export_cleanup'" in pending and "cleanup_attempted_at" in pending
+    assert "FROM controller_objects AS artifact" in aged
+    assert "FROM controller_objects AS artifact" in claim
+    assert "'cleanup_attempted_at',clock_timestamp()" in claim
+    assert "active.status='RUNNING'" in pending
+    assert "lifecycle.data->>'object_key'=controller_objects.data->>'object_key'" in pending
+    assert "lifecycle.status" not in pending
+    assert "capture.object_key=controller_objects.data->>'object_key'" in pending
+    for sql in (pending, aged, claim):
+        assert "FROM pcap_capture_source_versions AS capture" in sql
+    assert PostgresRepository._TAKE_STAGED in claim
+    assert params[-3:] == ("loser", "exports/loser.pcap", "loser")
 
 
-def test_postgres_cleanup_ids_and_acknowledgements_are_bound_to_object_keys() -> None:
+@pytest.mark.parametrize("failure", [None, "claim", "delete", "ack"])
+def test_postgres_cleanup_ids_and_acknowledgements_are_bound_to_object_keys(
+    failure: str | None,
+) -> None:
     stale_key = "exports/export-1/stale-attempt.pcap"
     completed_key = "exports/export-1/completed.pcap"
+    stale_id = PostgresRepository._pcap_cleanup_id("publication:export-1", stale_key)
 
     def fail_stale_delete(object_key: str) -> None:
         assert object_key == stale_key
         raise RuntimeError("forced stale-attempt cleanup outage")
 
     stale_connection = MatrixConnection(
-        Step("kind='pcap_export_cleanup'", [("export-1", stale_key)]),
+        Step("WHERE kind='pcap_export_expiry' AND jsonb_typeof(data)='object' ORDER BY"),
+        Step("kind='pcap_export_cleanup'", [("pcap_export_cleanup", stale_id, stale_key, False)]),
         Step("SET data=jsonb_set", rowcount=1),
+        Step("SELECT id,CASE WHEN data->>'state'='HELD'"),
+        _committed_claim(worker=True),
     )
     stale_repository = PostgresRepository(
         "postgresql://matrix.invalid/controller",
@@ -764,25 +995,67 @@ def test_postgres_cleanup_ids_and_acknowledgements_are_bound_to_object_keys() ->
         "object_key": completed_key,
     }
     retention_connection = MatrixConnection(
-        Step("ORDER BY completed_at,export_id FOR UPDATE", [("export-1", json.dumps(completed))]),
-        Step("VALUES('pcap_export_cleanup'"),
-        Step("DELETE FROM controller_objects", rowcount=1),
-        Step("DELETE FROM pcap_export_jobs", rowcount=1),
-        Step("kind='pcap_export_cleanup' AND id=%s", rowcount=1),
+        Step(
+            "ORDER BY completed_at,export_id FOR UPDATE",
+            [("export-1", "analysis-1", "COMPLETED", completed)],
+        ),
+        Step("kind='export' AND id=ANY(%s) ORDER BY id FOR UPDATE", [("export-1", completed)]),
+        Step("FROM pcap_offset_index_jobs WHERE object_key=ANY(%s)"),
+        Step("(data->>'object_key'=ANY(%s) OR id=ANY(%s)) ORDER BY id FOR UPDATE"),
+        Step("VALUES('pcap_export_cleanup',%s,%s::jsonb) ON CONFLICT(kind,id) DO NOTHING"),
+        Step("DELETE FROM controller_objects WHERE kind='export' AND id=ANY(%s)", rowcount=1),
+        Step("DELETE FROM pcap_export_jobs WHERE export_id=ANY(%s)", rowcount=1),
+        Step("data->>'object_key'=%s AND data->>'state'='READY'", rowcount=int(failure != "claim")),
     )
+    if failure != "claim":
+        retention_connection.steps.append(_committed_claim())
+    if failure not in ("claim", "delete"):
+        retention_connection.steps.append(
+            Step(
+                "data->>'object_key'=%s AND data->>'state'='DELETING'",
+                error=RuntimeError("ack outage") if failure == "ack" else None,
+            )
+        )
     deleted: list[str] = []
-    assert repository(retention_connection, deleted).retain_pcap_export_jobs(
+    repo = repository(retention_connection, deleted)
+
+    def record_delete(key: str) -> None:
+        assert retention_connection.info.transaction_status == TS.IDLE
+        assert retention_connection.commits == 2
+        deleted.append(key)
+        if failure == "delete":
+            raise RuntimeError("delete outage")
+
+    repo.blob_store = cast(MinioBlobStore, SimpleNamespace(delete=record_delete))
+    assert repo.retain_pcap_export_jobs(
         now=datetime(2026, 8, 24, tzinfo=UTC),
         max_age_seconds=60,
         max_count=10,
         max_artifact_bytes=100,
     ) == ["export-1"]
 
-    insert_params = retention_connection.calls[1][1]
-    acknowledge_params = retention_connection.calls[4][1]
+    insert_params = retention_connection.calls[4][1]
+    claim_sql, claim_params = retention_connection.calls[7]
+    assert insert_params[0] == repo._pcap_cleanup_id("retention:export-1", completed_key)
+    assert json.loads(insert_params[1])["state"] == "READY"
+    assert "kind='pcap_export_cleanup' AND id=%s" in claim_sql
+    assert repo._CLEANUP_UNREFERENCED in claim_sql
+    assert claim_params == (insert_params[0], completed_key)
     assert insert_params[0] != "export-1"
     assert stale_key not in str(insert_params)
     assert completed_key in str(insert_params)
+    assert not retention_connection.steps
+    assert retention_connection.commits == (3 if failure is None else 2)
+    assert retention_connection.rollbacks == int(failure == "ack")
+    if failure in ("claim", "delete"):
+        assert len(retention_connection.calls) == (8 if failure == "claim" else 9)
+        assert not retention_connection.calls[-1][0].startswith("DELETE")
+        assert deleted == ([] if failure == "claim" else [completed_key])
+        return
+    check_sql, check_params = retention_connection.calls[8]
+    assert repo._CLEANUP_UNREFERENCED in check_sql and check_params == claim_params
+    ack_sql, acknowledge_params = retention_connection.calls[9]
+    assert "kind='pcap_export_cleanup' AND id=%s" in ack_sql
     assert acknowledge_params == (insert_params[0], completed_key)
     assert deleted == [completed_key]
 
@@ -810,7 +1083,9 @@ def test_postgres_publication_persists_cleanup_intent_before_upload_and_retries_
             *,
             size_hint: int,
             content_type: str,
+            defer_cleanup: bool,
         ) -> Any:
+            assert defer_cleanup
             assert size_hint == 3
             assert content_type == "application/vnd.tcpdump.pcap"
             self.object_key = key
@@ -823,10 +1098,13 @@ def test_postgres_publication_persists_cleanup_intent_before_upload_and_retries_
             raise RuntimeError("forced publication cleanup outage")
 
     connection = OrderedConnection(
+        Step("FROM pcap_export_jobs WHERE export_id=%s FOR UPDATE"),
         Step("kind='export' AND id=%s FOR UPDATE"),
         Step("VALUES('pcap_export_cleanup'"),
+        Step("FROM pcap_export_jobs WHERE export_id=%s FOR UPDATE"),
         Step("kind='job' AND id=%s FOR UPDATE", error=RuntimeError("forced publication outage")),
         Step("SET data=jsonb_set", rowcount=1),
+        _committed_claim(),
     )
     blob_store = FailingBlobStore()
     publication_repository = PostgresRepository(
@@ -841,9 +1119,10 @@ def test_postgres_publication_persists_cleanup_intent_before_upload_and_retries_
             size_hint=3,
         )
 
-    cleanup_params = connection.calls[1][1]
+    cleanup_params = connection.calls[2][1]
     cleanup_id, cleanup_payload = cleanup_params
-    assert events[:3] == ["sql:other", "sql:cleanup", "upload"]
+    assert events[:4] == ["sql:other", "sql:other", "sql:cleanup", "upload"]
+    assert events[-1] == "delete-failed" and not connection.steps
     assert blob_store.object_key in str(cleanup_payload)
     decoded_cleanup = json.loads(str(cleanup_payload))
     assert decoded_cleanup["export_id"] == "export-1"
@@ -855,8 +1134,14 @@ def test_postgres_publication_persists_cleanup_intent_before_upload_and_retries_
     )
 
     retry_connection = MatrixConnection(
-        Step("kind='pcap_export_cleanup'", [(cleanup_id, blob_store.object_key)]),
+        Step("WHERE kind='pcap_export_expiry' AND jsonb_typeof(data)='object' ORDER BY"),
+        Step(
+            "kind='pcap_export_cleanup'",
+            [("pcap_export_cleanup", cleanup_id, blob_store.object_key, False)],
+        ),
         Step("SET data=jsonb_set", rowcount=1),
+        Step("SELECT id,CASE WHEN data->>'state'='HELD'"),
+        _committed_claim(worker=True),
         Step("kind='pcap_export_cleanup' AND id=%s", rowcount=1),
     )
     retried: list[str] = []
@@ -865,7 +1150,10 @@ def test_postgres_publication_persists_cleanup_intent_before_upload_and_retries_
     )
     assert removed == [blob_store.object_key]
     assert retried == [blob_store.object_key]
-    assert retry_connection.calls[2][1] == (cleanup_id, blob_store.object_key)
+    claim = retry_connection.calls[2][1][0]
+    assert claim and "data->>'cleanup_claim'=%s" in retry_connection.calls[5][0]
+    assert retry_connection.calls[4][1] == retry_connection.calls[5][1]
+    assert retry_connection.calls[5][1] == (cleanup_id, blob_store.object_key, claim)
 
 
 def test_postgres_cleanup_claim_blocks_late_artifact_publication() -> None:
@@ -882,14 +1170,23 @@ def test_postgres_cleanup_claim_blocks_late_artifact_publication() -> None:
             deleted.append(key)
 
     connection = MatrixConnection(
+        Step("FROM pcap_export_jobs WHERE export_id=%s FOR UPDATE"),
         Step("kind='export' AND id=%s FOR UPDATE"),
         Step("VALUES('pcap_export_cleanup'"),
+        Step("FROM pcap_export_jobs WHERE export_id=%s FOR UPDATE"),
         Step("kind='job' AND id=%s FOR UPDATE", [(1,)]),
         Step("kind='export' AND id=%s FOR UPDATE"),
         Step("VALUES('export'"),
         Step("INSERT INTO audit_events"),
         Step("SET data=jsonb_set", rowcount=0),
         Step("SET data=jsonb_set", rowcount=0),
+        Step(
+            "(controller_objects.data - 'cleanup_claim' - 'cleanup_attempted_at')=%s::jsonb",
+            rowcount=1,
+        ),
+        Step("DELETE FROM controller_objects WHERE kind='pcap_export_expiry' AND id=%s"),
+        Step("AND data @> %s::jsonb", rowcount=1),
+        _committed_claim(),
         Step("kind='pcap_export_cleanup' AND id=%s", rowcount=1),
     )
     repo = PostgresRepository(
@@ -912,6 +1209,19 @@ def test_postgres_cleanup_claim_blocks_late_artifact_publication() -> None:
         )
 
     assert len(deleted) == 1
+    owner, original = connection.calls[9][1]
+    intent = json.loads(original)
+    retry_owner, ready, prior, expired = connection.calls[10][1]
+    assert (retry_owner, prior) == (owner, original) == connection.calls[2][1]
+    assert json.loads(expired) == dict(intent, state="DELETING", expired_upload=True)
+    assert json.loads(ready) == dict(intent, state="READY")
+    assert connection.calls[11][1] == (owner, intent["object_key"], "export-1")
+    assert connection.calls[12][1] == (owner, ready)
+    assert repo._CLEANUP_UNREFERENCED in connection.calls[12][0]
+    assert repo._CLEANUP_UNREFERENCED in connection.calls[13][0]
+    assert connection.calls[13][1] == connection.calls[14][1]
+    assert "data->>'state'='DELETING'" in connection.calls[14][0]
+    assert "NOT (data ? 'cleanup_claim')" in connection.calls[14][0]
 
 
 def test_postgres_retry_reconciles_crashed_unpublished_attempt_before_upload() -> None:
@@ -938,11 +1248,14 @@ def test_postgres_retry_reconciles_crashed_unpublished_attempt_before_upload() -
         def delete(self, _key: str) -> None:
             raise AssertionError("retry must leave prior object to durable cleanup")
 
+    running = [("RUNNING", "analysis-1", 2, "new-token", None)]
     connection = MatrixConnection(
+        Step("FROM pcap_export_jobs WHERE export_id=%s FOR UPDATE", running),
         Step("kind='export' AND id=%s FOR UPDATE", [(json.dumps(old),)]),
-        Step("VALUES('pcap_export_cleanup'"),
+        Step("AND controller_objects.data->>'state'='STAGED'"),
         Step("kind='export' AND id=%s", rowcount=1),
         Step("VALUES('pcap_export_cleanup'"),
+        Step("FROM pcap_export_jobs WHERE export_id=%s FOR UPDATE", running),
         Step("kind='job' AND id=%s FOR UPDATE", [(1,)]),
         Step("kind='export' AND id=%s FOR UPDATE"),
         Step("VALUES('export'"),
@@ -969,8 +1282,9 @@ def test_postgres_retry_reconciles_crashed_unpublished_attempt_before_upload() -
 
     assert stored is not None and stored["attempt"] == 2
     assert events == ["upload"]
-    old_cleanup_params = connection.calls[1][1]
-    new_cleanup_params = connection.calls[3][1]
+    assert "FROM pcap_export_jobs WHERE data->>'object_key'=%s" in connection.calls[2][0]
+    old_cleanup_params = connection.calls[2][1]
+    new_cleanup_params = connection.calls[4][1]
     assert old_cleanup_params[0] != new_cleanup_params[0]
     assert old_key in str(old_cleanup_params[1])
 
@@ -988,7 +1302,10 @@ def test_postgres_delete_uses_admission_export_then_source_lock_order() -> None:
     assert all("kind='job'" not in query for query, _params in connection.calls)
 
 
-def test_postgres_retention_applies_age_count_bytes_and_deletes_artifacts() -> None:
+@pytest.mark.parametrize("failed_copy", [False, True])
+def test_postgres_retention_applies_age_count_bytes_and_deletes_artifacts(
+    caplog: pytest.LogCaptureFixture, failed_copy: bool
+) -> None:
     now = datetime(2026, 8, 24, tzinfo=UTC)
     jobs = [
         {
@@ -1013,17 +1330,47 @@ def test_postgres_retention_applies_age_count_bytes_and_deletes_artifacts() -> N
             "object_key": "exports/new.pcap",
         },
     ]
+    timestamp = (now - timedelta(days=3)).isoformat()
+    protected = [
+        dict(jobs[0], id=name, object_key=f"exports/{name}.pcap", completed_at=timestamp)
+        for name in ("changed", "held", "mismatch", "occupied", "shared")
+    ]
+    changed = PostgresRepository._pcap_cleanup_id("retention:changed", "exports/changed.pcap")
+    held = PostgresRepository._pcap_cleanup_id("retention:held", "exports/held.pcap")
+    occupied = PostgresRepository._pcap_cleanup_id("publication:occupied", "exports/occupied.pcap")
+    reservations = [(occupied, None), (changed, "exports/other.pcap"), (held, "exports/held.pcap")]
+    insert = "VALUES('pcap_export_cleanup',%s,%s::jsonb) ON CONFLICT(kind,id) DO NOTHING"
+    promote = "data->>'state'='STAGED' AND data->'export_id'=to_jsonb(%s::text)"
+    if failed_copy:
+        jobs[1].update(status="FAILED", published=False, attempt=1, lease_token=None)
+        owner = PostgresRepository._pcap_cleanup_id("publication:middle", "exports/middle.pcap")
+        reservations.append((owner, "exports/middle.pcap"))
+    terminal = protected + jobs
+    artifacts = {item["id"]: dict(item) for item in terminal[:-1]}
+    artifacts["mismatch"]["object_key"] = "exports/different.pcap"
+    if failed_copy:
+        artifacts["middle"]["lease_token"] = "attempt-1"
     connection = MatrixConnection(
         Step(
             "ORDER BY completed_at,export_id FOR UPDATE",
-            [(item["id"], json.dumps(item)) for item in jobs],
+            [(item["id"], item["job_id"], item["status"], item) for item in terminal],
         ),
-        Step("VALUES('pcap_export_cleanup'"),
-        Step("VALUES('pcap_export_cleanup'"),
-        Step("DELETE FROM controller_objects", rowcount=2),
-        Step("DELETE FROM pcap_export_jobs", rowcount=2),
-        Step("kind='pcap_export_cleanup' AND id=%s", rowcount=1),
-        Step("kind='pcap_export_cleanup' AND id=%s", rowcount=1),
+        Step("kind='export' AND id=ANY(%s) ORDER BY id FOR UPDATE", sorted(artifacts.items())),
+        Step("FROM pcap_offset_index_jobs WHERE object_key=ANY(%s)", [("exports/shared.pcap",)]),
+        Step(
+            "(data->>'object_key'=ANY(%s) OR id=ANY(%s)) ORDER BY id FOR UPDATE",
+            sorted(reservations),
+        ),
+        Step(insert),
+        Step(promote if failed_copy else insert),
+        Step("DELETE FROM controller_objects WHERE kind='export' AND id=ANY(%s)", rowcount=2),
+        Step("DELETE FROM pcap_export_jobs WHERE export_id=ANY(%s)", rowcount=2),
+        Step("data->>'object_key'=%s AND data->>'state'='READY'", rowcount=1),
+        _committed_claim(),
+        Step("data->>'object_key'=%s AND data->>'state'='DELETING'", rowcount=1),
+        Step("data->>'object_key'=%s AND data->>'state'='READY'", rowcount=1),
+        _committed_claim(),
+        Step("data->>'object_key'=%s AND data->>'state'='DELETING'", rowcount=1),
     )
     deleted: list[str] = []
     removed = repository(connection, deleted).retain_pcap_export_jobs(
@@ -1031,6 +1378,15 @@ def test_postgres_retention_applies_age_count_bytes_and_deletes_artifacts() -> N
     )
     assert removed == ["old", "middle"]
     assert deleted == ["exports/old.pcap", "exports/middle.pcap"]
+    assert {changed, held, occupied} <= set(connection.calls[3][1][1])
+    if failed_copy:
+        assert connection.calls[5][1] == (owner, "exports/middle.pcap", "middle", "1", "attempt-1")
+        assert connection.calls[11][1] == connection.calls[13][1] == (owner, "exports/middle.pcap")
+        assert connection.calls[12][1] == connection.calls[13][1]
+    assert connection.calls[6][1] == connection.calls[7][1] == (removed,)
+    assert not connection.steps and connection.commits == 5
+    for item in protected:
+        assert f"retention held for {item['id']}:" in caplog.text
 
 
 def test_postgres_outages_rollback_and_raise_typed_storage_errors() -> None:

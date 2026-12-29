@@ -16,10 +16,12 @@ from psycopg.pq import TransactionStatus as TS
 from test_pcap_posting_index_postgres import (
     _assert_deletion_boundaries,
     _observe_deletion_boundaries,
+    _ScriptedRepository,
     _TransactionState,
     _validate_postgres_sql,
 )
 
+from c2hunter_controller.pcap_export_store import ExportQueueStorageError
 from c2hunter_controller.pcap_offset_index import (
     CaptureSourceVersion,
     IndexAvailability,
@@ -159,17 +161,90 @@ class RecordingConnection(_TransactionState):
 class StatefulUploadCursor(RecordingCursor):
     def execute(self, query: str, params: object = None) -> None:
         with self.connection._statement():
+            _validate_postgres_sql(query, params)
             super().execute(query, params)
+            connection = cast(StatefulUploadConnection, self.connection)
+            values = cast(tuple[Any, ...], params)
             if query.startswith("INSERT INTO pcap_capture_source_versions"):
-                values = cast(tuple[Any, ...], params)
-                cast(StatefulUploadConnection, self.connection).pending_source_version = values[:6]
+                connection.pending_source_version = values[:6]
+            elif "pcap_export_cleanup" in query:
+                self.rowcount = connection.cleanup_statement(query, values)
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        query, params = self.connection.calls[-1]
+        if query.startswith("SELECT data->'parent_job_id'"):
+            assert "NOT EXISTS" in query and "source_id=job.id" in query
+            job = self.connection.job_data
+            if not job or self.connection.source_version_row is not None:
+                return None
+            assert params == (job["id"],)
+            return job.get("parent_job_id"), job["source"].get("packet_bytes_retained")
+        return super().fetchone()
 
 
 class StatefulUploadConnection(RecordingConnection):
     def __init__(self) -> None:
         super().__init__()
         self.pending_source_version: tuple[Any, ...] | None = None
+        self.cleanups: dict[str, dict[str, Any]] = {}
+        self.pending_cleanups: dict[str, dict[str, Any]] | None = None
         self.raise_ambiguous_commit = False
+        self.referenced_key: str | None = None
+
+    def cleanup_statement(self, query: str, values: tuple[Any, ...]) -> int:
+        # Script the transactional intent transitions and reservation vetoes.
+        if query.startswith("SELECT 1") and "data->>'state'='DELETING'" in query:
+            assert self.autocommit and self.pending_cleanups is None
+            assert PostgresRepository._CLEANUP_UNREFERENCED in query
+            assert "NOT (data ? 'cleanup_claim')" in query
+            owner, key = values
+            data = self.cleanups.get(owner, {})
+            return int(
+                data.get("object_key") == key
+                and data.get("state") == "DELETING"
+                and "cleanup_claim" not in data
+            )
+        if self.pending_cleanups is None:
+            self.pending_cleanups = self.cleanups.copy()
+        rows = self.pending_cleanups
+        if query.startswith("INSERT"):
+            owner, raw = values
+            if owner in rows and "DO NOTHING" in query:
+                return 0
+            rows[owner] = json.loads(raw)
+        elif "AND data=%s::jsonb" in query:
+            owner, expected = values[-2:]
+            if rows.get(owner) != json.loads(expected):
+                return 0
+            if query.startswith("UPDATE"):
+                rows[owner] = json.loads(values[0])
+            else:
+                assert PostgresRepository._CLEANUP_UNREFERENCED in query
+                assert "other.data->>'object_key'=controller_objects.data->>'object_key'" in query
+                assert "right(other.id,17)=right(controller_objects.id,17)" in query
+                key = rows[owner]["object_key"]
+                if key == self.referenced_key or any(
+                    other != owner and (row.get("object_key") == key or other[-17:] == owner[-17:])
+                    for other, row in rows.items()
+                ):
+                    return 0
+                if query.startswith("DELETE"):
+                    del rows[owner]
+        else:
+            owner, key = values
+            row = rows.get(owner)
+            if not row or row.get("object_key") != key:
+                return 0
+            if query.startswith("UPDATE") and row["state"] == "READY":
+                rows[owner] = dict(row, state="DELETING")
+            elif query.startswith("DELETE") and row["state"] == "DELETING":
+                assert "NOT (data ? 'cleanup_claim')" in query
+                if "cleanup_claim" in row:
+                    return 0
+                del rows[owner]
+            else:
+                return 0
+        return 1
 
     def cursor(self) -> StatefulUploadCursor:
         return StatefulUploadCursor(self)
@@ -179,6 +254,9 @@ class StatefulUploadConnection(RecordingConnection):
         self.pending_source_version = None
         if pending is not None:
             self.source_version_row = pending
+        if self.pending_cleanups is not None:
+            self.cleanups = self.pending_cleanups
+            self.pending_cleanups = None
         super().commit()
         if pending is not None and self.raise_ambiguous_commit:
             self.raise_ambiguous_commit = False
@@ -186,11 +264,12 @@ class StatefulUploadConnection(RecordingConnection):
 
     def rollback(self) -> None:
         self.pending_source_version = None
+        self.pending_cleanups = None
         super().rollback()
 
 
 def _repository(connection: RecordingConnection) -> PostgresRepository:
-    repository = PostgresRepository(
+    repository = _ScriptedRepository(
         "postgresql://stage9.invalid/controller", cast(MinioBlobStore, SimpleNamespace())
     )
     repository._connection = connection
@@ -496,10 +575,15 @@ def test_postgres_migration_uses_normalized_generation_interface_packet_owner_ta
     assert "REFERENCES pcap_offset_index_generations(build_id) ON DELETE CASCADE" in schema
 
 
+def _missing_legacy_capture(bucket: str, key: str) -> None:
+    assert bucket == "captures" and key == "captures/upload-1.pcap"
+    raise FileNotFoundError(key)
+
+
 def test_postgres_save_capture_verifies_without_lock_and_persists_durable_version() -> None:
     content = b"verified-capture"
     digest = __import__("hashlib").sha256(content).hexdigest()
-    connection = RecordingConnection()
+    connection = StatefulUploadConnection()
     connection.job_data = {
         "id": "upload-1",
         "mode": "PCAP_UPLOAD",
@@ -518,11 +602,24 @@ def test_postgres_save_capture_verifies_without_lock_and_persists_durable_versio
 
     def assert_unlocked(event: str, key: str) -> None:
         assert not repository._lock._is_owned()  # type: ignore[attr-defined]
+        assert connection.info.transaction_status == TS.IDLE
+        assert connection.commits == 1
+        owner = repository._pcap_cleanup_id("capture-upload:upload-1", key)
+        intent = connection.cleanups[owner]
+        assert datetime.fromisoformat(intent["created_at"]).tzinfo == UTC
+        assert intent == {
+            "state": "UPLOADING",
+            "object_key": key,
+            "created_at": intent["created_at"],
+            "capture_id": "upload-1",
+        }
         events.append((event, key))
 
     repository.blob_store = cast(
         MinioBlobStore,
         SimpleNamespace(
+            bucket="captures",
+            client=SimpleNamespace(stat_object=_missing_legacy_capture),
             put=lambda key, uploaded: (
                 assert_unlocked("put", key),
                 pytest.fail("wrong upload bytes") if uploaded != content else None,
@@ -551,7 +648,8 @@ def test_postgres_save_capture_verifies_without_lock_and_persists_durable_versio
         len(content),
         digest,
     )
-    assert connection.commits == 1
+    assert connection.commits == 2  # one reservation, one atomic publication
+    assert connection.cleanups == {}
     assert connection.rollbacks == 0
     transaction_sql = [query for query, _params in connection.calls]
     job_lock = next(
@@ -587,21 +685,32 @@ def test_postgres_reads_durable_capture_version_for_stage_binding() -> None:
 def test_postgres_save_capture_persistence_failure_queues_then_deletes_unowned_upload() -> None:
     content = b"unowned-upload"
     digest = __import__("hashlib").sha256(content).hexdigest()
-    connection = RecordingConnection()
+    connection = StatefulUploadConnection()
     connection.job_data = _job(
         SourceIndexBinding("PCAP_UPLOAD", "upload-1", "unused", len(content), digest, "PCAP")
     )
     connection.fail_source_version_upsert = True
     deleted: list[str] = []
     repository = _repository(connection)
+
+    def delete(key: str) -> None:
+        assert not cast(Any, repository._lock)._is_owned()
+        assert connection.info.transaction_status == TS.IDLE
+        owner = repository._pcap_cleanup_id("capture-upload:upload-1", key)
+        assert connection.cleanups[owner]["state"] == "DELETING"
+        assert repository._CLEANUP_UNREFERENCED in connection.calls[-1][0]
+        deleted.append(key)
+
     repository.blob_store = cast(
         MinioBlobStore,
         SimpleNamespace(
+            bucket="captures",
+            client=SimpleNamespace(stat_object=_missing_legacy_capture),
             put=lambda _key, _content: None,
             open=lambda _key: CaptureSource(
                 __import__("io").BytesIO(content), "s3-version:failed-upload"
             ),
-            delete=deleted.append,
+            delete=delete,
         ),
     )
 
@@ -610,6 +719,7 @@ def test_postgres_save_capture_persistence_failure_queues_then_deletes_unowned_u
 
     assert len(deleted) == 1
     assert re.fullmatch(r"captures/upload-1/[0-9a-f]{32}\.pcap", deleted[0])
+    assert connection.cleanups == {}
     sql = "\n".join(query for query, _params in connection.calls)
     assert "VALUES('pcap_export_cleanup'" in sql
     assert "kind='pcap_export_cleanup'" in sql and "DELETE FROM controller_objects" in sql
@@ -619,7 +729,7 @@ def test_postgres_save_capture_persistence_failure_preserves_prior_authoritative
     prior_content = b"prior-winner"
     content = b"replacement-upload"
     digest = __import__("hashlib").sha256(content).hexdigest()
-    connection = RecordingConnection()
+    connection = StatefulUploadConnection()
     binding = SourceIndexBinding(
         "PCAP_UPLOAD", "upload-1", "s3-version:prior", len(content), digest, "PCAP"
     )
@@ -719,7 +829,14 @@ def test_postgres_concurrent_capture_replacements_leave_one_immutable_winner() -
             objects.pop(key, None)
 
     repository.blob_store = cast(
-        MinioBlobStore, SimpleNamespace(put=put, open=open_capture, delete=delete)
+        MinioBlobStore,
+        SimpleNamespace(
+            bucket="captures",
+            client=SimpleNamespace(stat_object=_missing_legacy_capture),
+            put=put,
+            open=open_capture,
+            delete=delete,
+        ),
     )
     executor = ThreadPoolExecutor(max_workers=2)
     try:
@@ -736,6 +853,7 @@ def test_postgres_concurrent_capture_replacements_leave_one_immutable_winner() -
     assert re.fullmatch(r"captures/upload-1/[0-9a-f]{32}\.pcap", winner_key)
     assert objects == {winner_key: content}
     assert len(deleted) == 1 and deleted[0] != winner_key
+    assert connection.cleanups == {}
 
 
 def test_postgres_ambiguous_commit_never_compensates_committed_capture_winner() -> None:
@@ -756,6 +874,8 @@ def test_postgres_ambiguous_commit_never_compensates_committed_capture_winner() 
     repository.blob_store = cast(
         MinioBlobStore,
         SimpleNamespace(
+            bucket="captures",
+            client=SimpleNamespace(stat_object=_missing_legacy_capture),
             put=lambda key, uploaded: objects.__setitem__(key, uploaded),
             open=open_capture,
             delete=lambda key: (deleted.append(key), objects.pop(key, None)),
@@ -769,6 +889,304 @@ def test_postgres_ambiguous_commit_never_compensates_committed_capture_winner() 
     winner_key = str(connection.source_version_row[2])
     assert objects == {winner_key: content}
     assert deleted == []
+    assert connection.cleanups == {}
+    assert all(
+        "AND id=%s" in query
+        for query, _ in connection.calls
+        if query.startswith("DELETE FROM controller_objects")
+    )
+
+
+def test_postgres_capture_unconfirmed_put_defers_to_worker() -> None:
+    connection = StatefulUploadConnection()
+    repository = _repository(connection)
+    uploaded: list[str] = []
+    deleted: list[str] = []
+    failure = OSError("lost PUT reply")
+
+    def put(key: str, content: bytes) -> None:
+        uploaded.append(key)
+        raise failure
+
+    repository.blob_store = cast(MinioBlobStore, SimpleNamespace(put=put, delete=deleted.append))
+    with pytest.raises(ArtifactStorageError, match="upload verification failed") as raised:
+        repository.save_job_capture("upload-1", b"capture")
+    assert raised.value.__cause__ is failure
+    assert deleted == []
+    (key,) = uploaded
+    owner = repository._pcap_cleanup_id("capture-upload:upload-1", key)
+    row = connection.cleanups[owner]
+    assert row["state"] == "READY" and row["expired_upload"] is True
+    assert row["capture_id"] == "upload-1" and row["object_key"] == key
+    assert "export_id" not in row
+
+
+def test_postgres_capture_reserved_id_blocks_put(monkeypatch: pytest.MonkeyPatch) -> None:
+    connection = StatefulUploadConnection()
+    repository = _repository(connection)
+    key = repository._capture_generation_key("upload-1")
+    monkeypatch.setattr(repository, "_capture_generation_key", lambda job_id: key)
+    owner = repository._pcap_cleanup_id("capture-upload:upload-1", key)
+    connection.cleanups[owner] = {"state": "HELD"}
+    repository.blob_store = cast(
+        MinioBlobStore, SimpleNamespace(put=lambda *_: pytest.fail("reserved key overwritten"))
+    )
+    with pytest.raises(ArtifactStorageError, match="capture cleanup intent unavailable"):
+        repository.save_job_capture("upload-1", b"capture")
+    assert connection.cleanups == {owner: {"state": "HELD"}}
+    assert connection.commits == 0 and connection.rollbacks == 1
+
+
+@pytest.mark.parametrize("worker_claim", [False, True])
+def test_postgres_capture_rejected_publication_leaves_retry_or_worker_claim(
+    worker_claim: bool,
+) -> None:
+    connection = StatefulUploadConnection()
+    repository = _repository(connection)
+    deleted: list[str] = []
+
+    def delete(key: str) -> None:
+        deleted.append(key)
+        if not worker_claim:
+            raise OSError("delete unavailable")
+        owner = repository._pcap_cleanup_id("capture-upload:upload-1", key)
+        connection.cleanups[owner]["cleanup_claim"] = "worker"
+
+    repository.blob_store = cast(
+        MinioBlobStore,
+        SimpleNamespace(
+            put=lambda *_: None,
+            open=lambda key: CaptureSource(__import__("io").BytesIO(b"capture"), "version:new"),
+            delete=delete,
+        ),
+    )
+    assert repository.publish_job_capture({"id": "upload-1"}, b"capture") is None
+    (key,) = deleted
+    owner = repository._pcap_cleanup_id("capture-upload:upload-1", key)
+    row = connection.cleanups[owner]
+    assert row["state"] == "DELETING" and row["object_key"] == key
+    assert row.get("cleanup_claim") == ("worker" if worker_claim else None)
+    assert connection.source_version_row is None
+
+
+@pytest.mark.parametrize("change", ["missing", "expired", "different-upload"])
+def test_postgres_capture_lost_reservation_neither_publishes_nor_reclaims(change: str) -> None:
+    connection = StatefulUploadConnection()
+    repository = _repository(connection)
+    content = b"capture"
+    digest = __import__("hashlib").sha256(content).hexdigest()
+    connection.job_data = _job(
+        SourceIndexBinding("PCAP_UPLOAD", "upload-1", "unused", len(content), digest, "PCAP")
+    )
+    deleted: list[str] = []
+    handed_off: dict[str, dict[str, Any]] = {}
+
+    def put(key: str, uploaded: bytes) -> None:
+        owner = repository._pcap_cleanup_id("capture-upload:upload-1", key)
+        original = connection.cleanups.pop(owner)
+        if change == "expired":
+            handed_off[owner] = dict(original, state="DELETING", cleanup_claim="worker")
+        elif change == "different-upload":
+            handed_off[owner] = dict(original, created_at="2025-01-01T00:00:00+00:00")
+        connection.cleanups.update(handed_off)
+
+    repository.blob_store = cast(
+        MinioBlobStore,
+        SimpleNamespace(
+            bucket="captures",
+            client=SimpleNamespace(stat_object=_missing_legacy_capture),
+            put=put,
+            open=lambda key: CaptureSource(__import__("io").BytesIO(content), "version:new"),
+            delete=deleted.append,
+        ),
+    )
+    with pytest.raises(ArtifactStorageError, match="capture version persistence failed"):
+        repository.save_job_capture("upload-1", content)
+    assert connection.source_version_row is None
+    assert connection.cleanups == handed_off and deleted == []
+
+
+@pytest.mark.parametrize("case", ["legacy", "held", "missing-key", "wrong-scope"])
+def test_postgres_capture_replacement_requires_exclusive_prior_key(case: str) -> None:
+    connection = StatefulUploadConnection()
+    repository = _repository(connection)
+    content = b"replacement"
+    digest = __import__("hashlib").sha256(content).hexdigest()
+    binding = SourceIndexBinding("PCAP_UPLOAD", "upload-1", "prior", len(content), digest, "PCAP")
+    connection.job_data = _job(binding)
+    key = "captures/other-job/old.pcap" if case == "wrong-scope" else "captures/upload-1.pcap"
+    prior = _source_version_row(binding, object_key=key)
+    connection.source_version_row = prior
+    owner = repository._pcap_cleanup_id("capture-replacement:upload-1", key)
+    if case in {"held", "missing-key"}:
+        connection.cleanups[owner] = {"state": "HELD"}
+        if case == "held":
+            connection.cleanups[owner]["object_key"] = key
+    original = connection.cleanups.copy()
+    objects = {key: b"prior"}
+    repository.blob_store = cast(
+        MinioBlobStore,
+        SimpleNamespace(
+            put=objects.__setitem__,
+            open=lambda k: CaptureSource(__import__("io").BytesIO(objects[k]), "version:new"),
+            delete=objects.pop,
+        ),
+    )
+    if case == "legacy":
+        repository.save_job_capture("upload-1", content)
+        assert connection.source_version_row is not None
+        assert objects == {connection.source_version_row[2]: content}
+        assert key not in objects
+    else:
+        with pytest.raises(ArtifactStorageError, match="capture version persistence failed"):
+            repository.save_job_capture("upload-1", content)
+        assert connection.source_version_row == prior
+        assert objects == {key: b"prior"}
+    assert connection.cleanups == original
+
+
+@pytest.mark.parametrize(
+    "case", ["retained", "absent", "inherited", "now-inherited", "pending", "ambiguous"]
+)
+def test_postgres_capture_replacement_without_version_uses_only_owned_legacy_bytes(
+    case: str,
+) -> None:
+    connection = StatefulUploadConnection()
+    repository = _repository(connection)
+    content = b"retained capture"
+    digest = __import__("hashlib").sha256(content).hexdigest()
+    job = _job(
+        SourceIndexBinding("PCAP_UPLOAD", "upload-1", "unused", len(content), digest, "PCAP")
+    )
+    connection.job_data = dict(job, status="COMPLETED")
+    if case == "inherited":
+        connection.job_data["parent_job_id"] = "parent"
+    elif case == "pending":
+        connection.job_data.update(
+            status="CREATED", processing={"phase": "UPLOAD_PENDING"}, source={}
+        )
+    legacy = "captures/upload-1.pcap"
+    owner = repository._pcap_cleanup_id("capture-replacement:upload-1", legacy)
+    objects = {} if case == "absent" else {legacy: content}
+    observed: list[str] = []
+    deleted: list[str] = []
+
+    def stat(bucket: str, key: str) -> object:
+        assert bucket == "captures" and key == legacy
+        assert not cast(Any, repository._lock)._is_owned()
+        assert connection.info.transaction_status == TS.IDLE
+        observed.append(key)
+        if case == "now-inherited":
+            assert connection.job_data is not None
+            connection.job_data["parent_job_id"] = "parent"
+        return SimpleNamespace(size=len(objects[key]))
+
+    def delete(key: str) -> None:
+        assert not cast(Any, repository._lock)._is_owned()
+        assert connection.info.transaction_status == TS.IDLE
+        assert connection.source_version_row is not None
+        assert connection.source_version_row[2] != key
+        assert connection.cleanups[owner]["state"] == "DELETING"
+        assert repository._CLEANUP_UNREFERENCED in connection.calls[-1][0]
+        deleted.append(key)
+        objects.pop(key)
+
+    repository.blob_store = cast(
+        MinioBlobStore,
+        SimpleNamespace(
+            bucket="captures",
+            client=SimpleNamespace(stat_object=stat),
+            put=objects.__setitem__,
+            open=lambda k: CaptureSource(__import__("io").BytesIO(objects[k]), "version:new"),
+            delete=delete,
+        ),
+    )
+    if case == "pending":
+        assert repository.publish_job_capture(job, content) == job
+    elif case == "ambiguous":
+        connection.raise_ambiguous_commit = True
+        with pytest.raises(ArtifactStorageError, match="capture version persistence failed"):
+            repository.save_job_capture("upload-1", content)
+    else:
+        repository.save_job_capture("upload-1", content)
+
+    assert connection.source_version_row is not None
+    winner = connection.source_version_row[2]
+    assert re.fullmatch(r"captures/upload-1/[0-9a-f]{32}\.pcap", winner)
+    assert objects[winner] == content
+    assert deleted == ([legacy] if case == "retained" else [])
+    assert (legacy in objects) == (case in {"inherited", "now-inherited", "pending", "ambiguous"})
+    if case == "ambiguous":
+        assert set(connection.cleanups) == {owner}
+        assert connection.cleanups[owner]["state"] == "READY"
+        assert connection.cleanups[owner]["object_key"] == legacy
+    else:
+        assert connection.cleanups == {}
+    assert observed == ([] if case in {"inherited", "pending"} else [legacy])
+
+
+@pytest.mark.parametrize(
+    "case", ["held", "missing-key", "changed-key", "shared", "stat-error", "new-owner"]
+)
+def test_postgres_unversioned_capture_conflict_preserves_legacy_owner(
+    case: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    connection = StatefulUploadConnection()
+    repository = _repository(connection)
+    content = b"retained capture"
+    digest = __import__("hashlib").sha256(content).hexdigest()
+    connection.job_data = _job(
+        SourceIndexBinding("PCAP_UPLOAD", "upload-1", "unused", len(content), digest, "PCAP")
+    )
+    legacy = "captures/upload-1.pcap"
+    objects = {legacy: content}
+    if case == "new-owner":
+        connection.job_data["parent_job_id"] = "parent"
+    elif case == "shared":
+        connection.referenced_key = legacy
+    elif case != "stat-error":
+        owner = repository._pcap_cleanup_id("job-delete:upload-1:capture", legacy)
+        connection.cleanups[owner] = {"state": "HELD"}
+        if case != "missing-key":
+            connection.cleanups[owner]["object_key"] = legacy if case == "held" else "other"
+    original = {owner: row.copy() for owner, row in connection.cleanups.items()}
+
+    def put(key: str, uploaded: bytes) -> None:
+        objects[key] = uploaded
+        if case == "new-owner":
+            assert connection.job_data is not None
+            del connection.job_data["parent_job_id"]
+
+    def stat(bucket: str, key: str) -> object:
+        assert bucket == "captures" and key == legacy
+        if case == "stat-error":
+            raise OSError("legacy check unavailable")
+        return SimpleNamespace(size=len(objects[key]))
+
+    repository.blob_store = cast(
+        MinioBlobStore,
+        SimpleNamespace(
+            bucket="captures",
+            client=SimpleNamespace(stat_object=stat),
+            put=put,
+            open=lambda k: CaptureSource(__import__("io").BytesIO(objects[k]), "version:new"),
+            delete=objects.pop,
+        ),
+    )
+    with pytest.raises(ArtifactStorageError, match="capture version persistence failed") as raised:
+        repository.save_job_capture("upload-1", content)
+    assert connection.source_version_row is None
+    assert objects == {legacy: content}
+    assert connection.cleanups == original
+    assert any(
+        "PCAP cleanup held" in message and "upload-1" in message for message in caplog.messages
+    )
+    if case == "stat-error":
+        assert isinstance(raised.value.__cause__, OSError)
+    else:
+        assert connection.rollbacks == 1
+        upsert = any("INSERT INTO pcap_capture_source_versions" in q for q, _ in connection.calls)
+        assert upsert == (case != "new-owner")
 
 
 def test_postgres_staging_sql_is_parameterized_and_normalized() -> None:
@@ -1576,6 +1994,24 @@ def test_postgres_live_publication_locks_and_completes_exact_attempt_atomically(
         if "SET data=data || %s::jsonb" in query
     )
     assert connection.commits == 1 and connection.rollbacks == 0
+
+
+@pytest.mark.parametrize("mode", ["LIVE", "PCAP_UPLOAD"])
+def test_job_deletion_refuses_source_key_from_another_namespace(mode: str) -> None:
+    connection = RecordingConnection()
+    connection.job_data = {"id": "upload-1", "mode": mode, "status": "COMPLETED"}
+    if mode == "LIVE":
+        connection.sensor_pcaps = [("segment-1", "captures/elsewhere.pcap")]
+    else:
+        connection.source_version_row = _source_version_row(
+            _binding(), object_key="captures/other-job/generation.pcap"
+        )
+    deleted: list[str] = []
+    repository = _repository(connection)
+    repository.blob_store = cast(MinioBlobStore, SimpleNamespace(delete=deleted.append))
+    with pytest.raises(ExportQueueStorageError):
+        repository.delete_job("upload-1")
+    assert not deleted and not connection.commits and connection.rollbacks == 1
 
 
 def test_postgres_live_job_deletion_queues_only_exact_sensor_objects() -> None:

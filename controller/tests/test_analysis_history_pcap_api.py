@@ -460,6 +460,26 @@ def test_analysis_history_can_update_metadata_and_delete_terminal_job() -> None:
     assert client.get(f"/api/v1/pcap-exports/{export['id']}").status_code == 404
 
 
+def test_delete_with_conflicting_pcap_ownership_reports_storage_error(monkeypatch: Any) -> None:
+    repository = MemoryRepository()
+    client = api(repository)
+    job = client.post(
+        "/api/v1/analysis-jobs",
+        json=payload(flows=synthetic_flows(), key="conflicting-ownership"),
+    ).json()
+
+    def refuse(job_id: str) -> bool:
+        assert job_id == job["id"]
+        raise ExportQueueStorageError("private key details")
+
+    monkeypatch.setattr(repository, "delete_job", refuse)
+    response = client.delete(f"/api/v1/analysis-jobs/{job['id']}")
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "PCAP_EXPORT_STORAGE_ERROR"
+    assert "private key details" not in response.text
+    assert repository.get_job_summary(job["id"]) is not None
+
+
 def test_hybrid_queued_export_blocks_parent_delete_until_cancelled() -> None:
     repository = MemoryRepository()
     client = api(repository)

@@ -1608,6 +1608,19 @@ class SQLiteRepository(
                 )
             return cursor.rowcount > 0
 
+    def _check_export_insert_locked(self, export: dict[str, Any]) -> None:
+        # A late producer cannot refill a slot freed by lease recovery. Direct
+        # saves without a lifecycle still follow the immutable insert contract.
+        export_id = export["id"]
+        job = self.get_pcap_export_job(export_id)
+        if job is not None and not self._owns_export_stage(job, export):
+            raise ArtifactAlreadyExistsError(f"export lifecycle already owns: {export_id}")
+        existing = self.connection.execute(
+            "SELECT 1 FROM objects WHERE kind='export' AND id=?", (export_id,)
+        ).fetchone()
+        if existing is not None:
+            raise ArtifactAlreadyExistsError(f"export already exists: {export_id}")
+
     def save_export(self, export: dict[str, Any], content: bytes) -> dict[str, Any] | None:
         return self.save_export_stream(export, iter((content,)), size_hint=len(content))
 
@@ -1626,13 +1639,7 @@ class SQLiteRepository(
                 if parent is None:
                     self.connection.commit()
                     return None
-                if (
-                    self.connection.execute(
-                        "SELECT 1 FROM objects WHERE kind='export' AND id=?", (export["id"],)
-                    ).fetchone()
-                    is not None
-                ):
-                    raise ArtifactAlreadyExistsError(f"export already exists: {export['id']}")
+                self._check_export_insert_locked(export)
                 self.connection.execute(
                     "INSERT INTO objects(kind,id,data) VALUES('export',?,?)",
                     (export["id"], self._serialize(export)),
