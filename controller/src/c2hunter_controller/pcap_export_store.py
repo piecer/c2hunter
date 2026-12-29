@@ -362,6 +362,13 @@ class RepositoryQueueStore:
         )
         return updated and artifact_accepted
 
+    def _requeue_locked(self, job: dict[str, Any], due: datetime) -> None:
+        # SQLite reuses the export ID for the next blob. Retire only this
+        # attempt's hidden stage before the transaction forgets its lease.
+        if self._memory() is None:
+            self.repository._retire_interrupted_export_locked(job)
+        job.update(status="QUEUED", next_attempt_at=self._iso(due))
+
     def retry_or_fail(
         self,
         export_id: str,
@@ -383,12 +390,8 @@ class RepositoryQueueStore:
                     completed_at=self._iso(now),
                 )
             elif transient and attempt < int(job.get("max_attempts", 3)):
-                job.update(
-                    status="QUEUED",
-                    next_attempt_at=self._iso(
-                        now + timedelta(seconds=retry_base_seconds * (2 ** (attempt - 1)))
-                    ),
-                )
+                delay = timedelta(seconds=retry_base_seconds * (2 ** (attempt - 1)))
+                self._requeue_locked(job, now + delay)
             else:
                 job.update(
                     status="FAILED",
@@ -472,7 +475,7 @@ class RepositoryQueueStore:
                             error="PCAP export retry attempts were exhausted",
                         )
                     else:
-                        job.update(status="QUEUED", next_attempt_at=self._iso(now))
+                        self._requeue_locked(job, now)
                     job.update(lease_token=None, lease_expires_at=None, updated_at=self._iso(now))
                     self._save_locked(job)
                     recovered += 1

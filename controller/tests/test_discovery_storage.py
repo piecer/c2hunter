@@ -620,6 +620,13 @@ class _PG(ScriptedConnection):
             return [(self.review if len(self.review) <= args[0] else None,)], 1
         if "VALUES('pcap_export_cleanup'" in sql:
             return [], 1
+        if sql.startswith("UPDATE controller_objects SET data=jsonb_set"):
+            assert self.autocommit and args[1] == f"captures/{JOB}.pcap"
+            return [], 1
+        if sql.startswith("SELECT 1 FROM controller_objects WHERE kind='pcap_export_cleanup'"):
+            assert self.autocommit and args[1] == f"captures/{JOB}.pcap"
+            assert "data->>'state'='DELETING'" in sql and "NOT (data ? 'cleanup_claim')" in sql
+            return [(1,)], 1
         if sql.startswith("INSERT INTO controller_objects"):
             assert args[:2] == (KIND, JOB) and self.review is None
             self.review = json.dumps(json.loads(args[2]))
@@ -1246,7 +1253,10 @@ def test_invalid_memory_slot_is_not_free(invalid: Any) -> None:
 
 def test_postgres_postcommit_ack_cannot_finish_new_caller_transaction() -> None:
     db = _PG()
-    db.metadata = json.dumps(dict(json.loads(db.metadata), mode="PCAP_UPLOAD"))
+    # Exercise ACK with a retained legacy upload, not an unfulfilled request.
+    db.metadata = json.dumps(
+        dict(json.loads(db.metadata), mode="PCAP_UPLOAD", source={"packet_bytes_retained": True})
+    )
     repo: Any = _runtime_repository(db)
     first = store.read_review(repo, JOB)
     store.publish_review(repo, JOB, binding=first.binding, payload=PAYLOAD)
@@ -1260,6 +1270,7 @@ def test_postgres_postcommit_ack_cannot_finish_new_caller_transaction() -> None:
     repo.blob_store = LocalBlobs()
     assert repo.delete_job(JOB)
     assert called and db.review is None
+    assert called == [f"captures/{JOB}.pcap"]
     assert db.info.transaction_status == TS.INTRANS
     assert db.calls[-1][0] == "SELECT 'caller'"
     assert db.commits == 3 and db.rollbacks == 0

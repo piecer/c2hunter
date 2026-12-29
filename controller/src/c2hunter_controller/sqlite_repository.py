@@ -50,12 +50,12 @@ from .pcap_offset_index_queue import (
 _T = TypeVar("_T")
 
 
-def _is_published_export(
+def _is_retained_export(
     lifecycle_job: dict[str, Any] | None, attempt: int, artifact: dict[str, Any]
 ) -> bool:
     return bool(
         lifecycle_job is not None
-        and lifecycle_job.get("status") == "COMPLETED"
+        and lifecycle_job.get("status") in {"COMPLETED", "FAILED"}
         and int(lifecycle_job.get("attempt", 0)) == attempt
         and isinstance(artifact.get("sha256"), str)
         and isinstance(artifact.get("size_bytes"), int)
@@ -240,6 +240,35 @@ class SQLiteJobStorage(SQLiteObjectStore, PostingIndexQueueRepositoryMixin):
             and snapshot["source_manifest"] == job.get("source_manifest", [])
         )
 
+    @staticmethod
+    def _owns_export_stage(job: dict[str, Any], stage: dict[str, Any]) -> bool:
+        return bool(
+            job.get("status") == "RUNNING"
+            and job["id"] == stage.get("id")
+            and job["job_id"] == stage.get("job_id")
+            and job.get("object_key") is None
+            and stage.get("published") is False
+            and type(stage.get("attempt")) is int
+            and type(job.get("attempt")) is int
+            and job["attempt"] == stage["attempt"]
+            and isinstance(job.get("lease_token"), str)
+            and job["lease_token"]
+            and job["lease_token"] == stage.get("lease_token")
+        )
+
+    def _retire_interrupted_export_locked(self, job: dict[str, Any]) -> None:
+        """Use the queue's BEGIN IMMEDIATE, never an independent cleanup commit."""
+        export_id = job["id"]
+        stage = self._get("export", export_id)
+        if (
+            stage is None
+            or stage.get("object_key") is not None
+            or not self._owns_export_stage(job, stage)
+        ):
+            return
+        self.connection.execute("DELETE FROM export_blobs WHERE export_id=?", (export_id,))
+        self.connection.execute("DELETE FROM objects WHERE kind='export' AND id=?", (export_id,))
+
     def compensate_pcap_export_artifact(
         self,
         export_id: str,
@@ -257,21 +286,21 @@ class SQLiteJobStorage(SQLiteObjectStore, PostingIndexQueueRepositoryMixin):
                     (export_id,),
                 ).fetchone()
                 lifecycle_job = json.loads(lifecycle[0]) if lifecycle is not None else None
-                if _is_published_export(lifecycle_job, attempt, artifact) or (
+                # The caller may have lost the completion reply. Check the
+                # durable copy, including an accepted but hidden FAILED result.
+                metadata = self._get("export", export_id)
+                if metadata is None or _is_retained_export(lifecycle_job, attempt, metadata):
+                    return
+                if (
                     object_key
                     and lifecycle_job is not None
                     and lifecycle_job.get("object_key") == object_key
                 ):
                     return
-                row = self.connection.execute(
-                    "SELECT data FROM objects WHERE kind='export' AND id=?", (export_id,)
-                ).fetchone()
-                metadata = json.loads(row[0]) if row else None
                 if (
-                    metadata is not None
-                    and metadata.get("attempt") == attempt
+                    metadata.get("attempt") == attempt
                     and metadata.get("lease_token") == lease_token
-                    and metadata.get("object_key") == artifact.get("object_key")
+                    and metadata.get("object_key") == object_key
                 ):
                     self.connection.execute(
                         "DELETE FROM export_blobs WHERE export_id=?", (export_id,)
@@ -285,29 +314,40 @@ class SQLiteJobStorage(SQLiteObjectStore, PostingIndexQueueRepositoryMixin):
     def cleanup_pcap_export_orphans(
         self, *, now: datetime, max_age_seconds: int, limit: int
     ) -> list[str]:
+        """Return removed object keys, or the local export IDs for keyless blobs."""
+
         def cleanup() -> list[str]:
+            if limit <= 0:
+                return []
             cutoff = (now - timedelta(seconds=max_age_seconds)).isoformat()
-            with self._lock:
+            with self._lock, self._sqlite_write(batch=True):
+                # Select inside the write so another connection cannot acquire an
+                # export between the ownership check and deletion. Even an unpublished
+                # no-match result belongs to its lifecycle until terminal retention.
                 rows = self.connection.execute(
-                    "SELECT id,data FROM objects WHERE kind='export' "
-                    "AND json_extract(data,'$.published')=0 "
-                    "AND json_extract(data,'$.created_at')<=? "
-                    "AND NOT EXISTS (SELECT 1 FROM pcap_export_jobs "
-                    "WHERE json_extract(pcap_export_jobs.data,'$.object_key')="
-                    "json_extract(objects.data,'$.object_key')) "
-                    "ORDER BY json_extract(data,'$.created_at'),id LIMIT ?",
+                    """DELETE FROM objects WHERE kind='export' AND id IN (
+                        SELECT a.id FROM objects AS a
+                        WHERE a.kind='export' AND json_extract(a.data,'$.published')=0
+                          AND json_extract(a.data,'$.created_at')<=?
+                          AND NOT EXISTS (SELECT 1 FROM pcap_export_jobs WHERE export_id=a.id)
+                          AND (json_extract(a.data,'$.object_key') IS NULL OR NOT EXISTS (
+                              SELECT 1 FROM pcap_export_jobs AS job
+                              WHERE json_extract(job.data,'$.object_key')=
+                                    json_extract(a.data,'$.object_key')
+                          ))
+                        ORDER BY json_extract(a.data,'$.created_at'),a.id LIMIT ?
+                    ) RETURNING json_extract(data,'$.created_at'), id,
+                                json_extract(data,'$.object_key')""",
                     (cutoff, limit),
                 ).fetchall()
-                selected = [(str(row[0]), json.loads(row[1])) for row in rows]
-                with self._sqlite_write(batch=True):
-                    for export_id, _metadata in selected:
-                        self.connection.execute(
-                            "DELETE FROM export_blobs WHERE export_id=?", (export_id,)
-                        )
-                        self.connection.execute(
-                            "DELETE FROM objects WHERE kind='export' AND id=?", (export_id,)
-                        )
-                return [str(metadata["object_key"]) for _export_id, metadata in selected]
+                # RETURNING does not guarantee the selection order.
+                removed = []
+                for _, export_id, object_key in sorted(rows):
+                    self.connection.execute(
+                        "DELETE FROM export_blobs WHERE export_id=?", (export_id,)
+                    )
+                    removed.append(str(object_key or export_id))
+                return removed
 
         return self._pcap_storage_call(cleanup)
 

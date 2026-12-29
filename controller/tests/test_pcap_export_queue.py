@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from prometheus_client import CollectorRegistry, generate_latest
 
 from c2hunter_controller.pcap_export_metrics import PcapExportMetrics
 from c2hunter_controller.pcap_export_queue import ExportQueueStorageError, PcapExportQueue
-from c2hunter_controller.repositories import MemoryRepository, SQLiteRepository
+from c2hunter_controller.repositories import (
+    ArtifactAlreadyExistsError,
+    MemoryRepository,
+    SQLiteRepository,
+)
 
 
 def _job(job_id: str = "e1", *, key: str | None = "key", fingerprint: str = "fp") -> dict:
@@ -209,6 +216,48 @@ def test_active_export_protects_resolved_provenance_source(repository_kind: str,
     assert repository.delete_job("source-parent") is False
 
 
+@pytest.mark.parametrize("repository_kind", ["memory", "sqlite"])
+@pytest.mark.parametrize("first,second", [("child", "live"), ("live", "child")])
+def test_live_parent_and_reanalysis_own_separate_exports(
+    repository_kind: str, tmp_path, first: str, second: str
+) -> None:
+    repository = (
+        MemoryRepository()
+        if repository_kind == "memory"
+        else SQLiteRepository(tmp_path / "export-owners.db")
+    )
+    try:
+        for job_id, mode in (("live", "LIVE"), ("child", "REANALYSIS"), ("other", "LIVE")):
+            job = {"id": job_id, "status": "COMPLETED", "mode": mode, "idempotency_key": job_id}
+            if job_id == "child":
+                job["parent_job_id"] = "live"
+            repository.create_job(job)
+            assert repository.save_export(
+                {
+                    "id": job_id + "-copy",
+                    "job_id": job_id,
+                    "source_job_id": job.get("parent_job_id", job_id),
+                },
+                job_id.encode(),
+            )
+        assert repository.delete_job(first)
+        assert repository.get_export(first + "-copy") is None
+        survivor = repository.get_export(second + "-copy")
+        assert survivor and survivor[0]["job_id"] == second and survivor[1] == second.encode()
+        assert repository.delete_job(second)
+        assert repository.get_export(second + "-copy") is None
+        other = repository.get_export("other-copy")
+        assert other and other[1] == b"other"
+        if isinstance(repository, SQLiteRepository):
+            rows = repository.connection.execute("SELECT export_id FROM export_blobs").fetchall()
+            assert rows == [("other-copy",)]
+        else:
+            assert set(repository.export_content) == {"other-copy"}
+    finally:
+        if isinstance(repository, SQLiteRepository):
+            repository.close()
+
+
 def test_sqlite_queue_recovers_expired_lease_and_cancel_is_sticky(tmp_path) -> None:
     queue = PcapExportQueue(SQLiteRepository(tmp_path / "controller.db"))
     queue.enqueue(_job(), capacity=2, per_principal_limit=2)
@@ -384,6 +433,247 @@ def test_orphan_cleanup_is_bounded_and_never_removes_referenced_or_published_art
     assert "loser-b" in repository.exports
     assert "winner" in repository.exports
     assert "visible" in repository.exports
+
+
+def test_sqlite_cleanup_excludes_owners_before_limiting_local_orphans(tmp_path: Path) -> None:
+    path = tmp_path / "orphans.db"
+    now = datetime.now(UTC)
+    cutoff = (now - timedelta(seconds=60)).isoformat()
+    with (
+        closing(SQLiteRepository(path)) as repo,
+        closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as reader,
+    ):
+        repo.save_job({"id": "analysis-1", "status": "COMPLETED"})
+        queue = PcapExportQueue(repo)
+
+        def save(export_id, **fields):
+            metadata = {
+                "id": export_id,
+                "job_id": "analysis-1",
+                "created_at": cutoff,
+                "published": False,
+                **fields,
+            }
+            stored = repo.save_export(metadata, export_id.encode())
+            assert stored is not None
+            return stored
+
+        for owner, key in (("a-local", None), ("b-owner", "exports/shared.pcap")):
+            job = _job(owner, key=owner, fingerprint=owner)
+            assert queue.enqueue(job, capacity=2, per_principal_limit=1)[1]
+            claim = queue.claim()
+            assert claim is not None and claim["id"] == owner
+            lease = {"attempt": claim["attempt"], "lease_token": claim["lease_token"]}
+            artifact = save(owner, object_key=key, status="FAILED", **lease)
+            assert queue.complete(owner, artifact=artifact, **lease)
+
+        save("c-alias", object_key="exports/shared.pcap")
+        save("d-published", published=True)
+        save("e-young", created_at=now.isoformat())
+        save("h-keyed", object_key="exports/unused.pcap")
+        save("g-null", object_key=None)
+        save("f-absent")
+
+        def inventory():
+            return (
+                dict(reader.execute("SELECT id,data FROM objects WHERE kind='export'")),
+                dict(reader.execute("SELECT export_id,content FROM export_blobs")),
+                dict(reader.execute("SELECT export_id,data FROM pcap_export_jobs")),
+            )
+
+        metadata, blobs, jobs = inventory()
+        assert set(jobs) == {"a-local", "b-owner"}
+        assert len(metadata) == len(blobs) == 8
+        for limit in (0, -1):
+            assert queue.cleanup_orphans(now=now, max_age_seconds=60, limit=limit) == []
+            assert inventory() == (metadata, blobs, jobs)
+
+        # Fail on the second blob, after the metadata and first blob have been deleted.
+        repo.connection.execute(
+            "CREATE TEMP TRIGGER reject AFTER DELETE ON export_blobs WHEN OLD.export_id='g-null' "
+            "BEGIN SELECT RAISE(ABORT,'reject batch'); END"
+        )
+        with pytest.raises(ExportQueueStorageError) as failure:
+            queue.cleanup_orphans(now=now, max_age_seconds=60, limit=2)
+        assert isinstance(failure.value.__cause__, sqlite3.IntegrityError)
+        assert not repo.connection.in_transaction
+        assert inventory() == (metadata, blobs, jobs)
+        repo.connection.execute("DROP TRIGGER reject")
+
+        assert queue.cleanup_orphans(now=now, max_age_seconds=60, limit=1) == ["f-absent"]
+        del metadata["f-absent"], blobs["f-absent"]
+        assert inventory() == (metadata, blobs, jobs)
+        assert queue.cleanup_orphans(now=now, max_age_seconds=60, limit=2) == [
+            "g-null",
+            "exports/unused.pcap",
+        ]
+        for export_id in ("g-null", "h-keyed"):
+            del metadata[export_id], blobs[export_id]
+        assert inventory() == (metadata, blobs, jobs)
+        assert queue.cleanup_orphans(now=now, max_age_seconds=60, limit=1) == []
+        assert inventory() == (metadata, blobs, jobs)
+
+
+def test_sqlite_cleanup_respects_new_owner_at_first_delete(tmp_path: Path) -> None:
+    path = tmp_path / "concurrent.db"
+    with closing(SQLiteRepository(path)) as repo, closing(SQLiteRepository(path)) as peer:
+        repo.save_job({"id": "analysis-1", "status": "COMPLETED"})
+        now = datetime.now(UTC)
+        assert repo.save_export(
+            {
+                "id": "e1",
+                "job_id": "analysis-1",
+                "created_at": (now - timedelta(hours=1)).isoformat(),
+                "published": False,
+                "object_key": "exports/attempt.pcap",
+            },
+            b"attempt",
+        )
+        peer.connection.execute("PRAGMA busy_timeout=0")
+        queue = PcapExportQueue(peer)
+        admissions = []
+
+        def admit_before_write(sql):
+            if not admissions and sql.lstrip().upper().startswith("DELETE"):
+                admissions.append(queue.enqueue(_job(), capacity=2, per_principal_limit=1)[1])
+
+        repo.connection.set_trace_callback(admit_before_write)
+        try:
+            removed = repo.cleanup_pcap_export_orphans(now=now, max_age_seconds=60, limit=1)
+        finally:
+            repo.connection.set_trace_callback(None)
+        assert admissions == [True]
+        assert removed == []
+        assert not repo.connection.in_transaction
+
+        # A retry retains the same local ID across backoff and a new lease.
+        claim = queue.claim()
+        assert claim is not None and claim["id"] == "e1"
+        assert queue.retry_or_fail(
+            "e1",
+            attempt=claim["attempt"],
+            lease_token=claim["lease_token"],
+            transient=True,
+            error_code="PCAP_EXPORT_STORAGE_ERROR",
+            error="temporary",
+        )
+        retry = queue.get("e1")
+        assert retry is not None and retry["status"] == "QUEUED"
+        due = datetime.fromisoformat(retry["next_attempt_at"])
+        assert repo.cleanup_pcap_export_orphans(now=due, max_age_seconds=60, limit=1) == []
+        reclaimed = queue.claim(now=due)
+        assert reclaimed is not None and reclaimed["attempt"] == 2
+        assert repo.cleanup_pcap_export_orphans(now=due, max_age_seconds=60, limit=1) == []
+        assert peer.connection.execute("SELECT export_id,content FROM export_blobs").fetchall() == [
+            ("e1", b"attempt")
+        ]
+        assert peer.connection.execute("SELECT id FROM objects WHERE kind='export'").fetchall() == [
+            ("e1",)
+        ]
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_sqlite_requeue_retires_only_the_interrupted_stage_atomically(
+    tmp_path: Path, expired: bool
+) -> None:
+    path = tmp_path / "requeue.db"
+    with closing(SQLiteRepository(path)) as repo, closing(SQLiteRepository(path)) as peer:
+        repo.save_job({"id": "analysis-1"})
+        queue = PcapExportQueue(repo)
+        assert queue.enqueue(_job(), capacity=1, per_principal_limit=1)[1]
+        claim = queue.claim()
+        assert claim is not None
+        old: dict = {"attempt": 1, "lease_token": claim["lease_token"]}
+        stage = {"id": "e1", "job_id": "analysis-1", "published": False, **old}
+        assert repo.save_export(stage, b"interrupted") is not None
+
+        def requeue():
+            if expired:
+                return queue.recover_expired(now=datetime.fromisoformat(claim["lease_expires_at"]))
+            return queue.retry_or_fail(
+                "e1",
+                **old,
+                transient=True,
+                error_code="PCAP_EXPORT_STORAGE_ERROR",
+                error="temporary",
+            )
+
+        def snapshot():
+            return peer.connection.execute(
+                "SELECT j.data,a.data,b.content FROM pcap_export_jobs j "
+                "LEFT JOIN objects a ON a.id=j.export_id AND a.kind='export' "
+                "LEFT JOIN export_blobs b ON b.export_id=j.export_id WHERE j.export_id='e1'"
+            ).fetchone()
+
+        before = snapshot()
+        assert before[1] and before[2] == b"interrupted"
+        repo.connection.execute(
+            "CREATE TEMP TRIGGER reject_requeue AFTER UPDATE ON pcap_export_jobs "
+            "WHEN NEW.status='QUEUED' BEGIN SELECT RAISE(ABORT,'reject retry'); END"
+        )
+        with pytest.raises(ExportQueueStorageError) as failure:
+            requeue()
+        assert isinstance(failure.value.__cause__, sqlite3.IntegrityError)
+        assert not repo.connection.in_transaction and snapshot() == before
+        repo.connection.execute("DROP TRIGGER reject_requeue")
+        assert requeue() == 1
+        assert snapshot()[1:] == (None, None)
+        with pytest.raises(ArtifactAlreadyExistsError):
+            peer.save_export(stage, b"late")
+        queued = queue.get("e1")
+        assert queued is not None and queued["status"] == "QUEUED"
+        retry = queue.claim(now=datetime.fromisoformat(queued["next_attempt_at"]))
+        assert retry is not None and retry["attempt"] == 2
+        with pytest.raises(ArtifactAlreadyExistsError):
+            peer.save_export({**stage, "attempt": 2}, b"wrong lease")
+        with pytest.raises(ArtifactAlreadyExistsError):
+            peer.save_export({**stage, "lease_token": retry["lease_token"]}, b"wrong attempt")
+        lease: dict = {"attempt": 2, "lease_token": retry["lease_token"]}
+        stored = repo.save_export({**stage, **lease}, b"new")
+        assert stored is not None
+        queue.compensate_artifact("e1", artifact=stage, **old)
+        assert queue.complete("e1", artifact=stored, **lease)
+        assert peer.get_export("e1") == (stored, b"new")
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("lease_token", "other"),
+        ("attempt", 2),
+        ("attempt", True),
+        ("job_id", "other"),
+        ("id", "different"),
+        ("published", True),
+        ("object_key", "exports/shared.pcap"),
+    ],
+)
+def test_sqlite_recovery_does_not_retire_unproven_stage(tmp_path: Path, field, value) -> None:
+    path = tmp_path / "protected.db"
+    with closing(SQLiteRepository(path)) as repo:
+        repo.save_job({"id": "analysis-1"})
+        queue = PcapExportQueue(repo)
+        assert queue.enqueue(_job(), capacity=1, per_principal_limit=1)[1]
+        claim = queue.claim()
+        assert claim is not None
+        stage = {
+            "id": "e1",
+            "job_id": "analysis-1",
+            "published": False,
+            "attempt": 1,
+            "lease_token": claim["lease_token"],
+        }
+        assert repo.save_export(stage, b"protected") is not None
+        repo._put("export", "e1", {**stage, field: value})
+        expiry = datetime.fromisoformat(claim["lease_expires_at"])
+        assert queue.recover_expired(now=expiry) == 1
+        retry = queue.claim(now=expiry)
+        assert retry is not None and retry["attempt"] == 2
+        with pytest.raises(ArtifactAlreadyExistsError):
+            repo.save_export({**stage, "attempt": 2, "lease_token": retry["lease_token"]}, b"new")
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as peer:
+        assert peer.execute("SELECT content FROM export_blobs").fetchall() == [(b"protected",)]
+        assert peer.execute("SELECT id FROM objects WHERE kind='export'").fetchall() == [("e1",)]
 
 
 def test_orphan_cleanup_metrics_have_only_bounded_success_and_failure_labels() -> None:

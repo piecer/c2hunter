@@ -32,6 +32,8 @@ from .schemas import PcapExportCreate
 
 logger = logging.getLogger(__name__)
 
+_ORPHAN_CLEANUP_DELAY_SECONDS = 30.0
+
 
 class PcapExportWorkerMetrics(Protocol):
     def checkpoint(self, **progress: Any) -> None: ...
@@ -115,6 +117,9 @@ class PcapExportWorker:
             )
         except Exception:
             logger.warning("PCAP export retention failed", exc_info=True)
+        self._cleanup_orphans(now)
+
+    def _cleanup_orphans(self, now: datetime) -> None:
         try:
             self.queue.cleanup_orphans(
                 now=now,
@@ -123,6 +128,13 @@ class PcapExportWorker:
             )
         except Exception:
             logger.warning("PCAP export orphan cleanup failed", exc_info=True)
+
+    def _cleanup_if_due(self, stopped: Event, deadline: float) -> float:
+        if self.monotonic_clock() < deadline or stopped.is_set():
+            return deadline
+        self._cleanup_orphans(datetime.now(UTC))
+        # Even a failed or slow batch gets a full delay before the next attempt.
+        return self.monotonic_clock() + _ORPHAN_CLEANUP_DELAY_SECONDS
 
     def _compensate_preserving_primary(
         self,
@@ -311,9 +323,12 @@ class PcapExportWorker:
         """Recover leases before readiness, then drain until graceful shutdown."""
         self.queue.recover_expired()
         self._maintain()
+        next_cleanup = self.monotonic_clock() + _ORPHAN_CLEANUP_DELAY_SECONDS
         while not stopped.is_set():
             if not self._run_once():
-                stopped.wait(idle_seconds)
+                remaining = max(0.0, next_cleanup - self.monotonic_clock())
+                stopped.wait(min(idle_seconds, remaining))
+            next_cleanup = self._cleanup_if_due(stopped, next_cleanup)
 
 
 def create_pcap_export_worker(

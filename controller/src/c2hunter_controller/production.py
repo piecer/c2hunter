@@ -13,7 +13,7 @@ from collections.abc import Callable as Callable
 from collections.abc import Iterable as Iterable
 from collections.abc import Iterator
 from contextlib import AbstractContextManager as AbstractContextManager
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import replace as replace
 from datetime import UTC, datetime
@@ -448,6 +448,9 @@ class PostgresRepository(
 
     def for_background_worker(self) -> PostgresRepository:
         return PostgresRepository(self.database_url, self.blob_store)
+
+    def _deletion_session(self) -> AbstractContextManager[PostgresRepository]:
+        return closing(self.for_background_worker())
 
     @staticmethod
     def _sanitize_json_value(value: Any) -> Any:

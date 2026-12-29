@@ -7,6 +7,7 @@ import sys
 import threading
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
@@ -311,15 +312,17 @@ class DeleteJobCursor(FakeCursor):
         elif "kind='pcap_export_cleanup' AND id=%s" in query and query.startswith("DELETE"):
             assert params is not None
             connection.cleanup_entries.pop(str(params[0]), None)
-        self._last_row = (
-            ({"id": "job-1", "idempotency_key": "job-key"},)
-            if "kind='job' AND id=%s FOR UPDATE" in query
-            else None
-        )
+        self._last_row = (connection.job,) if "kind='job' AND id=%s FOR UPDATE" in query else None
         if "data->>'status' FROM ai_analysis_runs" in query:
             self._rows = [("COMPLETED",)]
-        elif "WHERE kind='pcap_export_cleanup'" in query and "FOR UPDATE SKIP LOCKED" in query:
-            self._rows = list(connection.cleanup_entries.items())
+        elif query.startswith("WITH candidates(kind,id,turn) AS ("):
+            assert "FROM controller_objects WHERE kind='pcap_export_cleanup'" in query
+            assert "FROM controller_objects AS artifact" in query
+            assert "FOR UPDATE OF target SKIP LOCKED LIMIT %s" in query
+            self._rows = [
+                ("pcap_export_cleanup", owner, key, False)
+                for owner, key in connection.cleanup_entries.items()
+            ]
         elif "data->>'published'='false'" in query:
             self._rows = []
         elif "kind='export' AND data->>'job_id'=%s" in query:
@@ -335,6 +338,12 @@ class DeleteJobCursor(FakeCursor):
 class DeleteJobConnection(FakeConnection):
     def __init__(self) -> None:
         super().__init__()
+        self.job: dict[str, Any] = {
+            "id": "job-1",
+            "idempotency_key": "job-key",
+            "mode": "PCAP_UPLOAD",
+            "source": {"packet_bytes_retained": True},
+        }
         self.commit_count = 0
         self.cleanup_entries: dict[str, str] = {}
 
@@ -553,6 +562,34 @@ def test_failed_concurrent_index_initialization_restores_connection_state(
     assert any("pg_advisory_unlock" in query for query in connection.queries)
     assert connection.autocommit is False
     assert connection.closed is True
+
+
+@pytest.mark.parametrize(
+    ("mode", "retained"),
+    [
+        ("LIVE", True),
+        ("REANALYSIS", True),
+        ("HISTORICAL", True),
+        (None, True),
+        ("PCAP_UPLOAD", False),
+    ],
+)
+def test_delete_job_without_owned_capture_only_removes_exports(
+    mode: str | None, retained: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection = DeleteJobConnection()
+    connection.job.update(mode=mode, source={"packet_bytes_retained": retained})
+    deleted: list[str] = []
+    repo = PostgresRepository(
+        "postgresql://test", cast(MinioBlobStore, SimpleNamespace(delete=deleted.append))
+    )
+    repo._connection = connection
+    monkeypatch.setattr(repo, "_deletion_session", lambda: nullcontext(repo))
+    assert repo.delete_job("job-1")
+    assert deleted == ["exports/job-1.zip"]
+    assert connection.cleanup_entries == {}
+    if mode != "PCAP_UPLOAD":
+        assert not any("DELETE FROM pcap_capture_source_versions" in q for q in connection.queries)
 
 
 def test_delete_job_cascades_ai_ledgers_before_run(monkeypatch: Any) -> None:
@@ -945,8 +982,9 @@ def test_postgres_export_save_cleans_blob_when_parent_is_missing() -> None:
     deleted: list[str] = []
 
     def put_stream(
-        key: str, chunks: Iterable[bytes], *, size_hint: int, content_type: str
+        key: str, chunks: Iterable[bytes], *, size_hint: int, content_type: str, defer_cleanup: bool
     ) -> ArtifactWriteResult:
+        assert defer_cleanup
         content = b"".join(chunks)
         uploaded.append((key, content))
         assert size_hint == len(content)
@@ -1031,11 +1069,13 @@ class ExportPublicationConnection(FakeConnection):
         self.commit_count += 1
         if self.fail_commit and self.commit_count >= 2:
             raise RuntimeError("private commit fault")
+        super().commit()
 
     def rollback(self) -> None:
         self.rolled_back = True
         if self.fail_rollback:
             raise RuntimeError("private rollback fault")
+        super().rollback()
 
 
 def _postgres_export_repository(
@@ -1045,8 +1085,14 @@ def _postgres_export_repository(
     delete_fails: bool = False,
 ) -> PostgresRepository:
     def put_stream(
-        _key: str, chunks: Iterable[bytes], *, size_hint: int, content_type: str
+        _key: str,
+        chunks: Iterable[bytes],
+        *,
+        size_hint: int,
+        content_type: str,
+        defer_cleanup: bool,
     ) -> ArtifactWriteResult:
+        assert defer_cleanup
         content = b"".join(chunks)
         assert len(content) == size_hint
         assert content_type == "application/vnd.tcpdump.pcap"
@@ -1070,8 +1116,9 @@ def test_postgres_duplicate_cannot_replace_or_delete_published_object() -> None:
     deleted: list[str] = []
 
     def put_stream(
-        key: str, chunks: Iterable[bytes], *, size_hint: int, content_type: str
+        key: str, chunks: Iterable[bytes], *, size_hint: int, content_type: str, defer_cleanup: bool
     ) -> ArtifactWriteResult:
+        assert defer_cleanup
         content = b"".join(chunks)
         objects[key] = content
         return ArtifactWriteResult(size_hint, __import__("hashlib").sha256(content).hexdigest())
@@ -1122,8 +1169,9 @@ def test_postgres_concurrent_duplicate_has_one_winner_and_no_orphan() -> None:
             return ConcurrentCursor(self)
 
     def put_stream(
-        key: str, chunks: Iterable[bytes], *, size_hint: int, content_type: str
+        key: str, chunks: Iterable[bytes], *, size_hint: int, content_type: str, defer_cleanup: bool
     ) -> ArtifactWriteResult:
+        assert defer_cleanup
         content = b"".join(chunks)
         objects[key] = content
         upload_barrier.wait(timeout=2)
