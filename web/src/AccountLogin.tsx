@@ -41,7 +41,7 @@ function LoginForm() {
   useEffect(() => {
     if (state.status === 'legacy' || state.status === 'anonymous' && state.accountLoginEnabled && !state.csrfToken) void initializeAccountAuthentication();
   }, [state.status, state.csrfToken, state.accountLoginEnabled]);
-  if (hasAuthentication(authority)) return <Navigate to={authority.authKind === 'session' ? '/account' : '/'} replace/>;
+  if (hasAuthentication(authority)) return <Navigate to={authority.user?.must_change_password ? '/account' : '/'} replace/>;
   const ready = state.status === 'anonymous' && (state.accountLoginEnabled && Boolean(state.csrfToken) || state.devLoginEnabled);
   const submit = async (event: FormEvent) => {
     event.preventDefault(); if (!ready || busy) return;

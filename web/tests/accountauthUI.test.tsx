@@ -10,19 +10,25 @@ const csrf={csrf_token:'pre-private',account_login_enabled:true,setup_required:f
 const me=(role='ADMIN',forced=false)=>({user:{id:'alice',username:'alice',role,active:true,must_change_password:forced},csrf_token:'session-private',session_id:'public-session',identity_scope:'user:alice',audit_available:true,auth_kind:'session'});
 function mount(path='/login'){const client=new QueryClient({defaultOptions:{queries:{retry:false},mutations:{retry:false}}});return render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[path]}><App/></MemoryRouter></QueryClientProvider>);}
 beforeEach(()=>{auth.setAuthentication(null);localStorage.setItem('c2hunter-report-language','en');vi.stubGlobal('matchMedia',()=>({matches:false,addEventListener(){},removeEventListener(){}}));});
-it('password login is POST/inert until real CSRF, supports native Enter, then verifies /me before entering account',async()=>{
+it('password login is POST/inert until real CSRF, supports native Enter, then verifies /me before entering Dashboard',async()=>{
  let release!:(r:Response)=>void;let signed=false;
  const fetcher=vi.fn(async(path:string,init?:RequestInit)=>{
   if(path.endsWith('/csrf'))return new Promise<Response>(r=>release=r);
   if(path.endsWith('/login')){expect(JSON.parse(String(init?.body))).toEqual({username:'alice',password:'secret-password-123'});expect(new Headers(init?.headers).get('x-csrf-token')).toBe('pre-private');signed=true;const {user,csrf_token,session_id,identity_scope}=me();return json({user,csrf_token,session_id,identity_scope});}
   if(path.endsWith('/me'))return signed?json(me()):json({error:{code:'AUTH_REQUIRED'}},401);
+  if(path.endsWith('/dashboard'))return json({error:{message:'Dashboard data unavailable'}},503);
   return json({items:[],total:0});
  });vi.stubGlobal('fetch',fetcher);mount();
  const password=await screen.findByLabelText('Password');const form=password.closest('form')!;expect(form.method).toBe('post');expect(screen.getByRole('button',{name:'Sign in'})).toBeDisabled();
  fireEvent.change(screen.getByLabelText('Username'),{target:{value:'alice'}});fireEvent.change(password,{target:{value:'secret-password-123'}});fireEvent.submit(form);expect(fetcher.mock.calls.some(c=>c[0].endsWith('/login'))).toBe(false);
  await act(async()=>release(json(csrf)));await waitFor(()=>expect(screen.getByRole('button',{name:'Sign in'})).toBeEnabled());
- await userEvent.click(password);await userEvent.keyboard('{Enter}');await screen.findByRole('heading',{name:'Account'});
+ await userEvent.click(password);await userEvent.keyboard('{Enter}');await screen.findByRole('heading',{name:'Dashboard'});
+ expect(screen.queryByLabelText('Current password')).toBeNull();
+ expect(fetcher.mock.calls.some(([path])=>path.includes('/auth/sessions'))).toBe(false);
  expect(fetcher.mock.calls.filter(c=>c[0].endsWith('/login'))).toHaveLength(1);expect(localStorage.getItem('c2hunter-token')).toBeNull();
+ await userEvent.click(screen.getByRole('link',{name:'Account'}));
+ expect(await screen.findByRole('heading',{name:'Account'})).toBeVisible();
+ expect(screen.getByLabelText('Current password')).toBeVisible();
 });
 it('initial session introspection preserves a deep link instead of routing an already signed-in user to account',async()=>{
  let release!:(r:Response)=>void;const f=vi.fn(async(path:string)=>path.endsWith('/me')?new Promise<Response>(r=>release=r):json(path.endsWith('/csrf')?csrf:{items:[],total:0}));vi.stubGlobal('fetch',f);

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { expect, test as base, type Page } from '@playwright/test';
 
@@ -32,13 +33,74 @@ const test = base.extend<{ backend: { origin: string; advance: (seconds: number)
   },
 });
 
-async function login(page: Page, origin: string, language: 'en' | 'ko', analyst = false) {
+async function signIn(page: Page, origin: string, language: 'en' | 'ko', username: string, password: string) {
   await page.goto(`${origin}/login`);
-  await page.getByLabel(language === 'en' ? 'Username' : '사용자 이름', { exact: true }).fill(analyst ? 'analyst' : 'admin');
-  await page.locator('input[name="password"]').fill(analyst ? 'test-session-policy-analyst' : 'test-session-policy-password');
+  await page.getByLabel(language === 'en' ? 'Username' : '사용자 이름', { exact: true }).fill(username);
+  await page.locator('input[name="password"]').fill(password);
   await page.getByRole('button', { name: language === 'en' ? 'Sign in' : '로그인', exact: true }).click();
-  await expect(page.getByRole('heading', { name: language === 'en' ? 'Account' : '계정', exact: true })).toBeVisible();
 }
+
+async function expectDashboard(page: Page, origin: string) {
+  await expect(page).toHaveURL(`${origin}/`);
+  await expect(page.getByRole('heading', { name: 'Dashboard', exact: true })).toBeVisible();
+  await expect(page.getByRole('region', { name: '운영 핵심 지표' })).toBeVisible();
+  await expect(page.locator('input[type="password"]')).toHaveCount(0);
+}
+
+async function login(page: Page, origin: string, language: 'en' | 'ko', analyst = false) {
+  await signIn(page, origin, language, analyst ? 'analyst' : 'admin', analyst ? 'test-session-policy-analyst' : 'test-session-policy-password');
+  await expectDashboard(page, origin);
+}
+
+test('temporary passwords require a change, then a returning viewer opens Dashboard', async ({ page, browser, backend }) => {
+  await page.addInitScript(() => localStorage.setItem('c2hunter-report-language', 'en'));
+  await login(page, backend.origin, 'en');
+  await page.getByRole('link', { name: 'Users', exact: true }).click();
+  await page.getByRole('button', { name: 'Create user', exact: true }).click();
+  const username = 'new-viewer', temporary = randomUUID(), permanent = randomUUID();
+  await page.getByLabel('Username', { exact: true }).fill(username);
+  await page.getByLabel('Temporary password', { exact: true }).fill(temporary);
+  await page.getByRole('button', { name: 'Create account', exact: true }).click();
+  const manage = page.getByRole('button', { name: `Manage ${username}`, exact: true });
+  await expect(manage).toBeVisible();
+
+  const context = await browser.newContext();
+  try {
+    const viewer = await context.newPage();
+    await viewer.addInitScript(() => localStorage.setItem('c2hunter-report-language', 'en'));
+    const dashboards: string[] = [];
+    viewer.on('request', request => {
+      if (new URL(request.url()).pathname === '/api/v1/dashboard') dashboards.push(request.url());
+    });
+    const expectChange = async (password: string) => {
+      const before = dashboards.length;
+      await signIn(viewer, backend.origin, 'en', username, password);
+      await expect(viewer).toHaveURL(`${backend.origin}/account`);
+      await expect(viewer.getByText(/Change your temporary password/)).toBeVisible();
+      await expect(viewer.getByLabel('Current password', { exact: true })).toBeVisible();
+      await expect(viewer.getByRole('link', { name: 'Dashboard' })).toHaveCount(0);
+      expect(dashboards).toHaveLength(before);
+      expect((await viewer.request.get(`${backend.origin}/api/v1/dashboard`)).status()).toBe(403);
+    };
+    await expectChange(temporary);
+    await viewer.getByLabel('Current password', { exact: true }).fill(temporary);
+    await viewer.getByLabel('New password', { exact: true }).fill(permanent);
+    await viewer.getByLabel('Confirm new password', { exact: true }).fill(permanent);
+    await viewer.getByRole('button', { name: 'Change password', exact: true }).click();
+    await expect(viewer).toHaveURL(`${backend.origin}/login`);
+    await signIn(viewer, backend.origin, 'en', username, permanent);
+    await expectDashboard(viewer, backend.origin);
+    await viewer.getByRole('button', { name: 'Sign out', exact: true }).click();
+    await expect(viewer).toHaveURL(`${backend.origin}/login`);
+
+    const reset = randomUUID();
+    await manage.click();
+    await page.getByLabel('New temporary password', { exact: true }).fill(reset);
+    await page.getByRole('button', { name: 'Reset password', exact: true }).click();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expectChange(reset);
+  } finally { await context.close(); }
+});
 
 for (const [language, width] of [['en', 1280], ['ko', 390]] as const) {
   test(`real session policy save and fresh login ${language} ${width}`, async ({ page, backend }, testInfo) => {
@@ -69,6 +131,9 @@ for (const [language, width] of [['en', 1280], ['ko', 390]] as const) {
     const cookie = (await page.context().cookies()).find(item => item.name === 'c2hunter_session')!;
     expect(cookie.httpOnly).toBe(true); expect(cookie.sameSite).toBe('Lax');
     expect(cookie.expires - Date.now() / 1000).toBeGreaterThan(86300);
+    if (width === 390) await page.getByRole('button', { name: '메뉴 / Menu', exact: true }).click();
+    await page.getByRole('link', { name: language === 'en' ? 'Account' : '계정', exact: true }).click();
+    await expect(page.getByRole('heading', { name: language === 'en' ? 'Account' : '계정', exact: true })).toBeVisible();
     await expect(page.getByText(language === 'en' ? 'Inactivity deadline (server snapshot)' : '비활동 만료 시각 (서버 조회 기준)', { exact: true })).toBeVisible();
     await expect(page.getByText(language === 'en' ? 'Absolute expiry' : '최대 만료 시각', { exact: true })).toBeVisible();
   });
