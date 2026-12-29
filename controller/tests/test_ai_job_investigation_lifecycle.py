@@ -14,7 +14,7 @@ from c2hunter_controller.ai_investigation_store import (
 from c2hunter_controller.ai_investigation_worker import InvestigationSupervisor
 from tests.test_ai_job_investigation_service import adaptive, request_for, scripted, service_for
 from tests.test_ai_job_investigation_service import repository as _repository
-from tests.test_ai_job_investigation_worker import wait_for
+from tests.test_ai_job_investigation_worker import wait_for, wait_for_executions
 
 repository = _repository
 
@@ -119,6 +119,7 @@ def test_ip_and_job_share_two_executors_and_correct_stores(repository, monkeypat
 
     initialize_investigation_store(repository)
     entered = []
+    returned = {name: threading.Event() for name in ("ip", "job")}
     release = threading.Event()
 
     def respond(data, index):
@@ -133,13 +134,15 @@ def test_ip_and_job_share_two_executors_and_correct_stores(repository, monkeypat
     with scripted(monkeypatch, respond) as (gateway, calls):
         service = service_for(repository, gateway)
         ip = InvestigationService(repository, InvestigationRunStore(repository), gateway)
-        for svc in (service, ip):
+        for name, svc in (("job", service), ("ip", ip)):
             original = svc.execute_claim
 
-            def held(*a, _original=original, _svc=svc, **kw):
+            def held(*a, _original=original, _svc=svc, _done=returned[name], **kw):
                 entered.append(_svc)
                 assert release.wait(5)
-                return _original(*a, **kw)
+                outcome = _original(*a, **kw)
+                _done.set()
+                return outcome
 
             monkeypatch.setattr(svc, "execute_claim", held)
         jobrun, _ = service.admit("alice", "job", request_for())
@@ -157,11 +160,13 @@ def test_ip_and_job_share_two_executors_and_correct_stores(repository, monkeypat
         runtime = InvestigationSupervisor(ip, job_service=service, poll_seconds=0.05)
         runtime.start()
         try:
-            wait_for(lambda: len(entered) == 2)
+            wait_for(lambda: len(entered) == 2 and runtime.active_count == 2)
             assert runtime.active_count == 2 and set(entered) == {ip, service}
+            release.set()
+            wait_for_executions(returned)
+            wait_for(lambda: runtime.active_count == 0)
         finally:
             release.set()
-            wait_for(lambda: runtime.active_count == 0)
             assert runtime.close(3)
         assert service.get("alice", "job", jobrun.id).status == "COMPLETED"
         assert ip.get("bob", "job", iprun.id).status == "COMPLETED"
