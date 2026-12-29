@@ -127,6 +127,11 @@ ADMIN session, not a static admin bearer. Created and reset accounts must change
 their password before using the application. The bootstrap administrator is not
 forced to change the password just chosen locally.
 
+After sign-in, the console opens Dashboard (`/`) unless the verified user
+must change a temporary password. In that case it opens Account (`/account`)
+first. After changing the password, sign in again to open Dashboard. You can
+still open Account from the menu to change your password or manage sessions.
+
 - Self-service password change requires the current password, revokes **all** of
   that user's sessions including the current one, and requires sign-in again.
 - Password resets, role changes and active-state changes invalidate existing

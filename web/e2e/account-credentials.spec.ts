@@ -31,9 +31,15 @@ for (const activation of ['Enter', 'click'] as const) test(`credential readiness
       const { user, csrf_token, session_id, identity_scope } = namedMe;
       return route.fulfill({ json: { user, csrf_token, session_id, identity_scope }, headers: { 'set-cookie': `c2hunter_session=${sessionCookie}; HttpOnly; SameSite=Strict; Path=/` } });
     }
-    expect(path).toBe('/api/v1/auth/sessions');
+    expect(path).toBe('/api/v1/dashboard');
     expect(request.headers()['x-csrf-token']).toBe(sessionCsrf);
-    return route.fulfill({ json: { items: [], total: 0 } });
+    return route.fulfill({ json: {
+      generated_at: '2026-07-20T10:10:00Z',
+      fleet: { total: 0, online: 0, offline: 0, degraded: 0, dropped_packets: 0 },
+      analyses: { total: 0, active: 0, completed_24h: 0, failed_24h: 0, partially_completed_24h: 0, by_status: {} },
+      candidates: { total: 0, critical: 0, high: 0, medium: 0, low: 0, new_24h: 0, needs_review: 0, in_review: 0, action_required: 0, action_in_progress: 0 },
+      candidate_trend: [], priority_candidates: [], recent_analyses: [], sensor_quality: [], attention: [],
+    } });
   });
   try {
     await page.goto('/login');
@@ -58,8 +64,14 @@ for (const activation of ['Enter', 'click'] as const) test(`credential readiness
     expect(logins).toEqual([{ username: namedUser.username, password: 'fixture-password-123' }]);
     // Login's four fields alone cannot mount a protected Shell.
     await expect(page.getByRole('heading', { name: 'Account', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Dashboard' })).toHaveCount(0);
     await expect(page.getByRole('link', { name: 'Users', exact: true })).toHaveCount(0);
-    releaseMe(); await expect(page.getByRole('heading', { name: 'Account', exact: true })).toBeVisible();
+    expect(apiRequests.some(url => url.endsWith('/dashboard'))).toBe(false);
+    releaseMe();
+    await expect(page).toHaveURL('/');
+    await expect(page.getByRole('heading', { name: 'Dashboard' })).toBeVisible();
+    await expect(page.getByRole('region', { name: '운영 핵심 지표' })).toBeVisible();
+    await expect(page.getByLabel('Current password', { exact: true })).toHaveCount(0);
     expect(navigations).toHaveLength(1);
     for (const url of apiRequests) {
       const parsed = new URL(url);
