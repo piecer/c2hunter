@@ -17,6 +17,7 @@ from tests import test_ai_job_review_lifecycle as lifecycle
 from tests.test_ai_investigation_http_runtime import HEADERS, configured, settings
 from tests.test_ai_investigation_loop import adaptive as ip_adaptive
 from tests.test_ai_job_investigation_service import adaptive, request_for, scripted, service_for
+from tests.test_ai_job_investigation_worker import EXECUTION_WATCHDOG_SECONDS, wait_for_executions
 from tests.test_ai_job_review_lifecycle import BASE, key, wait_for
 
 repo = lifecycle.repo
@@ -79,6 +80,8 @@ def test_store_own_300_second_deadline_after_encoding(repo, monkeypatch, boundar
 
 def test_real_shared_workers_join_precedes_matching_store_release(repo, monkeypatch):
     entered = []
+    returned = {name: threading.Event() for name in ("ip", "job")}
+    checking = threading.Event()
     release = threading.Event()
     joined = []
     acknowledged = []
@@ -119,6 +122,9 @@ def test_real_shared_workers_join_precedes_matching_store_release(repo, monkeypa
             def held(*a, _name=name, _execute=execute, **kw):
                 outcome = _execute(*a, **kw)
                 entered.append((_name, threading.current_thread().ident, outcome.claim["id"]))
+                returned[_name].set()
+                # The first finisher must stay owned while its peer is still writing.
+                assert checking.wait(EXECUTION_WATCHDOG_SECONDS + 4)
                 assert release.wait(4)
                 return outcome
 
@@ -134,12 +140,16 @@ def test_real_shared_workers_join_precedes_matching_store_release(repo, monkeypa
         runtime = InvestigationSupervisor(ip, job_service=jb, poll_seconds=0.05)
         runtime.start()
         try:
-            wait_for(lambda: len(entered) == 2)
+            wait_for(lambda: runtime.active_count == 2)
+            wait_for_executions(returned)
+            checking.set()
+            assert len(entered) == 2
             assert runtime.active_count == 2 and not acknowledged
             assert ip.get("bob", "job", iprun.id).status == "COMPLETED"
             assert jb.get("alice", "job", jrun.id).status == "COMPLETED"
             assert not runtime.close(0.02) and not runtime.accepting
         finally:
+            checking.set()
             release.set()
             assert runtime.close(4)
         assert sorted(acknowledged) == ["ip", "job"] and not runtime.running

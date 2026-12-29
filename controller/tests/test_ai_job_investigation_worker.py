@@ -17,6 +17,17 @@ from tests.test_ai_job_investigation_service import repository as _repository
 repository = _repository
 
 
+# Both real investigations share one file-backed SQLite writer. Bound the pair's
+# work separately from the short dispatch, join and acknowledgement checks.
+EXECUTION_WATCHDOG_SECONDS = 20
+
+
+def wait_for_executions(returned):
+    deadline = time.monotonic() + EXECUTION_WATCHDOG_SECONDS
+    for name, event in returned.items():
+        assert event.wait(max(0, deadline - time.monotonic())), f"{name} did not return"
+
+
 def wait_for(predicate):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
