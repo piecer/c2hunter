@@ -6,6 +6,7 @@ import { candidateQuery } from './publicationObservations';
 import { idempotencyKey } from './idempotencyKey';
 import { detectorDefinitions, evidenceLabel } from './detectionLabels';
 import { type PayloadSignature } from './payloadSignature';
+import { SignatureWeightFields, SignatureWeightSummary } from './PayloadSignatureWeights';
 import { type CandidateVerdict, type Candidate, candidateHosts, candidateSensors, candidateEvidence } from './candidate';
 import { Fragment, FormEvent, ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -1270,8 +1271,8 @@ function PayloadSignatures() {
   const { query, rows } = pagination;
   const language = useReportLanguage();
   const scoring = language === 'ko'
-    ? '기본 배점: 포트와 페이로드 일치 ×1.0 (80점) · 페이로드만 동일 ×0.2 (최대 16점) · 등록 포트에서 구조 유사 60점. 포트만 같으면 가점이 없습니다.'
-    : 'Base scores: port and payload ×1.0 (80) · identical payload only ×0.2 (up to 16) · similar structure on the registered port 60. Port alone earns no points.';
+    ? '초기 배율: 포트와 페이로드 일치 ×1.0 (80점) · 페이로드만 일치 ×0.2 (16점) · 구조 유사 ×0.75 (60점). Edit에서 서명별로 조정할 수 있습니다.'
+    : 'Defaults: port and payload ×1.0 (80) · payload only ×0.2 (16) · structural similarity ×0.75 (60). Choose Edit to adjust each signature.';
   return <><header><p className="eyebrow">ANALYST-GUIDED DETECTION</p><h1>Payload signatures</h1><p className="muted">Manage versioned signatures created from confirmed C2 flows. Disabled signatures retain their provenance but are excluded from future analysis snapshots.</p><p lang={language}>{scoring}</p></header><PolicyPagination {...pagination}/><AsyncState query={query} empty={data => items(data).length === 0}>{() => <div className="table-wrap policy-records"><table aria-label="Payload signatures"><thead><tr><th>Signature</th><th>Status</th><th>Guards</th><th>Match features</th><th>Thresholds</th><th>Provenance</th><th>Manage</th></tr></thead><tbody>{rows.map(signature => <PayloadSignatureRow key={signature.id} signature={signature} />)}</tbody></table></div>}</AsyncState></>;
 }
 
@@ -1280,9 +1281,17 @@ function PayloadSignatureRow({ signature }: { signature: PayloadSignature }) {
   const [editing, setEditing] = useState(false);
   const update = useMutation<PayloadSignature, Error, Partial<PayloadSignature>>({
     mutationFn: changes => api.patch(`/payload-signatures/${signature.id}`, changes),
-    onSuccess: () => {
+    onSuccess: async saved => {
+      const queryKey = ['payload-signatures'];
+      // A second edit can start before the background list refresh returns.
+      await client.cancelQueries({ queryKey });
+      client.setQueriesData<List<PayloadSignature>>({ queryKey }, page => {
+        if (!page) return page;
+        const updated = items(page).map(row => row.id === saved.id && row.version <= saved.version ? saved : row);
+        return Array.isArray(page) ? updated : { ...page, items: updated };
+      });
       setEditing(false);
-      client.invalidateQueries({ queryKey: ['payload-signatures'] });
+      void client.invalidateQueries({ queryKey });
     },
   });
   const deletion = usePolicyDeletion();
@@ -1295,6 +1304,10 @@ function PayloadSignatureRow({ signature }: { signature: PayloadSignature }) {
       length_tolerance_ratio: Number(form.get('length_tolerance_ratio')),
       entropy_tolerance: Number(form.get('entropy_tolerance')),
       simhash_max_distance: Number(form.get('simhash_max_distance')),
+      exact_match_weight: Number(form.get('exact_match_weight')),
+      payload_only_weight: Number(form.get('payload_only_weight')),
+      simhash_weight: Number(form.get('simhash_weight')),
+      prefix_only_weight: Number(form.get('prefix_only_weight')),
     });
   };
   return <Fragment>
@@ -1303,11 +1316,11 @@ function PayloadSignatureRow({ signature }: { signature: PayloadSignature }) {
       <td data-label="Status"><span className={`badge ${signature.enabled ? 'online' : 'offline'}`}>{signature.enabled ? 'ENABLED' : 'DISABLED'}</span></td>
       <td data-label="Guards">{signature.protocol ?? 'Any protocol'}<small>{signature.direction ?? 'Any direction'} · port {signature.service_port ?? 'any'}</small></td>
       <td data-label="Match features">Exact SHA-256<small>{signature.payload_prefix_hash || signature.payload_simhash ? 'Structural comparison available' : 'Exact only'}</small><small className="hash-value">{signature.payload_hash ?? 'Not reported'}</small><small>Prefix hash</small><code>{signature.payload_prefix_hash ?? 'Not reported'}</code><small>SimHash</small><code>{signature.payload_simhash ?? 'Not reported'}</code></td>
-      <td data-label="Thresholds">Length ±{Math.round(signature.length_tolerance_ratio * 100)}%<small>Entropy ±{signature.entropy_tolerance} · SimHash ≤ {signature.simhash_max_distance}</small></td>
+      <td data-label="Thresholds">Length ±{Math.round(signature.length_tolerance_ratio * 100)}%<small>Entropy ±{signature.entropy_tolerance} · SimHash ≤ {signature.simhash_max_distance}</small><SignatureWeightSummary signature={signature}/></td>
       <td data-label="Provenance"><Link to={`/analyses/${signature.source_job_id}`}>Source analysis {signature.source_job_id}</Link><small>Label</small><code>{signature.source_label_id}</code><small>Flow {signature.source_flow_id}</small><small>Registered {fmt(signature.created_at)} · {signature.created_by ?? 'Not reported'}</small><small>Changed {fmt(signature.updated_at)}</small></td>
-      <td data-label="Manage"><div className="row-actions"><RoleControl minimum="ANALYST"><button type="button" className={signature.enabled ? 'danger' : ''} disabled={update.isPending} aria-label={`${signature.enabled ? 'Disable' : 'Enable'} ${signature.name}`} onClick={() => update.mutate({ enabled: !signature.enabled })}>{signature.enabled ? 'Disable' : 'Enable'}</button></RoleControl><RoleControl minimum="ANALYST"><button type="button" className="secondary" aria-label={`Edit ${signature.name}`} onClick={() => { update.reset(); setEditing(true); }}>Edit</button></RoleControl><RoleControl minimum="ANALYST"><button type="button" className="danger" aria-label={`Delete ${signature.name}`} onClick={() => deletion.ask({ resource: 'payload-signatures', id: signature.id, name: signature.name })}>Delete</button></RoleControl></div>{update.error && !editing && <p role="alert" className="error-text">{update.error.message}</p>}</td>
+      <td data-label="Manage"><div className="row-actions"><RoleControl minimum="ANALYST"><button type="button" className={signature.enabled ? 'danger' : ''} disabled={update.isPending} aria-label={`${signature.enabled ? 'Disable' : 'Enable'} ${signature.name}`} onClick={() => update.mutate({ enabled: !signature.enabled })}>{signature.enabled ? 'Disable' : 'Enable'}</button></RoleControl><RoleControl minimum="ANALYST"><button type="button" className="secondary" disabled={update.isPending} aria-label={`Edit ${signature.name}`} onClick={() => { update.reset(); setEditing(true); }}>Edit</button></RoleControl><RoleControl minimum="ANALYST"><button type="button" className="danger" aria-label={`Delete ${signature.name}`} onClick={() => deletion.ask({ resource: 'payload-signatures', id: signature.id, name: signature.name })}>Delete</button></RoleControl></div>{update.error && !editing && <p role="alert" className="error-text">{update.error.message}</p>}</td>
     </tr>
-    {editing && <tr className="expanded-row"><td colSpan={7}><RoleControl minimum="ANALYST"><form className="flow-review-form" onSubmit={submit}><h3>Edit payload signature</h3><div className="grid"><label>Name<input name="name" defaultValue={signature.name} maxLength={200} required /></label><label>Description<textarea name="description" defaultValue={signature.description} maxLength={2000} rows={3} /></label><label>Length tolerance ratio<input name="length_tolerance_ratio" type="number" min="0" max="1" step="0.01" defaultValue={signature.length_tolerance_ratio} required /></label><label>Entropy tolerance<input name="entropy_tolerance" type="number" min="0" max="4" step="0.01" defaultValue={signature.entropy_tolerance} required /></label><label>SimHash maximum distance<input name="simhash_max_distance" type="number" min="0" max="32" defaultValue={signature.simhash_max_distance} required /></label></div><p className="muted">Saving creates the next signature version. Existing completed analyses keep their original snapshot.</p>{update.error && <p role="alert" className="error-text">{update.error.message}</p>}<div className="actions"><button disabled={update.isPending}>{update.isPending ? 'Saving…' : 'Save signature'}</button><button type="button" className="secondary" onClick={() => setEditing(false)}>Cancel</button></div></form></RoleControl></td></tr>}
+    {editing && <tr className="expanded-row"><td colSpan={7}><RoleControl minimum="ANALYST"><form className="flow-review-form" onSubmit={submit}><h3>Edit payload signature</h3><div className="grid"><label>Name<input name="name" defaultValue={signature.name} maxLength={200} required /></label><label>Description<textarea name="description" defaultValue={signature.description} maxLength={2000} rows={3} /></label><label>Length tolerance ratio<input name="length_tolerance_ratio" type="number" min="0" max="1" step="0.01" defaultValue={signature.length_tolerance_ratio} required /></label><label>Entropy tolerance<input name="entropy_tolerance" type="number" min="0" max="4" step="0.01" defaultValue={signature.entropy_tolerance} required /></label><label>SimHash maximum distance<input name="simhash_max_distance" type="number" min="0" max="32" defaultValue={signature.simhash_max_distance} required /></label></div><SignatureWeightFields signature={signature}/><p className="muted">Saving creates the next signature version. Existing completed analyses keep their original snapshot.</p>{update.error && <p role="alert" className="error-text">{update.error.message}</p>}<div className="actions"><button disabled={update.isPending}>{update.isPending ? 'Saving…' : 'Save signature'}</button><button type="button" className="secondary" onClick={() => setEditing(false)}>Cancel</button></div></form></RoleControl></td></tr>}
   </Fragment>;
 }
 

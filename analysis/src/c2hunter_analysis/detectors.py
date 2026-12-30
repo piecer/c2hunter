@@ -7,6 +7,7 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from functools import partial
 from itertools import chain, islice
 
@@ -72,7 +73,7 @@ from .detector_beacons import (
 )
 from .domain import AnalysisContext, Detector, Evidence, Flow
 from .payload_features import simhash_hamming_distance
-from .scoring import CAPS, PAYLOAD_ONLY_WEIGHT
+from .scoring import CAPS, DEFAULT_SIGNATURE_WEIGHTS
 from .service_scoring import evidence_addresses
 from .tcp_sessions import (
     MAX_SYN_RETRY_EPISODES_PER_CONNECTION,
@@ -276,22 +277,54 @@ class NonWellKnownPortDetector:
         return result
 
 
-_SignatureRow = tuple[str, Flow, str, dict[str, object], Mapping[str, object]]
-_SIGNATURE_MODES: dict[str, tuple[float, float, str, tuple[str, ...]]] = {
-    "EXACT": (1.0, 1.0, "분석가가 승인한 Payload signature와 정확히 일치", ()),
+_SignatureRow = tuple[str, Flow, str, dict[str, object], Mapping[str, object], float]
+_SIGNATURE_MODES: dict[str, tuple[int, float, str, tuple[str, ...]]] = {
+    "EXACT": (3, 1.0, "분석가가 승인한 Payload signature와 정확히 일치", ()),
     "STRUCTURAL": (
-        0.75,
+        2,
         0.7,
         "분석가가 승인한 Payload signature의 구조 특징과 일치",
         ("structural_match_review",),
     ),
     "PAYLOAD_ONLY": (
-        PAYLOAD_ONLY_WEIGHT,
+        1,
         0.2,
         "페이로드는 동일하지만 등록한 서비스 포트와의 일치는 확인되지 않음",
         ("payload_only_match_review",),
     ),
 }
+
+
+def _enabled_signatures(
+    items: Iterable[object],
+) -> list[tuple[str, Mapping[str, object]]]:
+    return [
+        (str(item["id"]), item)
+        for item in items
+        if isinstance(item, Mapping) and item.get("enabled") and item.get("id")
+    ]
+
+
+def _signature_weight(
+    signature: Mapping[str, object], mode: str, comparison: Mapping[str, object]
+) -> float:
+    # The prefix-only rule must not silently revive a disabled SimHash hit.
+    if mode == "EXACT":
+        key = "exact_match_weight"
+    elif mode == "PAYLOAD_ONLY":
+        key = "payload_only_weight"
+    elif comparison["similarity_basis"] == "PREFIX":
+        key = "prefix_only_weight"
+    else:
+        key = "simhash_weight"
+    value = signature.get(key, DEFAULT_SIGNATURE_WEIGHTS[key])
+    if not isinstance(value, int | float) or isinstance(value, bool) or not 0 <= value <= 1:
+        raise ValueError("invalid payload signature weight")
+    return float(value)
+
+
+def _signature_rank(row: _SignatureRow) -> tuple[float, int]:
+    return row[5], _SIGNATURE_MODES[row[2]][0]
 
 
 @dataclass(frozen=True)
@@ -303,9 +336,7 @@ class AnalystPayloadSignatureDetector:
         raw_signatures = context.parameters.get("payload_signatures", ())
         if not isinstance(raw_signatures, list | tuple):
             return []
-        signatures = [
-            item for item in raw_signatures if isinstance(item, Mapping) and item.get("enabled")
-        ]
+        signatures = _enabled_signatures(raw_signatures)
         matched: dict[tuple[str, str], list[_SignatureRow]] = defaultdict(list)
         addresses = context._service_addresses()
         for flow in context.scoped_flows():
@@ -313,28 +344,31 @@ class AnalystPayloadSignatureDetector:
             if role is None:
                 continue
             candidate, host = role
-            for signature in signatures:
+            for signature_id, signature in signatures:
                 comparison = self._match(context, flow, signature)
                 if comparison is None:
                     continue
                 mode, metrics = comparison
-                signature_id = str(signature.get("id", ""))
-                if not signature_id:
+                weight = _signature_weight(signature, mode, metrics)
+                if not weight:
                     continue
-                matched[(candidate, signature_id)].append((host, flow, mode, metrics, signature))
+                matched[(candidate, signature_id)].append(
+                    (host, flow, mode, metrics, signature, weight)
+                )
 
         result: list[Evidence] = []
         for (candidate, _signature_id), values in matched.items():
             selected = _signature_support(context, values)
             mode = selected[0][2]
-            weight, confidence, description, warnings = _SIGNATURE_MODES[mode]
+            weight = selected[0][5]
+            _, confidence, description, warnings = _SIGNATURE_MODES[mode]
             rows = [(host, flow) for host, flow, *_rest in selected]
             result.append(
                 _base_evidence(
                     candidate,
                     "ANALYST_PAYLOAD_SIGNATURE",
                     self.name,
-                    CAPS["ANALYST_PAYLOAD_SIGNATURE"] * weight,
+                    float(CAPS["ANALYST_PAYLOAD_SIGNATURE"] * Decimal(str(weight))),
                     rows,
                     _signature_metrics(selected, mode, weight),
                     description,
@@ -490,8 +524,8 @@ def _note_signature_scope(
     if sources and sources.excluded:
         keys = {
             sources.service_keys.get(id(flow))
-            for _, flow, mode, _, _ in values
-            if mode == item.metrics["match_mode"]
+            for _, flow, mode, _, _, weight in values
+            if (mode, weight) == (item.metrics["match_mode"], item.metrics["match_weight"])
         }
         if len(keys) > 1:
             sources.mixed_signatures.add(id(item))
@@ -506,8 +540,8 @@ def _signature_support(
     # suppression. Rank only surviving rows; weaker modes cannot lend samples.
     if excluded:
         values = [value for value in values if id(value[1]) not in excluded] or values
-    strongest = max((row[2] for row in values), key=lambda mode: _SIGNATURE_MODES[mode][0])
-    return [row for row in values if row[2] == strongest]
+    strongest = max(map(_signature_rank, values))
+    return [row for row in values if _signature_rank(row) == strongest]
 
 
 def _synchronized_groups(

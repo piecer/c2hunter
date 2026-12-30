@@ -345,14 +345,18 @@ LIVE/HISTORICAL 생성과 PCAP 업로드의 C2 고급 설정에서 켜거나, �
 적용한다. protocol과 direction은 필수 조건이며, 외부 서비스 포트는 일치 강도를 결정한다.
 
 - 등록 포트 조건을 만족하고 서명이 첫 번째 또는 마지막 non-empty Payload SHA-256과 같으면
-  `EXACT`: contribution 80, confidence 1.0, action `alert`.
+  `EXACT`: 기본 contribution 80, confidence 1.0, action `alert`.
   Evidence의 `matched_payload_position`에 `FIRST`/`LAST`를 기록한다. Structural 특징은 첫 Payload 기준이다.
   분석가가 확인한 동일 payload의 재관찰이므로 단일-host/표본 부족 감점을 적용하지 않는다.
 - 등록 포트가 다르거나 관측되지 않아도 첫 번째 또는 마지막 전체 해시가 같으면
-  `PAYLOAD_ONLY`: 기본 80 × 0.2 = 16점, confidence 0.2, action `monitor`. 여러 건도 이 모드의
-  합산 기본 상한은 16점이고 감점은 유지한다. 포트만 일치하거나 다른 포트에서 구조만 비슷하면 0점이다.
+  `PAYLOAD_ONLY`: 기본 80 × 0.2 = 16점, confidence 0.2, action `monitor`. 이 모드가 여러 건이면
+  최대 기여도 하나만 반영하며 감점은 유지한다. 포트만 일치하거나 다른 포트에서 구조만 비슷하면 0점이다.
 - 등록 포트 조건을 만족하면서 전체 해시는 다르지만 (접두부 또는 64-bit SimHash), 길이, entropy 조건을 만족하면
-  `STRUCTURAL`: contribution 60, confidence 0.7, action `monitor`. 단일-host 감점은 유지한다.
+  `STRUCTURAL`: 기본 contribution 60, confidence 0.7, action `monitor`. 단일-host 감점은 유지한다.
+
+서명 편집에서 정확 일치·페이로드만 일치·SimHash 유사·접두부만 일치 배율을 각각 0~1로 설정한다.
+구조 유사 두 조건을 모두 충족하면 SimHash 배율만 쓴다. 0은 해당 판정을 비활성화한다.
+한 상대 IP와 같은 서명에는 가장 높은 배율 한 종류만 적용한다. 유형 상한 뒤에 실행별 탐지 가중치를 적용한다.
 
 원문 Payload는 signature에 저장하지 않는다. Evidence에는 signature ID/version, match mode,
 길이·entropy 차이, SimHash Hamming distance와 적용 threshold를 보존한다. 완료된 분석에는

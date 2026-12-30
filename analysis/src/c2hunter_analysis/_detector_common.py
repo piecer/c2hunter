@@ -19,7 +19,7 @@ from .tcp_sessions import _normalized_direction, _TCPRunContext, qualified_candi
 TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION = "1.2.0"
 DIRECTIONAL_BEACON_DETECTOR_VERSION = "1.3.0"
 SINGLE_HOST_BEACON_DETECTOR_VERSION = "1.5.0"
-ANALYST_SIGNATURE_VERSION = "1.1.0"
+ANALYST_SIGNATURE_VERSION = "1.2.0"
 _OTHER_VERSIONS = {"analyst_payload_signature": ANALYST_SIGNATURE_VERSION}
 _DIRECTIONAL_BEACON_DETECTORS = frozenset({"periodic_beacon", "single_host_composite_beacon"})
 _TCP_CONTROL_SUPPRESSION_DETECTORS = frozenset(

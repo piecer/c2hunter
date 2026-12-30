@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, it, vi } from 'vitest';
 import App from '../src/App';
@@ -47,6 +47,85 @@ it('reads full signature values and recorded dates across actual server pages wi
   }
   expect(seen).toEqual(signatures.map(item => item.id));
   expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true);
+});
+
+it('edits per-signature weights, previews scores, restores defaults and saves zeros', async () => {
+  let record = { ...signatures[0], service_port: 443, simhash_weight: 0, payload_only_weight: 0.4 };
+  const updates: Record<string, unknown>[] = [];
+  mount('/payload-signatures', async (url, init) => {
+    if (init?.method === 'PATCH') {
+      expect(url).toBe(`/api/v1/payload-signatures/${record.id}`);
+      const changes = JSON.parse(String(init.body));
+      updates.push(changes);
+      record = { ...record, ...changes, version: record.version + 1 };
+      return Response.json(record);
+    }
+    return Response.json({ items: [record], total: 1, page: 1, page_size: 10 });
+  });
+  const edit = await screen.findByRole('button', { name: 'Edit Beacon 0' });
+  fireEvent.click(edit);
+  const field = (key: string) => document.querySelector(`input[name="${key}"]`) as HTMLInputElement;
+  expect(field('exact_match_weight')).toHaveValue(1);
+  expect(field('simhash_weight')).toHaveValue(0);
+  expect(field('payload_only_weight')).toHaveValue(0.4);
+  expect(field('prefix_only_weight')).toHaveValue(0.75);
+  fireEvent.click(screen.getByRole('button', { name: /기본 배율 복원|Restore default weights/ }));
+  expect(field('simhash_weight')).toHaveValue(0.75);
+  expect(field('payload_only_weight')).toHaveValue(0.2);
+  expect(field('simhash_max_distance')).toHaveValue(3);
+  const save = screen.getByRole('button', { name: 'Save signature' });
+  for (const value of ['', '-0.01', '1.01']) {
+    fireEvent.change(field('simhash_weight'), { target: { value } });
+    fireEvent.click(save);
+    expect(updates).toHaveLength(0);
+  }
+  fireEvent.change(field('simhash_weight'), { target: { value: '0.45' } });
+  fireEvent.change(field('exact_match_weight'), { target: { value: '0.625' } });
+  fireEvent.change(field('prefix_only_weight'), { target: { value: '0' } });
+  expect(screen.getByText(/36점|36 pts/)).toBeVisible();
+  fireEvent.click(save);
+  await screen.findByText('Version 3');
+  expect(updates).toEqual([expect.objectContaining({ exact_match_weight: 0.625, payload_only_weight: 0.2, simhash_weight: 0.45, prefix_only_weight: 0, simhash_max_distance: 3 })]);
+  fireEvent.click(screen.getByRole('button', { name: 'Edit Beacon 0' }));
+  expect(field('prefix_only_weight')).toHaveValue(0);
+  expect(field('exact_match_weight')).toHaveValue(0.625);
+});
+
+it.each(['page', 'array'])('keeps a saved zero when editing again before the %s refresh returns', async shape => {
+  let record = { ...signatures[0], simhash_weight: 0.75 };
+  let release!: () => void;
+  const refresh = new Promise<void>(resolve => { release = resolve; });
+  const writes: number[] = [];
+  const { client } = mount('/payload-signatures', async (_, init) => {
+    if (init?.method === 'PATCH') {
+      const changes = JSON.parse(String(init.body));
+      writes.push(changes.simhash_weight);
+      record = { ...record, ...changes, version: record.version + 1 };
+      return Response.json(record);
+    }
+    if (writes.length === 1) await refresh;
+    return Response.json(shape === 'array' ? [record] : { items: [record], total: 1, page: 1, page_size: 10 });
+  });
+  const edit = () => screen.getByRole('button', { name: 'Edit Beacon 0' });
+  const save = () => screen.getByRole('button', { name: 'Save signature' });
+  const sim = () => document.querySelector('input[name="simhash_weight"]')!;
+  await screen.findByText('Beacon 0');
+  fireEvent.click(edit());
+  fireEvent.change(sim(), { target: { value: '0' } });
+  fireEvent.click(save());
+  try {
+    await waitFor(() => expect(screen.queryByText('Edit payload signature')).not.toBeInTheDocument());
+    expect(client.isFetching({ queryKey: ['payload-signatures'] })).toBe(1);
+    fireEvent.click(edit());
+    fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), { target: { value: 'Renamed' } });
+  } finally {
+    release();
+  }
+  await waitFor(() => expect(client.isFetching({ queryKey: ['payload-signatures'] })).toBe(0));
+  await screen.findByText('Version 3');
+  fireEvent.click(save());
+  await screen.findByText('Renamed');
+  expect(writes).toEqual([0, 0]);
 });
 
 it('keeps allowlist read-first and every full-array record reachable before explicit creation', async () => {

@@ -50,6 +50,38 @@ test('signature description retains its own editor layout outside flow review', 
 });
 
 for (const width of [1280, 390]) {
+  test(`signature weight preview, reset and explicit PATCH at ${width}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const writes = await setup(page);
+    const changes: Record<string, unknown>[] = [];
+    await page.route('**/api/v1/payload-signatures/*', async route => {
+      expect(route.request().method()).toBe('PATCH');
+      expect(new URL(route.request().url()).pathname).toBe(`/api/v1/payload-signatures/${id(0)}`);
+      changes.push(route.request().postDataJSON());
+      await route.fulfill({ json: { ...signatures[0], ...changes[0], version: 3 } });
+    });
+    await page.goto('/payload-signatures');
+    await page.getByRole('button', { name: 'Edit Beacon 0', exact: true }).click();
+    const sim = page.locator('[name="simhash_weight"]');
+    await expect(sim).toHaveValue('0.75');
+    await sim.fill('0.4');
+    await page.getByRole('button', { name: /기본 배율 복원|Restore default weights/ }).click();
+    await expect(sim).toHaveValue('0.75');
+    await page.locator('[name="exact_match_weight"]').fill('0.625');
+    await page.locator('[name="payload_only_weight"]').fill('0.3');
+    await page.locator('[name="prefix_only_weight"]').fill('0');
+    await sim.fill('1.1');
+    await page.getByRole('button', { name: 'Save signature' }).click();
+    expect(changes).toEqual([]);
+    await sim.fill('0.45');
+    await expect(page.getByText(/36점|36 pts/)).toBeVisible();
+    await geometry(page, width);
+    await page.getByRole('button', { name: 'Save signature' }).click();
+    await expect(sim).toHaveCount(0);
+    expect(changes).toEqual([expect.objectContaining({ exact_match_weight: 0.625, payload_only_weight: 0.3, simhash_weight: 0.45, prefix_only_weight: 0, simhash_max_distance: 3 })]);
+    expect(writes).toEqual([]);
+  });
+
   test(`policy all 45 records and full values with bounded DOM at ${width}`, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 900 });
     const writes = await setup(page);

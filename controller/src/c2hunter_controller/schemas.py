@@ -2382,6 +2382,11 @@ class FlowLabelCreate(BaseModel):
         return self
 
 
+_SignatureWeight = (
+    Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)] | SkipJsonSchema[None]
+)
+
+
 class PayloadSignatureUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str | None = Field(default=None, min_length=1, max_length=200)
@@ -2390,6 +2395,11 @@ class PayloadSignatureUpdate(BaseModel):
     length_tolerance_ratio: float | None = Field(default=None, ge=0, le=1)
     entropy_tolerance: float | None = Field(default=None, ge=0, le=4)
     simhash_max_distance: int | None = Field(default=None, ge=0, le=32)
+
+    exact_match_weight: _SignatureWeight = Field(default_factory=lambda: None)
+    payload_only_weight: _SignatureWeight = Field(default_factory=lambda: None)
+    simhash_weight: _SignatureWeight = Field(default_factory=lambda: None)
+    prefix_only_weight: _SignatureWeight = Field(default_factory=lambda: None)
 
     @model_validator(mode="after")
     def contains_update(self) -> PayloadSignatureUpdate:
