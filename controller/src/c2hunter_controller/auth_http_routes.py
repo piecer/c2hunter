@@ -199,8 +199,8 @@ def account_router(settings: Settings, store: AuthStore | None) -> APIRouter:
 
     @router.get("/auth/me")
     async def me(request: Request) -> dict[str, Any]:
-        active_store = require_store()
-        available = await run_in_threadpool(active_store.ready)
+        require_store()
+        available = request.state.audit_available
         session = request.state.auth_session
         if session is None:
             principal = request.state.principal

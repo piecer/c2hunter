@@ -55,6 +55,7 @@ from .app_lifespan import (
     controller_lifespan,
 )
 from .auth_http import AccountBoundary
+from .auth_http_audit import HttpAuditWorker
 from .auth_http_routes import account_router, auth_error_handler
 from .auth_job_runtime import wire_job_audit
 from .auth_models import AuthError
@@ -595,6 +596,7 @@ def _accounts(
     app: FastAPI,
     config: Settings,
     effective_auth_store: AuthStore | None,
+    owns_store: bool,
     authenticator: TokenAuthenticator,
     ai_service: AIAnalysisService | None,
     investigation_service: InvestigationService | None,
@@ -602,10 +604,15 @@ def _accounts(
     pcap_export_queue: PcapExportQueue,
 ) -> AuditRetentionLifecycle | None:
     app.state.auth_store = effective_auth_store
+    app.state.http_audit = HttpAuditWorker(effective_auth_store, owns_store=owns_store)
     app.include_router(account_router(config, effective_auth_store))
     app.add_exception_handler(AuthError, auth_error_handler)
     app.add_middleware(
-        AccountBoundary, settings=config, store=effective_auth_store, authenticator=authenticator
+        AccountBoundary,
+        settings=config,
+        store=effective_auth_store,
+        authenticator=authenticator,
+        audit_worker=app.state.http_audit,
     )
     wire_job_audit(
         effective_auth_store,
@@ -793,7 +800,6 @@ def create_app(
     gateway, ai_service, ai_tasks = _ai_resources(
         config, repo, ai_gateway, ai_task_queue, local_ai_worker_enabled
     )
-
     app = FastAPI(title="C2Hunter Controller", version="0.1.0", lifespan=controller_lifespan)
     local_ai_runtime = _api_resources(
         app,
@@ -854,7 +860,6 @@ def create_app(
         dashboard_router(repo, heartbeat_timeout_seconds=lambda: config.heartbeat_timeout_seconds)
     )
     app.include_router(sensor_inventory_router(repo))
-
     machine = StateMachine()
     publication = bind_publication(repo, effective_auth_store)
 
@@ -1032,6 +1037,7 @@ def create_app(
         app,
         config,
         effective_auth_store,
+        auth_store is None,
         authenticator,
         ai_service,
         investigation_service,
@@ -1040,6 +1046,7 @@ def create_app(
     )
     app.state.lifecycle = ControllerLifecycle(
         results=result_runtime,
+        http_audit=app.state.http_audit,
         baseline=app.state.baseline_transport,
         retention=retention_lifecycle,
         local_ai=local_ai_runtime,

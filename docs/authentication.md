@@ -168,6 +168,11 @@ session; choose it explicitly for your environment, particularly on shared devic
 - Idle measures time since the last authenticated API request, not keyboard or
   mouse inactivity. Background API polling counts as activity; there is no new
   unconditional keepalive. Absolute expiry remains fixed even during activity.
+  A burst updates `last_seen_at` at most once every five seconds per session.
+  The persisted idle deadline may therefore be up to five seconds earlier than
+  the last request plus the configured timeout. The API reports the persisted
+  time, not an uncommitted extension. A due update rechecks the session after
+  acquiring the writer lock; time spent waiting does not count as activity.
 - **Changes apply only to new logins.** Existing sessions keep their idle snapshot
   and absolute deadline; widening the policy cannot revive an expired session.
   To use a newly saved policy yourself, log out and sign in again. Use explicit
@@ -193,6 +198,28 @@ session; choose it explicitly for your environment, particularly on shared devic
   credentials. A legacy process-memory session is lost on process restart
   regardless of its TTL; first resolve unhealthy services rather than increasing
   timeout to hide a restart loop.
+
+### Authentication concurrency and cache lifetime
+
+Each `AuthStore` has one lazy pool with at most eight connections and a five-second
+checkout timeout. Budget for each process separately. Store operations have exclusive
+use of a connection until commit or rollback. The application drains the HTTP audit
+worker before releasing its own pool; callers that supply a store own `close()`.
+Overlapping application lifespans share the worker and pool until the final exit.
+SQLite still checks private file permissions and identity on checkout. Session and
+account reads use read-only snapshots without the PostgreSQL advisory writer lock
+or SQLite `BEGIN IMMEDIATE`. Initialization, account changes, activity updates and
+audit inserts retain the writer fence. Only explicit initialization migrates.
+
+The HTTP boundary reuses successful readiness observations for five seconds;
+`/api/v1/ready` always probes the store. The HMAC key and administrator policy
+view have separate five-second TTLs. Policy cache age includes time spent in the
+reader's database snapshot. A failed probe invalidates cached metadata;
+expired entries are not a fallback on error. Allow for this interval on key rotation
+across processes, or restart all consumers for immediate eviction. Saving the policy
+invalidates the local view. New logins and revision-checked updates always read the
+authoritative policy in their write transaction. Authorization, account status,
+session generation, revocation and session deadlines are never served from a TTL cache.
 
 ### Upgrading an existing authentication database
 
@@ -313,6 +340,14 @@ requires the admin session, matching Origin and CSRF. Preserve `X-Total-Count` a
 `X-Next-Offset`; an empty next-offset header means no next page at that observation.
 Request each additional page explicitly with the same filters. This is a live
 offset-paginated view, not a frozen snapshot. Export is itself audited.
+
+Ordinary successful dashboard reads create no HTTP operation audit pair. Protected
+operations use a dedicated asynchronous writer with up to 64 queued events per
+controller. The request awaits a committed `started` event before work and a
+committed terminal event before sending response headers, without occupying a
+shared request worker during database waits. Saturation refuses new events with
+`SECURITY_UNAVAILABLE`. Shutdown drains accepted events. Account changes retain
+their atomic in-transaction audit, and job lifecycle records remain separate.
 
 Audit unavailability prevents new protected mutations/external work. A terminal
 audit failure after domain work committed does not mean rollback: do not blindly

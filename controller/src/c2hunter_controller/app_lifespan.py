@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
     from .ai_investigation_worker import InvestigationSupervisor
+    from .auth_http_audit import HttpAuditWorker
     from .auth_retention import AuditRetention, AuditRetentionLifecycle
     from .candidate_enrichment_runtime import CandidateEnrichmentRuntime
     from .historical_baseline_api import BaselineTransport
@@ -172,22 +173,25 @@ class InvestigationLifecycle:
 class _LifespanEntry:
     investigation_started: bool = False
     retention_owner: AuditRetention | None = None
+    audit_lease: object | None = None
 
 
 class ControllerLifecycle:
-    """Compose six specific owners in dependency order, not registration order."""
+    """Compose specific owners in dependency order, not registration order."""
 
     def __init__(
         self,
         *,
         results: ResultConsumerRuntime,
         baseline: BaselineTransport,
+        http_audit: HttpAuditWorker | None = None,
         retention: AuditRetentionLifecycle | None = None,
         local_ai: LocalAIRuntime | None = None,
         investigation: InvestigationLifecycle | None = None,
         local_analysis: LocalAnalysisRuntime | None = None,
     ) -> None:
         self.results = results
+        self.http_audit = http_audit
         self.baseline = baseline
         self.retention = retention
         self.local_ai = local_ai
@@ -211,7 +215,9 @@ class ControllerLifecycle:
             if self._single_use and self._claimed:
                 raise RuntimeError("controller runtime cannot be restarted")
             self._claimed = True
-        entry = _LifespanEntry()
+        # Acquire before startup borrows the pool. A rejected acquisition
+        # has no cleanup authority over a draining generation.
+        entry = _LifespanEntry(audit_lease=self._activate_http_audit())
         try:
             if self.local_ai is not None:
                 await self.local_ai.start()
@@ -267,7 +273,17 @@ class ControllerLifecycle:
         await self.baseline.shutdown()
         if self.local_analysis is not None:
             await self.local_analysis.stop()
-        await asyncio.to_thread(self.results.stop)
+        await asyncio.to_thread(self._stop_storage_users, entry)
+
+    def _activate_http_audit(self) -> object | None:
+        if self.http_audit is not None:
+            return self.http_audit.activate()
+        return None
+
+    def _stop_storage_users(self, entry: _LifespanEntry | None) -> None:
+        self.results.stop()
+        if self.http_audit is not None:
+            self.http_audit.stop(entry.audit_lease if entry is not None else None)
 
 
 @asynccontextmanager
