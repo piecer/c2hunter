@@ -196,6 +196,94 @@ def test_analyst_payload_signature_distinguishes_exact_structural_and_context() 
     assert detector.analyze(context([exact_flow], payload_signatures=[disabled])) == []
 
 
+@pytest.mark.parametrize("direction", ["INBOUND", "OUTBOUND"])
+@pytest.mark.parametrize("position", ["FIRST", "LAST"])
+def test_payload_only_requires_matching_bytes_not_just_a_port_or_similarity(
+    direction: str, position: str
+) -> None:
+    source = extract_payload_features(b"status report: client=example")
+    assert source is not None
+    signature = dict(
+        id="saved",
+        enabled=True,
+        protocol="TCP",
+        direction=direction,
+        service_port=443,
+        **source.as_dict(),
+    )
+    other = replace(flow(1, "10.0.0.1", port=8443, direction=direction), **source.as_dict())
+    if position == "LAST":
+        other = replace(other, payload_hash="0" * 64, last_payload_hash=source.payload_hash)
+    detector = AnalystPayloadSignatureDetector()
+    (weak,) = detector.analyze(context([other, other], payload_signatures=[signature]))
+    assert weak.version == detector.version == "1.1.0"
+    assert weak.metrics["match_mode"] == "PAYLOAD_ONLY"
+    assert weak.metrics["match_weight"] == 0.2 and weak.contribution == 16
+    assert weak.metrics["signature_service_port"] == 443
+    assert weak.metrics["action"] == "monitor" and not weak.metrics["analyst_confirmed"]
+    assert weak.warnings == ("payload_only_match_review",)
+    comparison = weak.metrics["comparisons"][0]
+    assert comparison["service_port"] == 8443
+    assert comparison["matched_payload_position"] == position
+    assert weak.metrics["sample_count"] == 2
+    candidate = score_candidates([weak], minimum_samples=3)[0]
+    assert {a.kind for a in candidate.adjustments} == {"LOW_SAMPLE", "SINGLE_HOST"}
+    assert candidate.score == 0
+    for bad in (
+        replace(other, protocol="UDP"),
+        replace(other, direction="UNKNOWN"),
+        replace(other, payload_hash=None, last_payload_hash=None),
+        replace(other, payload_hash="1" * 64, last_payload_hash=None),
+    ):
+        assert not detector.analyze(context([bad], payload_signatures=[signature]))
+
+    same = replace(flow(2, "10.0.0.2", port=443, direction=direction), **source.as_dict())
+    for rows in ([other, same], [same, other]):
+        (strong,) = detector.analyze(context(rows, payload_signatures=[signature]))
+        assert strong.metrics["match_mode"] == "EXACT" and strong.metrics["match_weight"] == 1.0
+        assert strong.contribution == 80 and strong.metrics["sample_count"] == 1
+        assert strong.hosts == ("10.0.0.2",)
+        assert score_candidates([strong], minimum_samples=3)[0].score == 80
+    just_port = flow(3, "10.0.0.3", port=443, direction=direction, payload=None)
+    assert not detector.analyze(context([just_port], payload_signatures=[signature]))
+
+
+def test_signature_structural_basis_and_weak_precedence() -> None:
+    source = extract_payload_features(b"BOT|CMD=PING|ID=123456")
+    changed = extract_payload_features(b"BOT|CMD=PING|ID=654321")
+    assert source and changed
+    signature = dict(id="saved", enabled=True, service_port=443, **source.as_dict())
+    same_port = replace(flow(1, "10.0.0.1", port=443), **changed.as_dict())
+    cross_port = replace(flow(2, "10.0.0.2", port=8443), **source.as_dict())
+    detector = AnalystPayloadSignatureDetector()
+    for rows in ([same_port, cross_port], [cross_port, same_port]):
+        (item,) = detector.analyze(context(rows, payload_signatures=[signature]))
+        assert item.metrics["match_mode"] == "STRUCTURAL"
+        assert item.metrics["comparisons"][0]["similarity_basis"] == "SIMHASH"
+        assert item.contribution == 60 and item.hosts == ("10.0.0.1",)
+    header = b"shared application record header" * 2
+    base = extract_payload_features(header + b"A" * 96)
+    different = extract_payload_features(header + b"B" * 96)
+    assert base and different
+    signature.update(base.as_dict())
+    for features, basis in ((different, "PREFIX"), (base, "PREFIX_AND_SIMHASH")):
+        record = replace(same_port, **features.as_dict())
+        record = replace(record, payload_hash=None)
+        (item,) = detector.analyze(context([record], payload_signatures=[signature]))
+        assert item.metrics["comparisons"][0]["similarity_basis"] == basis
+
+    # A prefix-only decision must remain visible even outside the example slice.
+    first = replace(same_port, **base.as_dict())
+    first = replace(first, payload_hash=None)
+    tail = replace(same_port, **different.as_dict())
+    (group,) = detector.analyze(context([first] * 20 + [tail], payload_signatures=[signature]))
+    assert len(group.metrics["comparisons"]) == 20
+    assert group.metrics["similarity_basis_counts"] == {"PREFIX_AND_SIMHASH": 20, "PREFIX": 1}
+    assert group.metrics["matched_flow_count"] == 21
+    assert not group.metrics["analyst_confirmed"]
+    assert "structural_match_review" in group.warnings
+
+
 def test_synchronization_needs_repeated_multi_host_windows() -> None:
     flows = [
         flow(base + offset / 10, f"10.0.0.{offset + 1}")

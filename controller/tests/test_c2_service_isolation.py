@@ -11,7 +11,7 @@ from test_c2_policy_support_pipeline import PEER, RULE, START, row
 
 from c2hunter_controller import jobs
 from c2hunter_controller.c2_result_admission import admit_c2_result
-from c2hunter_controller.detection_guidance import build_detection_guidance
+from c2hunter_controller.detection_guidance import _condition_breakdown, build_detection_guidance
 from c2hunter_controller.flow_review import flow_id
 from c2hunter_controller.policy_publication import admit_policy, pin_policy_signatures
 from c2hunter_controller.schemas import AnalysisJobCreate
@@ -191,6 +191,67 @@ def test_same_flow_signature_keeps_real_tcp_bonus_despite_unrelated_session(work
     block = {"type": "CIDR", "value": "192.0.2.0/24", "description": "fixture"}
     _, scored, selected, _ = evaluate(worker, [other, main], 85, rules=[block], **opts)
     assert not scored and not selected
+
+
+@pytest.mark.parametrize("version", ["legacy", "service-v1"])
+@pytest.mark.parametrize(
+    "weight,ports",
+    [
+        (0.5, (80, 8080)),
+        (1.0, (80, 8080)),
+        (2.0, (80, 8080)),
+        (0.96875, (80,)),
+        (0.96875, (80, 8080, 8443)),
+        (0.90625, (8443, 8080, 80)),
+    ],
+)
+def test_payload_only_snapshot_is_bounded_through_worker_and_guidance(
+    worker, version, weight, ports
+):
+    features = extract_payload_features(b"local test: sensor status").as_dict()
+    rows = [row(i, host=i % 2 + 1, protocol="UDP", **features) for i in range(5)]
+    signatures = [
+        dict(
+            id=str(p),
+            enabled=True,
+            protocol="UDP",
+            direction="OUTBOUND",
+            service_port=p,
+            **features,
+        )
+        for p in ports
+    ]
+    opts = dict(
+        version=version,
+        signatures=signatures,
+        detector_weights={"analyst_payload_signature": weight},
+    )
+    # A duplicated registration cannot move a half-point across the admission floor.
+    expected = round(16 * weight)
+    _, (candidate,), selected, job = evaluate(worker, rows, expected, **opts)
+    assert len(selected) == 1 and candidate.score == expected
+    assert sum(a.points for a in candidate.adjustments) == 16 * weight - 16
+    assert {e.metrics["signature_id"] for e in candidate.evidence} == set(map(str, ports))
+    assert all(e.metrics["match_mode"] == "PAYLOAD_ONLY" for e in candidate.evidence)
+    conditions = _condition_breakdown(candidate, job)
+    share = round(16 * weight / len(ports), 2)
+    assert [c["weighted_contribution"] for c in conditions] == [share] * len(ports)
+    assert not evaluate(worker, rows, expected + 1, **opts)[2]
+
+
+def test_excluded_port_cannot_upgrade_or_hide_remaining_payload_only_match(worker):
+    features = extract_payload_features(b"local test: sensor status").as_dict()
+    signature = dict(id="saved", enabled=True, service_port=80, **features)
+    ignored = row(10, port=80, protocol="UDP", domain="allowed.test", **features)
+    rows = [row(i, host=i % 2 + 1, protocol="UDP", **features) for i in range(5)]
+    for ordered in ([ignored, *rows], [*rows, ignored]):
+        _, (weak,), selected, _ = evaluate(
+            worker, ordered, 16, rules=[RULE], signatures=[signature]
+        )
+        assert weak.score == 16 and len(selected) == 1
+        assert weak.evidence[0].metrics["sample_count"] == 5
+        assert weak.evidence[0].metrics["match_mode"] == "PAYLOAD_ONLY"
+        assert evaluate(worker, ordered, 80, signatures=[signature])[1][0].score == 80
 
 
 @pytest.mark.parametrize("same_connection", [False, True])

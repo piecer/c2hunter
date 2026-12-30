@@ -15,8 +15,8 @@ from c2hunter_controller.detection_guidance import _condition_breakdown
 from c2hunter_controller.repositories import MemoryRepository, SQLiteRepository
 
 
-def _udp_packet(payload: bytes, external_ip: str) -> bytes:
-    udp = struct.pack("!HHHH", 50000, 4444, 8 + len(payload), 0) + payload
+def _udp_packet(payload: bytes, external_ip: str, port: int) -> bytes:
+    udp = struct.pack("!HHHH", 50000, port, 8 + len(payload), 0) + payload
     ipv4 = struct.pack(
         "!BBHHHBBH4s4s",
         0x45,
@@ -33,8 +33,8 @@ def _udp_packet(payload: bytes, external_ip: str) -> bytes:
     return bytes.fromhex("0200000000020200000000010800") + ipv4 + udp
 
 
-def _pcap(payload: bytes, external_ip: str) -> bytes:
-    packet = _udp_packet(payload, external_ip)
+def _pcap(payload: bytes, external_ip: str, port: int) -> bytes:
+    packet = _udp_packet(payload, external_ip, port)
     return (
         struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
         + struct.pack("<IIII", 1_784_544_000, 500_000, len(packet), len(packet))
@@ -42,7 +42,9 @@ def _pcap(payload: bytes, external_ip: str) -> bytes:
     )
 
 
-def _upload(client: TestClient, payload: bytes, external_ip: str, name: str) -> dict[str, object]:
+def _upload(
+    client: TestClient, payload: bytes, external_ip: str, name: str, port: int = 4444
+) -> dict[str, object]:
     response = client.post(
         "/api/v1/pcap-analysis-jobs",
         params={
@@ -53,7 +55,7 @@ def _upload(client: TestClient, payload: bytes, external_ip: str, name: str) -> 
             "minimum_distinct_clients": 3,
             "idempotency_key": str(uuid.uuid4()),
         },
-        content=_pcap(payload, external_ip),
+        content=_pcap(payload, external_ip, port),
         headers={"content-type": "application/vnd.tcpdump.pcap"},
     )
     assert response.status_code == 201, response.text
@@ -114,12 +116,23 @@ def test_analyst_labels_flow_and_exact_signature_finds_future_c2() -> None:
     assert analyst_evidence["metrics"]["match_mode"] == "EXACT"
     assert not any(adjustment["kind"] == "SINGLE_HOST" for adjustment in candidate["adjustments"])
 
+    other = _upload(client, payload, "198.51.100.77", "other-port", port=443)
+    url = f"/api/v1/analysis-jobs/{other['id']}/candidates"
+    (observed,) = client.get(url).json()["items"]
+    (weak,) = observed["evidence"]
+    assert weak["metrics"]["match_mode"] == "PAYLOAD_ONLY"
+    assert weak["metrics"]["signature_service_port"] == 4444
+    assert weak["metrics"]["comparisons"][0]["service_port"] == 443
+    assert weak["contribution"] == 16 and weak["metrics"]["match_weight"] == 0.2
+    assert observed["score"] == 0 and not weak["metrics"]["analyst_confirmed"]
+
     disabled = client.patch(
         f"/api/v1/payload-signatures/{signature['id']}", json={"enabled": False}
     )
     assert disabled.status_code == 200
     assert disabled.json()["enabled"] is False
     assert disabled.json()["version"] == 2
+    assert client.get(url).json()["items"] == [observed]
     after_disable = _upload(client, payload, "192.0.2.88", "disabled")
     assert (
         client.get(f"/api/v1/analysis-jobs/{after_disable['id']}/candidates").json()["total"] == 0

@@ -223,7 +223,7 @@ def test_control_suppression_versions_every_affected_detector() -> None:
         name: beacon_versions.get(name, TCP_CONTROL_SUPPRESSION_DETECTOR_VERSION)
         for name in affected
     }
-    assert versions["analyst_payload_signature"] == "1.0.0"
+    assert versions["analyst_payload_signature"] == "1.1.0"
 
 
 def test_control_flood_suppression_preserves_udp_rows_for_same_peer() -> None:

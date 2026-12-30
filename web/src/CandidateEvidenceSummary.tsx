@@ -16,6 +16,7 @@ const warningMeanings: Record<string, [string, string]> = {
   aggregate_response_timing_approximate: ['Response timing is approximate.', '응답 시각은 근삿값입니다.'],
   retry_analysis_incomplete: ['TCP retry analysis was incomplete.', 'TCP 재시도 분석이 불완전합니다.'],
   port_heuristic_only: ['Port alone is a heuristic, not confirmation.', '포트만으로는 확정할 수 없습니다.'],
+  payload_only_match_review: ['The registered port was not confirmed. Review other evidence before drawing a conclusion.', '등록 포트와의 일치가 확인되지 않았습니다. 다른 근거도 함께 검토하세요.'],
   structural_match_review: ['Review structural similarity; this is not an exact match.', '정확 일치가 아닌 구조 유사성이므로 검토가 필요합니다.'],
   clock_skew: ['Clock skew may affect timing.', '시계 오차가 시점 비교에 영향을 줄 수 있습니다.'],
   unsupervised_no_ground_truth: ['Unsupervised signal without ground truth.', '정답 데이터가 없는 비지도 분석입니다.'],
@@ -43,6 +44,16 @@ function strongestPatterns(evidence: Evidence[]) {
 
 function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function signatureSupport(metrics: Evidence['metrics'], language: 'ko' | 'en') {
+  const counts = metrics?.similarity_basis_counts;
+  if (metrics?.match_mode !== 'STRUCTURAL' || !counts || typeof counts !== 'object' || Array.isArray(counts)) return '';
+  const values = counts as Record<string, unknown>;
+  const only = values.SIMHASH ?? 0, prefix = values.PREFIX ?? 0, both = values.PREFIX_AND_SIMHASH ?? 0;
+  if (!isCount(only) || !isCount(prefix) || !isCount(both) || only + prefix + both !== metrics.matched_flow_count) return '';
+  return language === 'ko' ? ` · SimHash만 ${only}, 접두부만 ${prefix}, 둘 다 ${both}`
+    : ` · SimHash only ${only}, prefix only ${prefix}, both ${both}`;
 }
 
 function Coverage({ candidate, evidence }: { candidate: Candidate; evidence: Evidence[] }) {
@@ -103,8 +114,17 @@ export default function CandidateEvidenceSummary({ candidate, children }: { cand
       <ul>{patterns.map(({ item, index, contribution }) => {
         const period = item.metrics?.period_seconds;
         const label = t(humanize(item.type?.toLowerCase()), evidenceLabel(item.type));
+        const signature = item.type === 'ANALYST_PAYLOAD_SIGNATURE' ? item.metrics : undefined;
+        const mode = signature?.match_mode;
+        const weight = signature?.match_weight;
+        const match = mode === 'PAYLOAD_ONLY' ? t('Payload only', '페이로드만 일치')
+          : mode === 'EXACT' ? t('Exact match', '정확 일치')
+          : mode === 'STRUCTURAL' ? t('Structural similarity', '구조 유사') : '';
         return <li key={index}>#{index + 1} · {contribution === undefined ? item.description || label : label}
+          {match && ` · ${match}`}
+          {match && typeof weight === 'number' && Number.isFinite(weight) && ` ×${weight}`}
           {!communication && contribution !== undefined && ` · ${contribution}`}
+          {signatureSupport(signature, language)}
           {typeof period === 'number' && Number.isFinite(period) && period > 0 && ` · ${period}${t(' s', '초')}`}
         </li>;
       })}</ul>

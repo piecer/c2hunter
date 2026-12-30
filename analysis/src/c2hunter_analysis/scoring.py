@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from functools import lru_cache
 
@@ -47,6 +47,7 @@ DETECTOR_NAMES = (
 )
 DEFAULT_DETECTOR_WEIGHTS = {name: 1.0 for name in DETECTOR_NAMES}
 MAX_DETECTOR_WEIGHT = 2.0
+PAYLOAD_ONLY_WEIGHT = 0.2
 
 
 def severity_for(score: int) -> str:
@@ -59,6 +60,27 @@ def severity_for(score: int) -> str:
     return "LOW"
 
 
+def is_payload_only(item: Evidence) -> bool:
+    return (
+        item.type == "ANALYST_PAYLOAD_SIGNATURE"
+        and item.detector == "analyst_payload_signature"
+        and item.metrics.get("match_mode") == "PAYLOAD_ONLY"
+    )
+
+
+def scoring_contributions(items: Sequence[Evidence]) -> Iterator[tuple[Evidence, float]]:
+    """Charge the weak signature budget once, without fractional per-ID scoring."""
+    remaining = CAPS["ANALYST_PAYLOAD_SIGNATURE"] * PAYLOAD_ONLY_WEIGHT
+    for item in items:
+        points = max(0, item.contribution)
+        if is_payload_only(item):
+            # All such matches use the same detector weight. Dividing across IDs
+            # before weighting can change rounding at the candidate threshold.
+            points = min(remaining, points)
+            remaining -= points
+        yield item, points
+
+
 def _weighted_score(
     scoring_items: Sequence[Evidence], detector_weights: Mapping[str, float] | None
 ) -> tuple[float, list[ScoreAdjustment]]:
@@ -66,8 +88,7 @@ def _weighted_score(
     by_type: dict[str, float] = defaultdict(float)
     weighted_by_type: dict[str, float] = defaultdict(float)
     weights_by_type: dict[str, dict[str, float]] = defaultdict(dict)
-    for item in scoring_items:
-        contribution = max(0, item.contribution)
+    for item, contribution in scoring_contributions(scoring_items):
         weight = max(
             0.0,
             min(MAX_DETECTOR_WEIGHT, float((detector_weights or {}).get(item.detector, 1.0))),

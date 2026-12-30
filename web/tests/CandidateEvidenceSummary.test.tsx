@@ -53,6 +53,32 @@ it('keeps the saved detector result separate from the human verdict and on-deman
   expect(post).not.toHaveBeenCalled();
 });
 
+it('labels saved payload-only credit as a weak signal, not a confirmed port match', () => {
+  const { summary } = mount({ ...candidate, score: 16, severity: 'LOW', evidence: [{
+    type: 'ANALYST_PAYLOAD_SIGNATURE', contribution: 16, warnings: ['payload_only_match_review'],
+    metrics: { match_mode: 'PAYLOAD_ONLY', signature_service_port: 443, match_weight: 0.2 },
+  }] });
+  expect(summary.getByRole('listitem')).toHaveTextContent(/페이로드만 일치.*×0\.2/);
+  expect(summary.getByText(/등록 포트와의 일치가 확인되지/)).toBeVisible();
+  fireEvent.change(screen.getByRole('combobox', { name: '보고서 언어' }), { target: { value: 'en' } });
+  expect(summary.getByRole('listitem')).toHaveTextContent(/Payload only.*×0\.2/);
+  expect(summary.getByText(/registered port was not confirmed/)).toBeVisible();
+});
+
+it('counts prefix and SimHash support separately without extrapolating from examples', () => {
+  const { summary } = mount({ ...candidate, evidence: [{
+    type: 'ANALYST_PAYLOAD_SIGNATURE', contribution: 60, warnings: ['structural_match_review'],
+    metrics: { match_mode: 'STRUCTURAL', match_weight: 0.75, matched_flow_count: 23,
+      similarity_basis_counts: { SIMHASH: 2, PREFIX: 1, PREFIX_AND_SIMHASH: 20 }, comparisons: [] },
+  }, { type: 'ANALYST_PAYLOAD_SIGNATURE', contribution: 60,
+    metrics: { match_mode: 'STRUCTURAL', comparisons: [{ prefix_match: true }] } }] });
+  const [current, older] = summary.getAllByRole('listitem');
+  expect(current).toHaveTextContent(/SimHash만 2.*접두부만 1.*둘 다 20/);
+  expect(older).not.toHaveTextContent(/SimHash만|접두부만|둘 다/);
+  fireEvent.change(screen.getByRole('combobox', { name: '보고서 언어' }), { target: { value: 'en' } });
+  expect(current).toHaveTextContent(/SimHash only 2.*prefix only 1.*both 20/);
+});
+
 it('ranks the three largest saved contributions without reordering evidence or treating raw score as contribution', () => {
   const evidence = [
     { type: 'COMMON_DESTINATION', raw_score: 95, warnings: ['Limited host coverage'] },

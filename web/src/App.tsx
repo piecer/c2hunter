@@ -1268,7 +1268,11 @@ function CandidatePagination({ data, page, onPage, language = 'en' }: { language
 function PayloadSignatures() {
   const pagination = usePolicyPage<PayloadSignature>('payload-signatures');
   const { query, rows } = pagination;
-  return <><header><p className="eyebrow">ANALYST-GUIDED DETECTION</p><h1>Payload signatures</h1><p className="muted">Manage versioned signatures created from confirmed C2 flows. Disabled signatures retain their provenance but are excluded from future analysis snapshots.</p></header><PolicyPagination {...pagination}/><AsyncState query={query} empty={data => items(data).length === 0}>{() => <div className="table-wrap policy-records"><table aria-label="Payload signatures"><thead><tr><th>Signature</th><th>Status</th><th>Guards</th><th>Match features</th><th>Thresholds</th><th>Provenance</th><th>Manage</th></tr></thead><tbody>{rows.map(signature => <PayloadSignatureRow key={signature.id} signature={signature} />)}</tbody></table></div>}</AsyncState></>;
+  const language = useReportLanguage();
+  const scoring = language === 'ko'
+    ? '기본 배점: 포트와 페이로드 일치 ×1.0 (80점) · 페이로드만 동일 ×0.2 (최대 16점) · 등록 포트에서 구조 유사 60점. 포트만 같으면 가점이 없습니다.'
+    : 'Base scores: port and payload ×1.0 (80) · identical payload only ×0.2 (up to 16) · similar structure on the registered port 60. Port alone earns no points.';
+  return <><header><p className="eyebrow">ANALYST-GUIDED DETECTION</p><h1>Payload signatures</h1><p className="muted">Manage versioned signatures created from confirmed C2 flows. Disabled signatures retain their provenance but are excluded from future analysis snapshots.</p><p lang={language}>{scoring}</p></header><PolicyPagination {...pagination}/><AsyncState query={query} empty={data => items(data).length === 0}>{() => <div className="table-wrap policy-records"><table aria-label="Payload signatures"><thead><tr><th>Signature</th><th>Status</th><th>Guards</th><th>Match features</th><th>Thresholds</th><th>Provenance</th><th>Manage</th></tr></thead><tbody>{rows.map(signature => <PayloadSignatureRow key={signature.id} signature={signature} />)}</tbody></table></div>}</AsyncState></>;
 }
 
 function PayloadSignatureRow({ signature }: { signature: PayloadSignature }) {

@@ -7,7 +7,12 @@ from typing import Any
 
 from c2hunter_analysis.c2_input import normalize_target_ip
 from c2hunter_analysis.domain import service_address
-from c2hunter_analysis.scoring import CAPS, MAX_DETECTOR_WEIGHT
+from c2hunter_analysis.scoring import (
+    CAPS,
+    MAX_DETECTOR_WEIGHT,
+    is_payload_only,
+    scoring_contributions,
+)
 
 from .flow_review import filter_flows
 from .jobs import evaluate_candidates
@@ -262,6 +267,21 @@ def _candidate(candidates: list[Any], candidate_ip: str) -> Any | None:
     return next((item for item in candidates if item.candidate_ip == candidate_ip), None)
 
 
+def _display_credits(credits: list[tuple[Any, float]]) -> list[tuple[Any, float]]:
+    """Spread shared credit across registrations for display, never for admission."""
+    weak = [(item, points) for item, points in credits if is_payload_only(item)]
+    if len(weak) < 2:
+        return credits
+    total = sum(points for _, points in weak)
+    raw = sum(max(0, item.contribution) for item, _ in weak)
+    if not raw:
+        return credits
+    return [
+        (item, total * max(0, item.contribution) / raw if is_payload_only(item) else points)
+        for item, points in credits
+    ]
+
+
 def _condition_breakdown(candidate: Any, job: dict[str, Any]) -> list[dict[str, Any]]:
     """Allocate each capped evidence-type score proportionally across its evidence."""
     weights = {
@@ -274,21 +294,21 @@ def _condition_breakdown(candidate: Any, job: dict[str, Any]) -> list[dict[str, 
 
     applied_by_item: dict[int, float] = {}
     for evidence_type, evidence_items in by_type.items():
-        total = sum(max(0, item.contribution) for item in evidence_items)
+        credits = list(scoring_contributions(evidence_items))
+        total = sum(points for _, points in credits)
         if not total:
             continue
         baseline = min(CAPS.get(evidence_type, 0), total)
         weighted_total = sum(
-            max(0, item.contribution)
-            * max(0.0, min(MAX_DETECTOR_WEIGHT, weights.get(item.detector, 1.0)))
-            for item in evidence_items
+            points * max(0.0, min(MAX_DETECTOR_WEIGHT, weights.get(item.detector, 1.0)))
+            for item, points in credits
         )
         weighted_type_score = min(
             CAPS.get(evidence_type, 0) * MAX_DETECTOR_WEIGHT,
             baseline * weighted_total / total,
         )
-        for item in evidence_items:
-            applied_by_item[id(item)] = weighted_type_score * max(0, item.contribution) / total
+        for item, points in _display_credits(credits):
+            applied_by_item[id(item)] = weighted_type_score * points / total
 
     return [
         {
