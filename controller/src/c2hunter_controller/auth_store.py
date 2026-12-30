@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import auth_store_jobs
+from .auth_cache import MetadataCache
 from .auth_models import Actor, AuditExport, AuthError, AuthSession, JobLink, LoginResult, SafeUser
 from .auth_passwords import PasswordBusy, PasswordError, Passwords
 from .auth_schema import POSTGRES_WRITE_READINESS, SQL, Database
@@ -40,6 +41,18 @@ class AuthStore:
         self.passwords = passwords or Passwords()
         self.clock = clock
         self.session_policy_defaults = session_policy_defaults
+        self._key_cache = MetadataCache[bytes](5)
+        self._policy_cache = MetadataCache[dict[str, Any]](5)
+        self._readiness = MetadataCache[bool](5)
+
+    def _invalidate_metadata(self) -> None:
+        self._key_cache.invalidate()
+        self._policy_cache.invalidate()
+        self._readiness.invalidate()
+
+    def close(self) -> None:
+        self._invalidate_metadata()
+        self.db.pool.close()
 
     def initialize(self) -> None:
         with self.db.transaction(initialize=True) as sql:
@@ -54,25 +67,36 @@ class AuthStore:
                     self.session_policy_defaults.absolute_timeout_seconds,
                 ),
             )
+        self._invalidate_metadata()
 
     def ready(self) -> bool:
         try:
-            with self.db.transaction() as sql:
+            with self.db.transaction(probe=True) as sql:
                 if sql.postgres:
                     # Observation only, not a guarantee against later backend failures.
                     state = sql.execute(POSTGRES_WRITE_READINESS).fetchone()
                     if not state or state["ready"] is not True:
-                        return False
+                        raise AuthError("SECURITY_UNAVAILABLE")
                 sql.execute("SELECT id FROM auth_audit LIMIT 1").fetchone()
                 sql.execute("SELECT id FROM auth_users LIMIT 1").fetchone()
             return True
         except AuthError:
+            self._invalidate_metadata()
             return False
 
+    def request_ready(self) -> bool:
+        # Failed probes invalidate the generation, so failures are never cached.
+        return self._readiness.get(self.db.identity(), self.ready)
+
     def hmac_key(self) -> bytes:
-        with self.db.transaction() as sql:
+        return self._key_cache.get(self.db.identity(), self._load_key)
+
+    def _load_key(self) -> bytes:
+        with self.db.transaction(read=True) as sql:
             row = sql.execute("SELECT value FROM auth_meta WHERE key='hmac_key'").fetchone()
             try:
+                if not row or not isinstance(row["value"], str) or len(row["value"]) != 64:
+                    raise ValueError
                 key = bytes.fromhex(row["value"])
                 if len(key) != 32:
                     raise ValueError
@@ -194,15 +218,27 @@ class AuthStore:
             raise AuthError("AUTH_REQUIRED", 401)
         return hashlib.sha256(token.encode("ascii")).hexdigest()
 
-    def _session(self, sql: SQL, token: str, *, now: float | None = None) -> AuthSession:
-        row = sql.execute(
-            """SELECT u.*,s.id AS session_id,s.created_at,s.last_seen_at,
-            s.expires_at,s.idle_timeout_seconds,s.generation AS session_generation
+    def _session_row(self, sql: SQL, token: str) -> Any:
+        query = """SELECT u.id,u.username,u.role,u.active,u.must_change_password,u.generation,
+            s.id AS session_id,s.created_at,s.last_seen_at,s.expires_at,s.idle_timeout_seconds,
+            s.generation AS session_generation,1 AS writable
             FROM auth_sessions s
-            JOIN auth_users u ON u.id=s.user_id WHERE s.digest=?""",
-            (self._digest(token),),
-        ).fetchone()
-        now = self.clock() if now is None else now
+            JOIN auth_users u ON u.id=s.user_id WHERE s.digest=?"""
+        if sql.postgres:
+            query = query.replace(
+                "1 AS writable",
+                "current_setting('default_transaction_read_only')='off' AS writable",
+            )
+        row = sql.execute(query, (self._digest(token),)).fetchone()
+        if row and not row["writable"]:
+            raise AuthError("SECURITY_UNAVAILABLE")
+        return row
+
+    def _session(self, sql: SQL, token: str, *, now: float | None = None) -> AuthSession:
+        row = self._session_row(sql, token)
+        return self._validate_session(row, self.clock() if now is None else now)
+
+    def _validate_session(self, row: Any, now: float) -> AuthSession:
         if (
             not row
             or not row["active"]
@@ -221,9 +257,26 @@ class AuthStore:
         )
 
     def authenticate(self, token: str) -> AuthSession:
-        with self.db.transaction() as sql:
+        # Only activity is coalesced. Never cache identity, revocation or deadlines.
+        with self.db.transaction(read=True) as sql:
+            row = self._session_row(sql, token)
+            started = time.monotonic()
             now = self.clock()
-            session = self._session(sql, token, now=now)
+            session = self._validate_session(row, now)
+        return self._touch_if_due(token, session, now, started)
+
+    def _touch_if_due(
+        self, token: str, session: AuthSession, now: float, started: float
+    ) -> AuthSession:
+        if now - session.last_seen_at < 5:
+            return session
+        # Do not upgrade a SQLite read snapshot. Re-authorize under the writer fence.
+        with self.db.transaction() as sql:
+            row = self._session_row(sql, token)
+            # Count time spent waiting against expiry, never as additional activity.
+            session = self._validate_session(row, now + (time.monotonic() - started))
+            if now - session.last_seen_at < 5:
+                return session
             sql.execute(
                 "UPDATE auth_sessions SET last_seen_at=? WHERE id=?",
                 (now, session.session_id),
@@ -396,11 +449,17 @@ class AuthStore:
 
     @contextmanager
     def _authorized(
-        self, token: str, *, admin: bool = False, forced: bool = False, now: float | None = None
+        self,
+        token: str,
+        *,
+        admin: bool = False,
+        forced: bool = False,
+        now: float | None = None,
+        read: bool = False,
     ) -> Iterator[tuple[SQL, AuthSession]]:
         actor = Actor(auth_kind="unauthenticated")
         try:
-            with self.db.transaction() as sql:
+            with self.db.transaction(read=read) as sql:
                 session = self._session(sql, token, now=now)
                 actor = session.actor
                 if session.user.must_change_password and not forced:
@@ -434,17 +493,15 @@ class AuthStore:
 
     @staticmethod
     def _session_policy(sql: SQL) -> dict[str, Any]:
-        row = sql.execute(
-            """SELECT revision,idle_timeout_seconds,absolute_timeout_seconds,source
-            FROM auth_session_policy WHERE id=1"""
-        ).fetchone()
-        if row is None:
-            raise AuthError("ACCOUNT_SETUP_REQUIRED")
-        return dict(row, applies_to="new_sessions")
+        return dict(sql.session_policy(), applies_to="new_sessions")
 
     def get_session_policy(self, token: str) -> dict[str, Any]:
-        with self._authorized(token, admin=True) as (sql, _):
-            return self._session_policy(sql)
+        snapshot = self._policy_cache.snapshot()
+        identity = self.db.identity()
+        with self._authorized(token, admin=True, read=True) as (sql, _):
+            return self._policy_cache.get(
+                identity, lambda: self._session_policy(sql), snapshot
+            ).copy()
 
     def update_session_policy(
         self,
@@ -470,6 +527,7 @@ class AuthStore:
                 (policy.idle_timeout_seconds, policy.absolute_timeout_seconds, expected_revision),
             ).fetchone()
             if updated is None:
+                self._policy_cache.invalidate()
                 raise AuthError("SESSION_POLICY_CONFLICT", 409)
             new = self._session_policy(sql)
             self._audit(
@@ -488,11 +546,12 @@ class AuthStore:
                     "absolute_timeout_seconds": new["absolute_timeout_seconds"],
                 },
             )
-            return new
+        self._policy_cache.invalidate()
+        return new
 
     def list_users(self, token: str, *, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         self._page(limit, offset)
-        with self._authorized(token, admin=True) as (sql, _):
+        with self._authorized(token, admin=True, read=True) as (sql, _):
             rows = sql.execute(
                 "SELECT * FROM auth_users ORDER BY username,id LIMIT ? OFFSET ?", (limit, offset)
             ).fetchall()
@@ -505,7 +564,7 @@ class AuthStore:
         username = self._username(username)
         if not isinstance(role, Role):
             raise AuthError("INVALID_ROLE", 422)
-        with self._authorized(token, admin=True):
+        with self._authorized(token, admin=True, read=True):
             pass
         encoded = self._hash(password)
         with self._authorized(token, admin=True) as (sql, session):
@@ -586,7 +645,7 @@ class AuthStore:
     def reset_password(
         self, token: str, user_id: str, password: str, *, request_id: str | None = None
     ) -> None:
-        with self._authorized(token, admin=True):
+        with self._authorized(token, admin=True, read=True):
             pass
         encoded = self._hash(password)
         with self._authorized(token, admin=True) as (sql, session):
@@ -609,7 +668,7 @@ class AuthStore:
     def change_password(
         self, token: str, current_password: str, new_password: str, *, request_id: str | None = None
     ) -> None:
-        with self._authorized(token, forced=True) as (sql, session):
+        with self._authorized(token, forced=True, read=True) as (sql, session):
             captured = dict(self._target(sql, session.user.id))
         try:
             valid = self.passwords.verify(captured["password_hash"], current_password)
@@ -642,7 +701,7 @@ class AuthStore:
     def list_sessions(self, token: str, *, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         self._page(limit, offset)
         now = self.clock()
-        with self._authorized(token, now=now) as (sql, session):
+        with self._authorized(token, now=now, read=True) as (sql, session):
             args = (session.user.id, session.user.id, now, now)
             rows = sql.execute(
                 """SELECT id,created_at,last_seen_at,expires_at,idle_timeout_seconds,
@@ -780,7 +839,7 @@ class AuthStore:
         offset: int = 0,
     ) -> dict[str, Any]:
         self._page(limit, offset, 1000)
-        with self._authorized(token, admin=not own) as (sql, session):
+        with self._authorized(token, admin=not own, read=True) as (sql, session):
             return audit_query(
                 sql,
                 user_id=session.user.id if own else user_id,

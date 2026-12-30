@@ -132,7 +132,7 @@ class OwnedPostgres:
 
 
 @pytest.fixture
-def pg() -> Iterator[OwnedPostgres]:
+def pg(monkeypatch: pytest.MonkeyPatch) -> Iterator[OwnedPostgres]:
     base = os.environ.get("C2HUNTER_READINESS_TEST_DSN")
     if not base:
         pytest.skip("requires explicitly owned disposable PostgreSQL fixture")
@@ -145,6 +145,15 @@ def pg() -> Iterator[OwnedPostgres]:
     with psycopg.connect(base, autocommit=True) as connection:
         connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
     owned: OwnedPostgres | None = None
+    # Exceptions and pytest fixture frames may still own live pools at teardown.
+    stores: list[AuthStore] = []
+    construct = AuthStore.__init__
+
+    def track(store: AuthStore, **kwargs: Any) -> None:
+        construct(store, **kwargs)
+        stores.append(store)
+
+    monkeypatch.setattr(AuthStore, "__init__", track)
     try:
         with psycopg.connect(base, autocommit=True) as connection:
             connection.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role)))
@@ -153,6 +162,8 @@ def pg() -> Iterator[OwnedPostgres]:
         AuthStore(database_url=dsn).initialize()
         yield owned
     finally:
+        for store in stores:
+            store.close()
         with psycopg.connect(base, autocommit=True) as connection:
             connection.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
             connection.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))

@@ -57,6 +57,9 @@
 
 | 책임 | 소유 모듈 | 진입점 | 회귀시험 | 검증 함수 |
 |---|---|---|---|---|
+| 인증 메타데이터의 TTL과 무효화 | `controller/src/c2hunter_controller/auth_cache.py` | `MetadataCache` | `controller/tests/test_auth_hot_path.py` | `test_policy_cache_deadline_includes_database_snapshot_age` |
+| 인증 전용 연결 풀과 트랜잭션 종료 | `controller/src/c2hunter_controller/auth_connections.py` | `AuthConnections` | `controller/tests/test_auth_hot_path.py` | `test_reuses_connection_but_rolls_back_exception_and_releases_on_close` |
+| HTTP 감사 전용 워커와 대기열 포화 처리 | `controller/src/c2hunter_controller/auth_http_audit.py` | `HttpAuditWorker` | `controller/tests/test_auth_hot_path.py` | `test_audit_saturation_is_closed_and_cancelled_waiter_does_not_lose_event` |
 | 오프라인 C2 평가 입력 | `controller/src/c2hunter_controller/c2_evaluation_manifest.py` | `load_manifest` | `controller/tests/test_c2_evaluation_manifest.py` | `test_accepts_closed_synthetic_manifest_without_mutating_input` |
 | 사전 실험·유한 source/runtime binding | `controller/src/c2hunter_controller/c2_evaluation_experiment.py` | `ExperimentContract` | `controller/tests/test_c2_evaluation_experiment.py` | `test_public_evaluator_rejects_source_drift_before_detector` |
 | 제한된 C2 episode 귀속 | `controller/src/c2hunter_controller/c2_evaluation_matching.py` | `exclusive_evidence` | `controller/tests/test_c2_evaluation.py` | `test_overlapping_labels_cannot_reuse_one_evidence_reference` |

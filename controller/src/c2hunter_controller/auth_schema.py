@@ -14,6 +14,7 @@ from typing import Any
 import psycopg
 from psycopg.rows import dict_row
 
+from .auth_connections import AuthConnections, Identity
 from .auth_models import AuthError
 from .auth_session_policy import SessionTimeouts
 
@@ -119,6 +120,29 @@ class SQL:
             statement.replace("?", "%s") if self.postgres else statement, parameters
         )
 
+    def session_policy(self, *, allow_empty: bool = False) -> dict[str, Any]:
+        rows = self.execute(
+            """SELECT revision,idle_timeout_seconds,absolute_timeout_seconds,source,id
+            FROM auth_session_policy LIMIT 2"""
+        ).fetchall()
+        if not rows and allow_empty:
+            return {}
+        if len(rows) != 1:
+            raise AuthError("ACCOUNT_SETUP_REQUIRED")
+        policy = dict(rows[0])
+        if (
+            policy.pop("id") != 1
+            or type(policy["revision"]) is not int
+            or not 1 <= policy["revision"] < 2**63
+            or policy["source"] not in ("bootstrap", "saved")
+        ):
+            raise AuthError("ACCOUNT_SETUP_REQUIRED")
+        try:
+            SessionTimeouts(policy["idle_timeout_seconds"], policy["absolute_timeout_seconds"])
+        except (TypeError, ValueError):
+            raise AuthError("ACCOUNT_SETUP_REQUIRED") from None
+        return policy
+
 
 class Database:
     def __init__(
@@ -132,6 +156,7 @@ class Database:
             raise ValueError("Auth database URL must be PostgreSQL")
         self.path = Path(sqlite_path).absolute() if sqlite_path is not None else None
         self.dsn = database_url
+        self.pool = AuthConnections()
 
     def _private_path(self, create: bool) -> Path:
         path = self.path
@@ -161,40 +186,73 @@ class Database:
             raise AuthError("ACCOUNT_SETUP_REQUIRED")
         return path
 
-    @contextmanager
-    def transaction(self, *, initialize: bool = False) -> Iterator[SQL]:
-        connection: Any = None
+    def identity(self, initialize: bool = False) -> Identity:
+        if self.path is None:
+            return None
         try:
-            if self.dsn is not None:
-                connection = psycopg.connect(self.dsn, connect_timeout=5, row_factory=dict_row)
-                connection.execute("SET LOCAL lock_timeout = '5s'")
-                connection.execute("SET LOCAL statement_timeout = '10s'")
-                # Same bounded lock covers explicit schema changes and all auth mutations.
-                connection.execute("SELECT pg_advisory_xact_lock(1127375189, 1)")
-            else:
-                path = self._private_path(initialize)
-                connection = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5)
-                connection.row_factory = sqlite3.Row
-                connection.execute("PRAGMA foreign_keys=ON")
-                connection.execute("BEGIN IMMEDIATE")
-            sql = SQL(connection, self.dsn is not None)
-            if not initialize:
-                self._check_schema(sql)
-            yield sql
-            connection.commit()
-        except AuthError:
-            if connection is not None:
-                connection.rollback()
-            raise
+            path = self._private_path(initialize)
+            if any(
+                path.with_name(path.name + ext).is_symlink() for ext in ("-journal", "-wal", "-shm")
+            ):
+                raise AuthError("ACCOUNT_SETUP_REQUIRED")
+            info = path.lstat()
+            return info.st_dev, info.st_ino
         except FileNotFoundError:
             raise AuthError("ACCOUNT_SETUP_REQUIRED") from None
-        except (OSError, sqlite3.Error, psycopg.Error):
-            if connection is not None:
-                connection.rollback()
+        except OSError:
             raise AuthError("SECURITY_UNAVAILABLE") from None
-        finally:
-            if connection is not None:
-                connection.close()
+
+    def _connect(self) -> Any:
+        if self.dsn is not None:
+            return psycopg.connect(self.dsn, connect_timeout=5, row_factory=dict_row)
+        path = self._private_path(False)
+        connection = sqlite3.connect(
+            path.as_uri() + "?mode=rw", uri=True, timeout=5, check_same_thread=False
+        )
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    @staticmethod
+    def _begin(sql: SQL, *, read: bool, probe: bool) -> None:
+        if sql.postgres:
+            setup = "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '10s'"
+            if read:
+                setup += "; SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+            sql.connection.execute(setup, prepare=False)
+            if not read and not probe:
+                sql.connection.execute("SELECT pg_advisory_xact_lock(1127375189, 1)")
+        else:
+            sql.connection.execute("PRAGMA foreign_keys=ON")
+            sql.connection.execute("PRAGMA query_only=ON" if read else "PRAGMA query_only=OFF")
+            sql.connection.execute("BEGIN" if read or probe else "BEGIN IMMEDIATE")
+
+    def _verify_identity(self, identity: Identity) -> None:
+        if identity is not None and identity != self.identity():
+            self.pool.close()
+            raise AuthError("ACCOUNT_SETUP_REQUIRED")
+
+    @contextmanager
+    def transaction(
+        self, *, initialize: bool = False, read: bool = False, probe: bool = False
+    ) -> Iterator[SQL]:
+        """Readers never queue behind the writer fence. Probes observe real write privileges."""
+        if sum((initialize, read, probe)) > 1:
+            raise ValueError("incompatible auth transaction modes")
+        try:
+            identity = self.identity(initialize)
+            with self.pool.lease(identity, self._connect) as connection:
+                self._verify_identity(identity)
+                sql = SQL(connection, self.dsn is not None)
+                self._begin(sql, read=read, probe=probe)
+                if not initialize and not read:
+                    self._check_schema(sql)
+                yield sql
+        except (FileNotFoundError, psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
+            raise AuthError("ACCOUNT_SETUP_REQUIRED") from None
+        except (OSError, sqlite3.Error, psycopg.Error) as exc:
+            if read and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR:
+                raise AuthError("ACCOUNT_SETUP_REQUIRED") from None
+            raise AuthError("SECURITY_UNAVAILABLE") from None
 
     @staticmethod
     def _check_schema(
@@ -217,23 +275,7 @@ class Database:
             for query in READINESS_QUERIES:
                 sql.execute(query.replace(",idle_timeout_seconds", "") if version == "1" else query)
             if version == VERSION:
-                rows = sql.execute(
-                    """SELECT id,revision,idle_timeout_seconds,absolute_timeout_seconds,source
-                    FROM auth_session_policy LIMIT 2"""
-                ).fetchall()
-                if not rows and allow_empty_policy:
-                    return str(version)
-                if len(rows) != 1:
-                    raise ValueError
-                policy = rows[0]
-                if (
-                    policy["id"] != 1
-                    or type(policy["revision"]) is not int
-                    or not 1 <= policy["revision"] < 2**63
-                    or policy["source"] not in ("bootstrap", "saved")
-                ):
-                    raise ValueError
-                SessionTimeouts(policy["idle_timeout_seconds"], policy["absolute_timeout_seconds"])
+                sql.session_policy(allow_empty=allow_empty_policy)
             return str(version)
         except sqlite3.OperationalError as exc:
             if exc.sqlite_errorcode != sqlite3.SQLITE_ERROR:

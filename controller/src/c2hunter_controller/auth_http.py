@@ -7,6 +7,7 @@ import ipaddress
 import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -17,6 +18,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .auth_browser import PRELOGIN_COOKIE, SESSION_COOKIE, cookie_value, proof, verify_prelogin
+from .auth_http_audit import HttpAuditWorker
 from .auth_job_context import bind_job_audit
 from .auth_models import Actor, AuthError, AuthSession
 from .auth_policy import RouteRule, lookup_rule
@@ -47,12 +49,18 @@ class _RequestAudit:
     request: Request
     actor: Actor
     target: str
+    worker: HttpAuditWorker | None
     source_ip: str | None = None
     intent: str | None = None
     started_response: bool = False
 
+    async def _submit(self, write: partial[str]) -> str:
+        if self.worker is None:
+            return await run_in_threadpool(write)
+        return await self.worker.submit(write)
+
     async def begin(self, store: AuthStore) -> None:
-        self.intent = await run_in_threadpool(
+        write = partial(
             store.record_event,
             self.actor,
             "http.operation",
@@ -61,9 +69,10 @@ class _RequestAudit:
             request_id=self.request.state.request_id,
             source_ip=self.source_ip,
         )
+        self.intent = await self._submit(write)
 
     async def record_status(self, store: AuthStore, action: str, outcome: str, status: int) -> None:
-        await run_in_threadpool(
+        write = partial(
             store.record_event,
             self.actor,
             action,
@@ -73,6 +82,7 @@ class _RequestAudit:
             source_ip=self.source_ip,
             status=status,
         )
+        await self._submit(write)
 
     async def response_start(
         self, store: AuthStore, path: str, rule: RouteRule, message: Message
@@ -152,11 +162,13 @@ class AccountBoundary:
         settings: Settings,
         store: AuthStore | None,
         authenticator: TokenAuthenticator,
+        audit_worker: HttpAuditWorker | None = None,
     ) -> None:
         self.app = app
         self.settings = settings
         self.store = store
         self.authenticator = authenticator
+        self.audit_worker = audit_worker
 
     def _check_request_origin(self, request: Request, audit: _RequestAudit) -> list[str]:
         peer = request.client.host if request.client else ""
@@ -221,6 +233,25 @@ class AccountBoundary:
         ):
             raise AuthError("CSRF_INVALID", 403)
 
+    async def _csrf_context(
+        self,
+        request: Request,
+        store: AuthStore,
+        path: str,
+        origins: list[str],
+        session: AuthSession | None,
+        token: str | None,
+        protected_effect: bool,
+        bearer: bool,
+    ) -> None:
+        verify = protected_effect and (not bearer or path == "/api/v1/auth/login")
+        if not verify and path not in {"/api/v1/auth/csrf", "/api/v1/auth/me"}:
+            return
+        key = await run_in_threadpool(store.hmac_key)
+        if verify:
+            self._verify_csrf(request, path, origins, key, session, token)
+        request.state.auth_key = key
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
@@ -246,7 +277,7 @@ class AccountBoundary:
         rule = lookup_rule(request.method, path)
         actor = Actor(auth_kind="unauthenticated")
         target = rule.template if rule and rule.template.startswith("/api/") else "auth"
-        audit = _RequestAudit(request, actor, target)
+        audit = _RequestAudit(request, actor, target, self.audit_worker)
         try:
             if rule and rule.access in {"device", "public"} and not account_path:
                 if path == "/api/v1/ready":
@@ -259,9 +290,9 @@ class AccountBoundary:
             store = self.store
             if not self.settings.auth_public_origin or store is None:
                 raise AuthError("ACCOUNT_SETUP_REQUIRED")
-            if not await run_in_threadpool(store.ready):
+            request.state.audit_available = await run_in_threadpool(store.request_ready)
+            if not request.state.audit_available:
                 raise AuthError("ACCOUNT_SETUP_REQUIRED")
-            key = await run_in_threadpool(store.hmac_key)
             origins = self._check_request_origin(request, audit)
             authorization = request.headers.getlist("authorization")
             token = cookie_value(request, SESSION_COOKIE)
@@ -272,14 +303,14 @@ class AccountBoundary:
             protected_effect = (
                 request.method not in {"GET", "HEAD", "OPTIONS"} or rule.external_read
             )
-            if protected_effect and (not authorization or path == "/api/v1/auth/login"):
-                self._verify_csrf(request, path, origins, key, session, token)
+            await self._csrf_context(
+                request, store, path, origins, session, token, protected_effect, bool(authorization)
+            )
             if account_path and protected_effect:
                 receive = await _buffer_account_body(request, receive)
             request.state.principal = principal
             request.state.auth_session = session
             request.state.auth_cookie = token
-            request.state.auth_key = key
             request.state.auth_source_ip = audit.source_ip
             request.state.account_boundary_verified = True
             if protected_effect and not account_path:

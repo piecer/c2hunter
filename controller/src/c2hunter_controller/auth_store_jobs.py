@@ -145,7 +145,7 @@ def finish(store: AuthStore, family: str, resource_id: str, domain_status: str) 
 
 def status(store: AuthStore, family: str, resource_id: str) -> str:
     validate_link(family, resource_id)
-    with store.db.transaction() as sql:
+    with store.db.transaction(read=True) as sql:
         row = sql.execute(
             "SELECT event_id FROM auth_job_links WHERE family=? AND resource_id=?",
             (family, resource_id),
@@ -157,7 +157,7 @@ def pending(store: AuthStore, limit: int, cursor: str | None) -> dict[str, Any]:
     store._page(limit, 0, 1000)
     if cursor is not None and not safe_id(cursor):
         raise AuthError("INVALID_CURSOR", 422)
-    with store.db.transaction() as sql:
+    with store.db.transaction(read=True) as sql:
         rows = sql.execute(
             """SELECT * FROM auth_job_links
             WHERE event_id IS NULL AND id>? ORDER BY id LIMIT ?""",
