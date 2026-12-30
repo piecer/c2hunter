@@ -342,13 +342,16 @@ LIVE/HISTORICAL 생성과 PCAP 업로드의 C2 고급 설정에서 켜거나, �
 ### 3.2.2 ANALYST_PAYLOAD_SIGNATURE (최대 80)
 
 분석가가 `C2`로 라벨링한 Flow에서 승인한 Payload signature를 새 분석 시점에 snapshot해
-적용한다. protocol, direction, 외부 service port를 공통 guard로 사용한다.
+적용한다. protocol과 direction은 필수 조건이며, 외부 서비스 포트는 일치 강도를 결정한다.
 
-- Signature hash가 Flow의 첫 번째 또는 마지막 non-empty Payload SHA-256과 같으면
+- 등록 포트 조건을 만족하고 서명이 첫 번째 또는 마지막 non-empty Payload SHA-256과 같으면
   `EXACT`: contribution 80, confidence 1.0, action `alert`.
   Evidence의 `matched_payload_position`에 `FIRST`/`LAST`를 기록한다. Structural 특징은 첫 Payload 기준이다.
   분석가가 확인한 동일 payload의 재관찰이므로 단일-host/표본 부족 감점을 적용하지 않는다.
-- exact가 아니어도 prefix hash 또는 64-bit SimHash, 길이, entropy 조건을 모두 만족하면
+- 등록 포트가 다르거나 관측되지 않아도 첫 번째 또는 마지막 전체 해시가 같으면
+  `PAYLOAD_ONLY`: 기본 80 × 0.2 = 16점, confidence 0.2, action `monitor`. 여러 건도 이 모드의
+  합산 기본 상한은 16점이고 감점은 유지한다. 포트만 일치하거나 다른 포트에서 구조만 비슷하면 0점이다.
+- 등록 포트 조건을 만족하면서 전체 해시는 다르지만 (접두부 또는 64-bit SimHash), 길이, entropy 조건을 만족하면
   `STRUCTURAL`: contribution 60, confidence 0.7, action `monitor`. 단일-host 감점은 유지한다.
 
 원문 Payload는 signature에 저장하지 않는다. Evidence에는 signature ID/version, match mode,

@@ -18,7 +18,7 @@ Payload 및 통신 문맥에서 설명 가능한 특징 프로파일을 만든�
   → 정규화된 Flow와 비가역 Payload 특징
   → 분석가 C2/BENIGN 라벨
   → 버전이 고정된 Payload signature
-  → 향후 Flow의 exact/structural match
+  → 향후 Flow의 EXACT / PAYLOAD_ONLY / STRUCTURAL 판정
   → 외부 상대 IP Candidate와 설명 가능한 Evidence
 ```
 
@@ -148,7 +148,7 @@ Flow와 혼용하지 않는다.
 }
 ```
 
-- 생성 시 source Flow의 protocol, direction, 외부 service port를 기본 guard로 사용한다.
+- 생성 시 원본 Flow의 protocol, direction, 외부 서비스 포트를 기록한다.
 - `enabled=false`는 탐지에서 제외하지만 provenance와 과거 결과는 유지한다.
 - 삭제는 현재 signature를 제거하며 UI에서 명시적 확인이 필요하다. 되돌릴 수 없고 기존
   완료 분석의 snapshot은 변경하지 않는다. 일시 중단에는 비활성화를 사용한다.
@@ -161,12 +161,13 @@ Flow와 혼용하지 않는다.
 
 - Flow의 한쪽은 `internal_networks` 내부, 다른 쪽은 외부여야 한다.
 - protocol은 같아야 한다.
-- signature에 service port가 있으면 외부 상대의 service port가 같아야 한다.
+- 외부 서비스 포트(송신은 목적지, 수신은 출발지)는 한 Flow 안에서 비교한다. 포트만으로는 가점이 없다.
+- 서비스 포트를 지정하지 않은 기존 서명은 포트를 제한하지 않는 조건을 유지한다.
 - signature에 direction이 있으면 Flow direction이 같아야 한다.
 
 ### 8.2 EXACT
 
-Signature hash가 Flow의 `payload_hash` 또는 `last_payload_hash`와 같으면 `EXACT`다.
+포트 조건을 만족하고 서명 해시가 Flow의 `payload_hash` 또는 `last_payload_hash`와 같으면 `EXACT`다.
 Evidence의 `matched_payload_position`에 일치 위치 `FIRST` 또는 `LAST`를 기록한다.
 
 - Evidence confidence: `1.0`
@@ -174,22 +175,42 @@ Evidence의 `matched_payload_position`에 일치 위치 `FIRST` 또는 `LAST`를
 - 단일 내부 호스트 감점은 적용하지 않는다.
 - 결과 action: `alert`
 
-### 8.3 STRUCTURAL
+### 8.3 PAYLOAD_ONLY
 
-exact가 아니고 다음을 모두 만족하면 `STRUCTURAL`이다.
+등록 포트와 다르거나 관측 포트가 누락됐어도 첫 번째 또는 마지막 전체 페이로드 해시가 같으면
+`PAYLOAD_ONLY`다. 단순히 접두부나 SimHash가 비슷한 경우에는 포트 제약을 완화하지 않는다.
 
-1. `payload_prefix_hash` 일치 또는 SimHash Hamming distance `<= 8`
+- 기본 기여도 `80 × 0.2 = 16`, confidence `0.2`, action `monitor`, `analyst_confirmed=false`.
+- 같은 평가 단위에 여러 약한 서명이 있으면 ID와 관측 근거를 모두 보존하고 합산 기여도는 16점으로 제한한다.
+  이후 실행별 탐지기 가중치를 적용한다. 단일 호스트·표본 부족·대용량 감점과 후보 최소 점수는 그대로다.
+  예를 들어 단일 호스트에서 이 신호만 발견하면 16점에서 20점을 감점해 최종 0점이 될 수 있다.
+
+### 8.4 STRUCTURAL
+
+포트 조건을 만족하되 전체 해시가 일치하지 않고 다음을 모두 만족하면 `STRUCTURAL`이다.
+
+1. `payload_prefix_hash` 일치 또는 SimHash Hamming distance가 지정한 한도 이하(기본 `8`)
 2. 길이 차이가 `max(16 bytes, source_length × 15%)` 이하
 3. entropy 차이가 `<= 0.75`
 4. 비교 가능한 Payload 특징이 3개 이상
 
 - Evidence confidence: `0.7`
-- 기본 contribution/cap: `60`
+- 기본 contribution: `60` (`80 × 0.75`)
 - 단일 내부 호스트 감점은 유지한다.
 - 결과 action: `monitor`
 
-모든 Evidence metrics에는 비교한 필드, Hamming distance, 길이/entropy 차이,
-signature ID/version, match mode를 포함한다.
+`similarity_basis_counts`는 전체 지지 Flow를 SimHash만 통과(`SIMHASH`), 접두부만 통과(`PREFIX`),
+둘 다 통과(`PREFIX_AND_SIMHASH`)로 나눠 센다. 예시 `comparisons`는 20개까지만 제공한다.
+접두부만 일치하면 SimHash가 허용 거리 밖이어도 구조 유사로 분류될 수 있다. 짧은 코드나 공통 헤더가
+많은 서비스에서는 길이·엔트로피와 다른 근거를 함께 확인한다. 이 수치는 악성 확률이 아니다.
+
+### 8.5 집계
+
+`analyst_payload_signature` 1.1.0은 같은 상대 IP·서명 ID에서 제외 정책 적용 후 남은 근거 중
+`EXACT` → `STRUCTURAL` → `PAYLOAD_ONLY` 순으로 한 종류만 채택한다. 약한 일치의 호스트나
+표본을 더 강한 근거에 합치지 않는다. 등록 포트는 `signature_service_port`, 관측 포트는 각 비교의
+`service_port`, 기본 배율은 `match_weight`에 기록한다. 서명 유형 전체 기본 상한은 80점이다.
+이미 저장된 결과는 다시 계산하지 않는다.
 
 ## 9. 기존 탐지 개선
 
@@ -237,7 +258,7 @@ Flow 자체를 찾지 못하면 `404 FLOW_NOT_FOUND`다.
 
 - `HGD-001`: 동일 Payload hash의 다른 외부 IP Flow가 exact signature로 Candidate가 된다.
 - `HGD-002`: 소규모 byte 변형은 structural 조건을 충족하면 Candidate가 된다.
-- `HGD-003`: protocol/port guard가 다른 Flow는 같은 Payload 특징이어도 일치하지 않는다.
+- `HGD-003`: 프로토콜·방향 불일치는 제외한다. 다른 포트에서는 동일 페이로드만 0.2배로 인정한다.
 - `HGD-004`: BENIGN exact conflict는 활성 signature로 생성되지 않는다.
 - `HGD-005`: 비활성 signature는 새 분석에서 Evidence를 만들지 않는다.
 - `HGD-006`: 라벨과 signature에 source job/flow 및 버전이 남는다.

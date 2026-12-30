@@ -20,6 +20,9 @@ from ._detector_common import (
 # Explicit re-exports retain the registry import surface. Detectors defined here
 # intentionally resolve _groups here too, preserving the existing monkeypatch seam.
 from ._detector_common import (
+    ANALYST_SIGNATURE_VERSION as ANALYST_SIGNATURE_VERSION,
+)
+from ._detector_common import (
     DIRECTIONAL_BEACON_DETECTOR_VERSION as DIRECTIONAL_BEACON_DETECTOR_VERSION,
 )
 from ._detector_common import (
@@ -69,6 +72,7 @@ from .detector_beacons import (
 )
 from .domain import AnalysisContext, Detector, Evidence, Flow
 from .payload_features import simhash_hamming_distance
+from .scoring import CAPS, PAYLOAD_ONLY_WEIGHT
 from .service_scoring import evidence_addresses
 from .tcp_sessions import (
     MAX_SYN_RETRY_EPISODES_PER_CONNECTION,
@@ -272,10 +276,28 @@ class NonWellKnownPortDetector:
         return result
 
 
+_SignatureRow = tuple[str, Flow, str, dict[str, object], Mapping[str, object]]
+_SIGNATURE_MODES: dict[str, tuple[float, float, str, tuple[str, ...]]] = {
+    "EXACT": (1.0, 1.0, "분석가가 승인한 Payload signature와 정확히 일치", ()),
+    "STRUCTURAL": (
+        0.75,
+        0.7,
+        "분석가가 승인한 Payload signature의 구조 특징과 일치",
+        ("structural_match_review",),
+    ),
+    "PAYLOAD_ONLY": (
+        PAYLOAD_ONLY_WEIGHT,
+        0.2,
+        "페이로드는 동일하지만 등록한 서비스 포트와의 일치는 확인되지 않음",
+        ("payload_only_match_review",),
+    ),
+}
+
+
 @dataclass(frozen=True)
 class AnalystPayloadSignatureDetector:
     name: str = "analyst_payload_signature"
-    version: str = "1.0.0"
+    version: str = ANALYST_SIGNATURE_VERSION
 
     def analyze(self, context: AnalysisContext) -> list[Evidence]:
         raw_signatures = context.parameters.get("payload_signatures", ())
@@ -284,9 +306,7 @@ class AnalystPayloadSignatureDetector:
         signatures = [
             item for item in raw_signatures if isinstance(item, Mapping) and item.get("enabled")
         ]
-        matched: dict[
-            tuple[str, str], list[tuple[str, Flow, str, dict[str, object], Mapping[str, object]]]
-        ] = defaultdict(list)
+        matched: dict[tuple[str, str], list[_SignatureRow]] = defaultdict(list)
         addresses = context._service_addresses()
         for flow in context.scoped_flows():
             role = _candidate_host(context, flow, addresses)
@@ -307,39 +327,20 @@ class AnalystPayloadSignatureDetector:
         for (candidate, _signature_id), values in matched.items():
             selected = _signature_support(context, values)
             mode = selected[0][2]
+            weight, confidence, description, warnings = _SIGNATURE_MODES[mode]
             rows = [(host, flow) for host, flow, *_rest in selected]
-            signature = selected[0][4]
-            comparisons = [value[3] for value in selected]
-            raw_version = signature.get("version", 1)
-            if not isinstance(raw_version, int | float | str):
-                raw_version = 1
-            sig_metrics: dict[str, object] = {
-                "signature_id": str(signature["id"]),
-                "signature_name": str(signature.get("name", signature["id"])),
-                "signature_version": int(raw_version),  # type: ignore
-                "match_mode": mode,
-                "matched_flow_count": len(selected),
-                "sample_count": len(selected),
-                "action": "alert" if mode == "EXACT" else "monitor",
-                "comparisons": comparisons[:20],
-                "analyst_confirmed": mode == "EXACT",
-            }
             result.append(
                 _base_evidence(
                     candidate,
                     "ANALYST_PAYLOAD_SIGNATURE",
                     self.name,
-                    80 if mode == "EXACT" else 60,
+                    CAPS["ANALYST_PAYLOAD_SIGNATURE"] * weight,
                     rows,
-                    sig_metrics,
-                    (
-                        "분석가가 승인한 Payload signature와 정확히 일치"
-                        if mode == "EXACT"
-                        else "분석가가 승인한 Payload signature의 구조 특징과 일치"
-                    ),
+                    _signature_metrics(selected, mode, weight),
+                    description,
                     context=context,
-                    confidence=1.0 if mode == "EXACT" else 0.7,
-                    warnings=() if mode == "EXACT" else ("structural_match_review",),
+                    confidence=confidence,
+                    warnings=warnings,
                 )
             )
             _note_signature_scope(context, result[-1], values)
@@ -355,98 +356,133 @@ class AnalystPayloadSignatureDetector:
         direction = str(signature.get("direction", "")).upper()
         if direction and flow.direction.upper() != direction:
             return None
-        raw_service_port = signature.get("service_port")
-        if raw_service_port is not None and _service_port(context, flow) != int(  # type: ignore
-            raw_service_port
-        ):
-            return None
-
         signature_hash = str(signature.get("payload_hash") or "")
-        flow_hashes = {value for value in (flow.payload_hash, flow.last_payload_hash) if value}
-        if signature_hash and signature_hash in flow_hashes:
+        port = _service_port(context, flow)
+        expected = signature.get("service_port")
+        # A signature with no port constraint remains a wildcard, not a mismatch.
+        port_ok = expected is None or port == int(expected)  # type: ignore[call-overload]
+        if signature_hash and signature_hash in (flow.payload_hash, flow.last_payload_hash):
+            flow_hashes = {value for value in (flow.payload_hash, flow.last_payload_hash) if value}
             return (
-                "EXACT",
+                "EXACT" if port_ok else "PAYLOAD_ONLY",
                 {
                     "matched_payload_hash": signature_hash,
                     "matched_payload_position": (
                         "FIRST" if flow.payload_hash == signature_hash else "LAST"
                     ),
                     "flow_payload_hashes": tuple(sorted(flow_hashes)),
-                    "service_port": _service_port(context, flow),
+                    "service_port": port,
                 },
             )
+        if not port_ok:
+            return None
+        return _structural_match(flow, signature, port)
 
-        feature_version = signature.get("payload_feature_version")
-        if feature_version and flow.payload_feature_version != str(feature_version):
-            return None
-        prefix_match = bool(
-            signature.get("payload_prefix_hash")
-            and flow.payload_prefix_hash == str(signature["payload_prefix_hash"])
-        )
-        simhash_distance: int | None = None
-        if signature.get("payload_simhash") and flow.payload_simhash:
-            try:
-                simhash_distance = simhash_hamming_distance(
-                    str(signature["payload_simhash"]), flow.payload_simhash
-                )
-            except ValueError:
-                return None
-        max_distance = int(signature.get("simhash_max_distance", 8))  # type: ignore
-        strong_content = prefix_match or (
-            simhash_distance is not None and simhash_distance <= max_distance
-        )
-        if not strong_content:
-            return None
 
-        raw_length = signature.get("payload_length")
-        raw_entropy = signature.get("payload_entropy")
-        if (
-            raw_length is None
-            or flow.payload_length is None
-            or raw_entropy is None
-            or flow.payload_entropy is None
-        ):
-            return None
-        source_length = int(raw_length)  # type: ignore
-        length_difference = abs(flow.payload_length - source_length)
-        length_tolerance = max(
-            16,
-            round(source_length * float(signature.get("length_tolerance_ratio", 0.15))),  # type: ignore
+def _signature_metrics(
+    selected: list[_SignatureRow], mode: str, weight: float
+) -> dict[str, object]:
+    signature = selected[0][4]
+    raw_version = signature.get("version", 1)
+    if not isinstance(raw_version, int | float | str):
+        raw_version = 1
+    metrics: dict[str, object] = {
+        "signature_name": str(signature.get("name", signature["id"])),
+        "match_mode": mode,
+        "match_weight": weight,
+        "signature_service_port": signature.get("service_port"),
+        "signature_id": str(signature["id"]),
+        "signature_version": int(raw_version),
+        "matched_flow_count": len(selected),
+        "sample_count": len(selected),
+        "action": "alert" if mode == "EXACT" else "monitor",
+        "comparisons": [value[3] for value in selected[:20]],
+        "analyst_confirmed": mode == "EXACT",
+    }
+    if mode == "STRUCTURAL":
+        # Count every contributing observation, not just the displayed examples.
+        metrics["similarity_basis_counts"] = dict(
+            Counter(row[3]["similarity_basis"] for row in selected)
         )
-        entropy_difference = abs(flow.payload_entropy - float(raw_entropy))  # type: ignore
-        entropy_tolerance = float(signature.get("entropy_tolerance", 0.75))  # type: ignore
-        if length_difference > length_tolerance or entropy_difference > entropy_tolerance:
-            return None
-        comparable = (
-            3
-            + int(simhash_distance is not None)
-            + int(
-                flow.payload_printable_ratio is not None
-                and signature.get("payload_printable_ratio") is not None
+    return metrics
+
+
+def _similarity_basis(flow: Flow, signature: Mapping[str, object]) -> dict[str, object] | None:
+    version = signature.get("payload_feature_version")
+    if version and flow.payload_feature_version != str(version):
+        return None
+    prefix = bool(
+        signature.get("payload_prefix_hash")
+        and flow.payload_prefix_hash == str(signature["payload_prefix_hash"])
+    )
+    distance = None
+    if signature.get("payload_simhash") and flow.payload_simhash:
+        try:
+            distance = simhash_hamming_distance(
+                str(signature["payload_simhash"]), flow.payload_simhash
             )
-        )
-        if comparable < 3:
+        except ValueError:
             return None
-        return (
-            "STRUCTURAL",
-            {
-                "prefix_match": prefix_match,
-                "simhash_distance": simhash_distance,
-                "simhash_max_distance": max_distance,
-                "length_difference": length_difference,
-                "length_tolerance": length_tolerance,
-                "entropy_difference": round(entropy_difference, 4),
-                "entropy_tolerance": entropy_tolerance,
-                "comparable_features": comparable,
-                "service_port": _service_port(context, flow),
-            },
-        )
+    threshold = int(str(signature.get("simhash_max_distance", 8)))
+    similar = distance is not None and distance <= threshold
+    if not (prefix or similar):
+        return None
+    basis = "PREFIX_AND_SIMHASH" if prefix and similar else "PREFIX" if prefix else "SIMHASH"
+    return {
+        "similarity_basis": basis,
+        "prefix_match": prefix,
+        "simhash_distance": distance,
+        "simhash_max_distance": threshold,
+    }
+
+
+def _structural_match(
+    flow: Flow, signature: Mapping[str, object], port: int | None
+) -> tuple[str, dict[str, object]] | None:
+    content = _similarity_basis(flow, signature)
+    if content is None:
+        return None
+    raw_length = signature.get("payload_length")
+    raw_entropy = signature.get("payload_entropy")
+    if (
+        raw_length is None
+        or flow.payload_length is None
+        or raw_entropy is None
+        or flow.payload_entropy is None
+    ):
+        return None
+    source_length = int(str(raw_length))
+    length_difference = abs(flow.payload_length - source_length)
+    length_ratio = float(str(signature.get("length_tolerance_ratio", 0.15)))
+    length_tolerance = max(16, round(source_length * length_ratio))
+    entropy_difference = abs(flow.payload_entropy - float(str(raw_entropy)))
+    entropy_tolerance = float(str(signature.get("entropy_tolerance", 0.75)))
+    if length_difference > length_tolerance or entropy_difference > entropy_tolerance:
+        return None
+    printable = (
+        flow.payload_printable_ratio is not None
+        and signature.get("payload_printable_ratio") is not None
+    )
+    return (
+        "STRUCTURAL",
+        {
+            **content,
+            "length_difference": length_difference,
+            "length_tolerance": length_tolerance,
+            "entropy_difference": round(entropy_difference, 4),
+            "entropy_tolerance": entropy_tolerance,
+            "comparable_features": 3
+            + int(content["simhash_distance"] is not None)
+            + int(printable),
+            "service_port": port,
+        },
+    )
 
 
 def _note_signature_scope(
     context: AnalysisContext,
     item: Evidence,
-    values: list[tuple[str, Flow, str, dict[str, object], Mapping[str, object]]],
+    values: list[_SignatureRow],
 ) -> None:
     # Filtering a cross-service match may retain the signature but cannot turn it
     # into independent TCP corroboration. Keep this fact off the public evidence.
@@ -463,14 +499,15 @@ def _note_signature_scope(
 
 def _signature_support(
     context: AnalysisContext,
-    values: list[tuple[str, Flow, str, dict[str, object], Mapping[str, object]]],
-) -> list[tuple[str, Flow, str, dict[str, object], Mapping[str, object]]]:
+    values: list[_SignatureRow],
+) -> list[_SignatureRow]:
     excluded = _observation_matches(context)
     # Preserve a wholly matched group so the post-gate trace can record its
-    # suppression. Otherwise resolve EXACT vs STRUCTURAL only on surviving rows.
+    # suppression. Rank only surviving rows; weaker modes cannot lend samples.
     if excluded:
         values = [value for value in values if id(value[1]) not in excluded] or values
-    return [value for value in values if value[2] == "EXACT"] or values
+    strongest = max((row[2] for row in values), key=lambda mode: _SIGNATURE_MODES[mode][0])
+    return [row for row in values if row[2] == strongest]
 
 
 def _synchronized_groups(

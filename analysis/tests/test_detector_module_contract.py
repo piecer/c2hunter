@@ -369,7 +369,7 @@ def test_default_registry_order_versions_classes_and_bound_instances_are_preserv
         ("non_well_known_port", "1.2.0"),
         ("periodic_beacon", "1.3.0"),
         ("single_host_composite_beacon", "1.5.0"),
-        ("analyst_payload_signature", "1.0.0"),
+        ("analyst_payload_signature", "1.1.0"),
         ("synchronized_communication", "1.2.0"),
         ("command_attack_correlation", "1.2.0"),
         ("persistence_rarity", "1.2.0"),

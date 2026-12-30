@@ -54,6 +54,8 @@ const metricLabels: Record<string, string> = {
   outbound_initiated_connections: '내부 시작 연결 수',
   established_connections: '성립된 연결 수',
   qualified_tcp_connections: '검증된 TCP 연결 수',
+  match_weight: '서명 일치 가중치', signature_service_port: '등록 서비스 포트', similarity_basis: '구조 유사 근거',
+  similarity_basis_counts: '근거별 구조 유사 흐름 수',
   scan_suppressed_connections: '스캔 억제 연결 수',
   event_size_coefficient_of_variation: '이벤트 크기 변동계수',
   event_payload_coefficient_of_variation: '이벤트 페이로드 변동계수',
@@ -78,6 +80,6 @@ export const adjustmentLabel = (kind: unknown, language: ReportLanguage = 'ko') 
 };
 
 export const localizedMetricValue = (value: unknown) => {
-  const labels: Record<string, string> = { EXACT: '정확 일치', STRUCTURAL: '구조 유사', FIRST: '첫 페이로드', LAST: '마지막 페이로드', NO_COMPLETION_OBSERVED: '세션 성립 미관찰', REFUSED_OR_RESET_OBSERVED: 'RST 응답 관찰', PEER_RESPONSE_OBSERVED: 'Peer 응답 관찰', LOCAL_ACK_OBSERVED: 'Local ACK 관찰', ESTABLISHED_OBSERVED: '세션 성립 관찰', SYN_TRANSMISSION_OBSERVATIONS: 'SYN 전송 관측', observation_budget_exceeded: '관측 예산 초과', episode_budget_exceeded: '에피소드 예산 초과', candidate_evidence_budget_exceeded: '후보 evidence 예산 초과', analysis_evidence_budget_exceeded: '분석 evidence 예산 초과', alert: '경고', monitor: '관찰', HIGH: '높음', LOW: '낮음' };
+  const labels: Record<string, string> = { EXACT: '정확 일치', PAYLOAD_ONLY: '페이로드만 일치', STRUCTURAL: '구조 유사', FIRST: '첫 페이로드', LAST: '마지막 페이로드', NO_COMPLETION_OBSERVED: '세션 성립 미관찰', REFUSED_OR_RESET_OBSERVED: 'RST 응답 관찰', PEER_RESPONSE_OBSERVED: 'Peer 응답 관찰', LOCAL_ACK_OBSERVED: 'Local ACK 관찰', ESTABLISHED_OBSERVED: '세션 성립 관찰', SYN_TRANSMISSION_OBSERVATIONS: 'SYN 전송 관측', observation_budget_exceeded: '관측 예산 초과', episode_budget_exceeded: '에피소드 예산 초과', candidate_evidence_budget_exceeded: '후보 evidence 예산 초과', analysis_evidence_budget_exceeded: '분석 evidence 예산 초과', alert: '경고', monitor: '관찰', HIGH: '높음', LOW: '낮음' };
   return typeof value === 'string' && labels[value] ? labels[value] : formatValue(value);
 };

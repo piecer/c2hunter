@@ -1558,6 +1558,7 @@ describe('C2Hunter UI', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     expect(await screen.findByRole('table', { name: 'Payload signatures' })).toBeInTheDocument();
+    expect(screen.getByText(/×1\.0.*80.*×0\.2.*16/)).toBeVisible();
     await userEvent.click(screen.getByRole('button', { name: 'Disable TCP beacon payload' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/v1/payload-signatures/signature-1', expect.objectContaining({ method: 'PATCH' })));
     const call = fetchMock.mock.calls.find(([url, init]) => url === '/api/v1/payload-signatures/signature-1' && init?.method === 'PATCH');
