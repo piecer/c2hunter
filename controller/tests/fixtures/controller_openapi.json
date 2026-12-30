@@ -3514,6 +3514,12 @@
             ],
             "title": "Entropy Tolerance"
           },
+          "exact_match_weight": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Exact Match Weight",
+            "type": "number"
+          },
           "length_tolerance_ratio": {
             "anyOf": [
               {
@@ -3540,6 +3546,18 @@
             ],
             "title": "Name"
           },
+          "payload_only_weight": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Payload Only Weight",
+            "type": "number"
+          },
+          "prefix_only_weight": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Prefix Only Weight",
+            "type": "number"
+          },
           "simhash_max_distance": {
             "anyOf": [
               {
@@ -3552,6 +3570,12 @@
               }
             ],
             "title": "Simhash Max Distance"
+          },
+          "simhash_weight": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Simhash Weight",
+            "type": "number"
           }
         },
         "title": "PayloadSignatureUpdate",

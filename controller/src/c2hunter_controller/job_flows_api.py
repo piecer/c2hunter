@@ -9,6 +9,7 @@ from typing import Annotated, Any, Protocol
 
 from c2hunter_analysis.c2_input import select_target_records
 from c2hunter_analysis.pcap import PcapParseError, find_pcap_record
+from c2hunter_analysis.scoring import DEFAULT_SIGNATURE_WEIGHTS
 from fastapi import APIRouter, Depends, Query
 
 from . import repository_domain_ports as domain
@@ -284,6 +285,7 @@ def job_flows_router(
                 "length_tolerance_ratio": 0.15,
                 "entropy_tolerance": 0.75,
                 "simhash_max_distance": 8,
+                **DEFAULT_SIGNATURE_WEIGHTS,
                 "created_by": reviewer.subject,
                 "created_at": now,
                 "updated_at": now,

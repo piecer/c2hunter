@@ -836,7 +836,7 @@ IDN 표기는 거부한다. IDN은 표준 라이브러리로 손실 없이 왕�
 | Method | Path | Status | 설명 |
 |--------|------|--------|------|
 | `GET` | `/api/v1/payload-signatures` | 200 | 모든 시그니처 목록 |
-| `PATCH` | `/api/v1/payload-signatures/{id}` | 200 | 활성화/임계값 수정 |
+| `PATCH` | `/api/v1/payload-signatures/{id}` | 200 | 활성화/임계값/가중치 수정 |
 | `DELETE` | `/api/v1/payload-signatures/{id}` | 200 | 삭제 결과 반환 |
 
 **Request body (`PayloadSignatureUpdate`)**:
@@ -848,9 +848,18 @@ IDN 표기는 거부한다. IDN은 표준 라이브러리로 손실 없이 왕�
   "enabled": true,                    // 활성화 여부 (선택)
   "length_tolerance_ratio": 0.1,     // 길이 허용 범위 비율 (0–1, 선택)
   "entropy_tolerance": 0.5,          // 엔트로피 허용 차이 (0–4, 선택)
-  "simhash_max_distance": 6          // 구조적 매칭 최대 해밍 거리 (0–32, 선택)
+  "simhash_max_distance": 6,         // 구조적 매칭 최대 해밍 거리 (0–32, 선택)
+  "exact_match_weight": 1.0,         // 포트 조건과 전체 해시 일치
+  "payload_only_weight": 0.2,        // 포트 조건 불일치, 전체 해시 일치
+  "simhash_weight": 0.75,            // SimHash 통과 (접두부 일치 포함)
+  "prefix_only_weight": 0.75         // 접두부만 통과
 }
 ```
+
+각 배율은 선택 사항이다. 0~1의 유한한 JSON 숫자만 허용한다. `null`, 문자열, 불리언은 거부한다.
+생략하면 기존 값을 유지하며 배율이 없는 이전 서명에는 위의 배율 기본값을 적용한다. 0은 해당 일치 방식을
+끄며 다른 방식으로 대체하지 않는다. 예를 들어 `{"simhash_weight": 0.4}`만 전송하면 SimHash 통과 시
+기본 기여도는 32점이 된다. [점수 적용 순서](human-guided-detection.md#8-match-판정)를 참고한다.
 
 > **주의**: 요청 body는 `extra="forbid"`이다. 알려진 필드가 아닌 값은 422 응답으로 거부된다. 최소 하나의 필드를 지정해야 한다.
 

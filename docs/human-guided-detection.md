@@ -45,7 +45,7 @@ Payload 및 통신 문맥에서 설명 가능한 특징 프로파일을 만든�
    label/signature snapshot에는 원문 sample을 포함하지 않는다.
 3. Flow를 `C2` 또는 `BENIGN`으로 라벨링한다.
 4. `C2` 라벨에서 Payload signature를 생성한다.
-5. signature를 조회, 이름/설명 수정, 활성화/비활성화하거나 삭제한다.
+5. signature를 조회하고 이름·설명·일치 가중치·임계값을 수정하거나 활성화·비활성화·삭제한다.
 6. 활성 signature snapshot을 새 분석 또는 재분석에 포함한다.
 7. signature 일치 Flow의 외부 상대 IP를 Candidate로 생성한다.
 8. exact와 structural match를 서로 다른 confidence와 점수로 표시한다.
@@ -143,6 +143,10 @@ Flow와 혼용하지 않는다.
   "length_tolerance_ratio": 0.15,
   "entropy_tolerance": 0.75,
   "simhash_max_distance": 8,
+  "exact_match_weight": 1.0,
+  "payload_only_weight": 0.2,
+  "simhash_weight": 0.75,
+  "prefix_only_weight": 0.75,
   "created_at": "ISO-8601",
   "updated_at": "ISO-8601"
 }
@@ -156,6 +160,24 @@ Flow와 혼용하지 않는다.
 - signature는 monitor/alert용이다. 별도 검증 없이 block rule로 승격하지 않는다.
 
 ## 8. Match 판정
+
+### 서명별 점수 설정
+
+`Payload signatures → Edit`에서 임계값과 별도로 네 가지 배율(0~1)을 조정한다. 입력 중 보이는 점수는
+`80 × 배율`이며 후보의 최종 점수는 아니다. **기본 배율 복원**은 배율 입력만 되돌린다. `Save signature`로
+저장해야 다음 분석에 반영되며 `Cancel`은 변경을 버린다. 값이 없는 이전 서명은 아래 기본값을 사용한다.
+
+| 필드 | 적용 조건 | 기본값 | 기본 기여도 |
+| --- | --- | ---: | ---: |
+| `exact_match_weight` | 전체 해시와 등록 포트 조건 일치 | 1.0 | 80 |
+| `payload_only_weight` | 전체 해시만 일치, 등록 포트와 다르거나 관측 불가 | 0.2 | 16 |
+| `simhash_weight` | 구조 유사 중 SimHash 통과 (접두부까지 일치한 경우 포함) | 0.75 | 60 |
+| `prefix_only_weight` | 구조 유사 중 접두부만 통과 | 0.75 | 60 |
+
+배율 0은 해당 판정을 끈다. 같은 Flow와 같은 서명에서 다른 조건으로 재가산하지 않는다.
+예를 들어 두 구조 조건을 모두 만족해도 `simhash_weight=0`이면 접두부 점수를 대신 주지 않는다.
+공통 헤더만 같은 통신을 제외하려면 `prefix_only_weight=0`을 사용한다. `simhash_max_distance`는
+일치 여부를 결정하는 허용 거리이며 배율이 아니다. 배율은 신뢰도, 조치 또는 탐지기 전체 가중치를 바꾸지 않는다.
 
 ### 8.1 공통 guard
 
@@ -181,7 +203,7 @@ Evidence의 `matched_payload_position`에 일치 위치 `FIRST` 또는 `LAST`를
 `PAYLOAD_ONLY`다. 단순히 접두부나 SimHash가 비슷한 경우에는 포트 제약을 완화하지 않는다.
 
 - 기본 기여도 `80 × 0.2 = 16`, confidence `0.2`, action `monitor`, `analyst_confirmed=false`.
-- 같은 평가 단위에 여러 약한 서명이 있으면 ID와 관측 근거를 모두 보존하고 합산 기여도는 16점으로 제한한다.
+- 같은 평가 단위에 여러 `PAYLOAD_ONLY` 근거가 있으면 ID와 근거를 보존하되 그중 가장 높은 기여도만 한 번 적용한다.
   이후 실행별 탐지기 가중치를 적용한다. 단일 호스트·표본 부족·대용량 감점과 후보 최소 점수는 그대로다.
   예를 들어 단일 호스트에서 이 신호만 발견하면 16점에서 20점을 감점해 최종 0점이 될 수 있다.
 
@@ -206,10 +228,10 @@ Evidence의 `matched_payload_position`에 일치 위치 `FIRST` 또는 `LAST`를
 
 ### 8.5 집계
 
-`analyst_payload_signature` 1.1.0은 같은 상대 IP·서명 ID에서 제외 정책 적용 후 남은 근거 중
-`EXACT` → `STRUCTURAL` → `PAYLOAD_ONLY` 순으로 한 종류만 채택한다. 약한 일치의 호스트나
-표본을 더 강한 근거에 합치지 않는다. 등록 포트는 `signature_service_port`, 관측 포트는 각 비교의
-`service_port`, 기본 배율은 `match_weight`에 기록한다. 서명 유형 전체 기본 상한은 80점이다.
+`analyst_payload_signature` 1.2.0은 같은 상대 IP·서명 ID에서 제외 정책 적용 후 남은 근거 중
+가장 높은 배율을 채택한다. 동률이면 `EXACT` → `STRUCTURAL` → `PAYLOAD_ONLY` 순이다.
+채택된 방식·배율의 Flow만 호스트와 표본 수에 반영한다. 등록 포트는 `signature_service_port`, 관측 포트는 각 비교의
+`service_port`, 실제 적용 배율은 `match_weight`에 기록한다. 서명 유형 전체 기본 상한은 80점이다.
 이미 저장된 결과는 다시 계산하지 않는다.
 
 ## 9. 기존 탐지 개선

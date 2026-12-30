@@ -216,7 +216,7 @@ def test_payload_only_requires_matching_bytes_not_just_a_port_or_similarity(
         other = replace(other, payload_hash="0" * 64, last_payload_hash=source.payload_hash)
     detector = AnalystPayloadSignatureDetector()
     (weak,) = detector.analyze(context([other, other], payload_signatures=[signature]))
-    assert weak.version == detector.version == "1.1.0"
+    assert weak.version == detector.version == "1.2.0"
     assert weak.metrics["match_mode"] == "PAYLOAD_ONLY"
     assert weak.metrics["match_weight"] == 0.2 and weak.contribution == 16
     assert weak.metrics["signature_service_port"] == 443
@@ -282,6 +282,105 @@ def test_signature_structural_basis_and_weak_precedence() -> None:
     assert group.metrics["matched_flow_count"] == 21
     assert not group.metrics["analyst_confirmed"]
     assert "structural_match_review" in group.warnings
+
+
+@pytest.mark.parametrize(
+    "mode,basis,field",
+    [
+        ("EXACT", None, "exact_match_weight"),
+        ("PAYLOAD_ONLY", None, "payload_only_weight"),
+        ("STRUCTURAL", "SIMHASH", "simhash_weight"),
+        ("STRUCTURAL", "PREFIX_AND_SIMHASH", "simhash_weight"),
+        ("STRUCTURAL", "PREFIX", "prefix_only_weight"),
+    ],
+)
+def test_signature_weights_are_independent_and_zero_cannot_fall_through(mode, basis, field):
+    saved = extract_payload_features(b"report status example").as_dict()
+    signature = dict(id="weight", enabled=True, service_port=443, **saved)
+    port = 8443 if mode == "PAYLOAD_ONLY" else 443
+    row = replace(flow(0, "10.0.0.1", port=port), **saved)
+    if basis:
+        row = replace(row, payload_hash="d" * 64)
+    if basis == "PREFIX":
+        row = replace(row, payload_simhash=None)
+    if basis == "SIMHASH":
+        row = replace(row, payload_prefix_hash=None)
+    detector = AnalystPayloadSignatureDetector()
+    for weight in (0.35, 1, 0):
+        signature[field] = weight
+        items = detector.analyze(context([row], payload_signatures=[signature]))
+        if weight == 0:
+            assert not items
+            continue
+        (item,) = items
+        assert item.metrics["match_mode"] == mode
+        assert item.metrics["match_weight"] == weight
+        assert item.metrics["analyst_confirmed"] is (mode == "EXACT")
+        assert item.contribution == 80 * weight
+        assert item.metrics["comparisons"][0].get("similarity_basis") == basis
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_signature_picks_one_enabled_tier_without_borrowing_other_samples(reverse):
+    features = extract_payload_features(b"status protocol test").as_dict()
+    signature = dict(
+        id="mixed",
+        enabled=True,
+        service_port=443,
+        exact_match_weight=0.1,
+        simhash_weight=0.45,
+        prefix_only_weight=0.35,
+        payload_only_weight=0.25,
+        **features,
+    )
+    exact = replace(flow(0, "10.0.0.1", port=443), **features)
+    both = replace(exact, source_ip="10.0.0.2", payload_hash="a" * 64)
+    prefix = replace(both, source_ip="10.0.0.3", payload_simhash=None)
+    weak = replace(exact, source_ip="10.0.0.4", destination_port=4444)
+    rows = [exact, prefix, both, weak]
+    if reverse:
+        rows.reverse()
+    for field, host, points in (
+        ("simhash_weight", both.source_ip, 36),
+        ("prefix_only_weight", prefix.source_ip, 28),
+        ("payload_only_weight", weak.source_ip, 20),
+        ("exact_match_weight", exact.source_ip, 8),
+    ):
+        (hit,) = AnalystPayloadSignatureDetector().analyze(
+            context(rows, payload_signatures=[signature])
+        )
+        assert hit.hosts == (host,) and hit.contribution == points
+        assert hit.metrics["sample_count"] == 1
+        signature[field] = 0
+    assert not AnalystPayloadSignatureDetector().analyze(
+        context(rows, payload_signatures=[signature])
+    )
+
+
+def test_equal_signature_weights_prefer_exact_then_structural_then_payload_only():
+    payload = extract_payload_features(b"status protocol test")
+    assert payload is not None
+    features = payload.as_dict()
+    signature = dict(
+        id="tie",
+        enabled=True,
+        service_port=443,
+        exact_match_weight=0.28,
+        simhash_weight=0.28,
+        payload_only_weight=0.28,
+        **features,
+    )
+    exact = replace(flow(0, "10.0.0.1", port=443), **features)
+    structural = replace(exact, source_ip="10.0.0.2", payload_hash="a" * 64)
+    weak = replace(exact, source_ip="10.0.0.3", destination_port=4444)
+    rows = [weak, structural, exact]
+    for mode in ("EXACT", "STRUCTURAL", "PAYLOAD_ONLY"):
+        (hit,) = AnalystPayloadSignatureDetector().analyze(
+            context(rows, payload_signatures=[signature])
+        )
+        assert hit.metrics["match_mode"] == mode and hit.hosts == (rows[-1].source_ip,)
+        assert hit.contribution == 22.4
+        rows.pop()
 
 
 def test_synchronization_needs_repeated_multi_host_windows() -> None:

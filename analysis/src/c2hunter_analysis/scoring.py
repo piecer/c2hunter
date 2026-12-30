@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
+from decimal import Decimal
 from functools import lru_cache
 
 from .domain import AllowlistEntry, Candidate, Evidence, ScoreAdjustment
@@ -47,7 +48,12 @@ DETECTOR_NAMES = (
 )
 DEFAULT_DETECTOR_WEIGHTS = {name: 1.0 for name in DETECTOR_NAMES}
 MAX_DETECTOR_WEIGHT = 2.0
-PAYLOAD_ONLY_WEIGHT = 0.2
+DEFAULT_SIGNATURE_WEIGHTS = {
+    "exact_match_weight": 1.0,
+    "payload_only_weight": 0.2,
+    "simhash_weight": 0.75,
+    "prefix_only_weight": 0.75,
+}
 
 
 def severity_for(score: int) -> str:
@@ -68,17 +74,40 @@ def is_payload_only(item: Evidence) -> bool:
     )
 
 
+def _payload_only_budget(items: Sequence[Evidence]) -> float:
+    return max((item.contribution for item in items if is_payload_only(item)), default=0.0)
+
+
 def scoring_contributions(items: Sequence[Evidence]) -> Iterator[tuple[Evidence, float]]:
-    """Charge the weak signature budget once, without fractional per-ID scoring."""
-    remaining = CAPS["ANALYST_PAYLOAD_SIGNATURE"] * PAYLOAD_ONLY_WEIGHT
+    """Charge the highest weak weight once, not a sum or fractional per-ID scores."""
+    budget = _payload_only_budget(items)
     for item in items:
         points = max(0, item.contribution)
         if is_payload_only(item):
-            # All such matches use the same detector weight. Dividing across IDs
-            # before weighting can change rounding at the candidate threshold.
-            points = min(remaining, points)
-            remaining -= points
+            # One detector weight for this group. Guidance allocates display shares.
+            points, budget = budget, 0.0
         yield item, points
+
+
+def _type_weight_adjustment(
+    kind: str, total: float | Decimal, weighted_total: float, weights: Mapping[str, float]
+) -> ScoreAdjustment | None:
+    cap = CAPS.get(kind, 0)
+    baseline = min(cap, float(total))
+    if isinstance(total, Decimal) and len(weights) == 1:
+        # Apply the single signature detector weight after the cap, without a float ratio.
+        weight = next(iter(weights.values()))
+        weighted = float(min(total, Decimal(cap)) * Decimal(str(weight)))
+    else:
+        weight_ratio = weighted_total / float(total) if total else 1.0
+        weighted = min(cap * MAX_DETECTOR_WEIGHT, baseline * weight_ratio)
+    points = weighted - baseline
+    if not points:
+        return None
+    configured = ", ".join(f"{name} x{weight:g}" for name, weight in sorted(weights.items()))
+    return ScoreAdjustment(
+        f"DETECTOR_WEIGHT_{kind}", points, f"실행별 탐지 가중치 적용: {configured}"
+    )
 
 
 def _weighted_score(
@@ -88,34 +117,30 @@ def _weighted_score(
     by_type: dict[str, float] = defaultdict(float)
     weighted_by_type: dict[str, float] = defaultdict(float)
     weights_by_type: dict[str, dict[str, float]] = defaultdict(dict)
+    signature_kind = "ANALYST_PAYLOAD_SIGNATURE"
+    signature_total = Decimal(0)
     for item, contribution in scoring_contributions(scoring_items):
         weight = max(
             0.0,
             min(MAX_DETECTOR_WEIGHT, float((detector_weights or {}).get(item.detector, 1.0))),
         )
-        by_type[item.type] += contribution
-        weighted_by_type[item.type] += contribution * weight
         weights_by_type[item.type][item.detector] = weight
+        if item.type == signature_kind:
+            # Preserve decimal half points regardless of registration order or weak duplicates.
+            signature_total += Decimal(str(contribution))
+            by_type[item.type] = float(signature_total)
+        else:
+            by_type[item.type] += contribution
+        weighted_by_type[item.type] += contribution * weight
     score = sum(min(CAPS.get(kind, 0), value) for kind, value in by_type.items())
     adjustments: list[ScoreAdjustment] = []
     for kind in sorted(by_type):
-        cap = CAPS.get(kind, 0)
-        baseline = min(cap, by_type[kind])
-        weight_ratio = weighted_by_type[kind] / by_type[kind] if by_type[kind] else 1.0
-        weighted = min(cap * MAX_DETECTOR_WEIGHT, baseline * weight_ratio)
-        points = weighted - baseline
-        if not points:
-            continue
-        configured = ", ".join(
-            f"{name} x{weight:g}" for name, weight in sorted(weights_by_type[kind].items())
+        total = signature_total if kind == signature_kind else by_type[kind]
+        adjustment = _type_weight_adjustment(
+            kind, total, weighted_by_type[kind], weights_by_type[kind]
         )
-        adjustments.append(
-            ScoreAdjustment(
-                f"DETECTOR_WEIGHT_{kind}",
-                points,
-                f"실행별 탐지 가중치 적용: {configured}",
-            )
-        )
+        if adjustment is not None:
+            adjustments.append(adjustment)
     return score, adjustments
 
 

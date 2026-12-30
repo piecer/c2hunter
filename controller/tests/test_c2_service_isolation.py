@@ -239,6 +239,57 @@ def test_payload_only_snapshot_is_bounded_through_worker_and_guidance(
     assert not evaluate(worker, rows, expected + 1, **opts)[2]
 
 
+@pytest.mark.parametrize("version", ["legacy", "service-v1"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("value", [0.125, 0.4])
+def test_weak_budget_uses_largest_configured_match_not_sum_or_fixed_cap(
+    worker, version, reverse, value
+):
+    features = extract_payload_features(b"scheduled instrument readout").as_dict()
+    rows = [row(i, host=1 + i % 2, protocol="UDP", **features) for i in range(5)]
+    signatures = [
+        dict(id=str(i), enabled=True, service_port=i, payload_only_weight=w, **features)
+        for i, w in enumerate((value, value / 2, value / 2), 9010)
+    ]
+    if reverse:
+        signatures.reverse()
+    opts = dict(version=version, signatures=signatures)
+    points = 80 * value
+    _, (candidate,), selected, job = evaluate(worker, rows, int(points), **opts)
+    assert len(selected) == 1 and candidate.score == points
+    conditions = _condition_breakdown(candidate, job)
+    assert sorted(c["weighted_contribution"] for c in conditions) == [points / 4] * 2 + [points / 2]
+    assert not evaluate(worker, rows, int(points) + 1, **opts)[2]
+
+
+@pytest.mark.parametrize("version", ["legacy", "service-v1"])
+@pytest.mark.parametrize("weight,expected", [(1.0, 52), (0.6, 32)])
+@pytest.mark.parametrize("full,partial", [(0.28, 0.09625), (0.22, 0.21625)])
+def test_mixed_fractional_signature_admission_is_order_independent(
+    worker, version, weight, expected, full, partial
+):
+    payload = extract_payload_features(b"scheduled instrument readout")
+    assert payload is not None
+    features = payload.as_dict()
+    rows = [row(0, port=443, protocol="UDP", **features)]
+    exact = [
+        dict(id=i, enabled=True, service_port=443, exact_match_weight=full, **features)
+        for i in ("one", "two")
+    ]
+    weak = dict(id="three", enabled=True, service_port=80, payload_only_weight=partial, **features)
+    lower = dict(weak, id="four", service_port=8080, payload_only_weight=0.01)
+    # 22.4 + 22.4 + 7.7 = 17.6 + 17.6 + 17.3 = 52.5; round half to even only once.
+    for signatures in ([*exact, weak], [weak, *exact], [lower, *exact, weak]):
+        opts = dict(
+            version=version,
+            signatures=signatures,
+            detector_weights={"analyst_payload_signature": weight},
+        )
+        _, (candidate,), selected, _ = evaluate(worker, rows, expected + 1, **opts)
+        assert candidate.score == expected and not selected
+        assert len(evaluate(worker, rows, expected, **opts)[2]) == 1
+
+
 def test_excluded_port_cannot_upgrade_or_hide_remaining_payload_only_match(worker):
     features = extract_payload_features(b"local test: sensor status").as_dict()
     signature = dict(id="saved", enabled=True, service_port=80, **features)

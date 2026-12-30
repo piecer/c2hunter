@@ -126,12 +126,26 @@ def test_analyst_labels_flow_and_exact_signature_finds_future_c2() -> None:
     assert weak["contribution"] == 16 and weak["metrics"]["match_weight"] == 0.2
     assert observed["score"] == 0 and not weak["metrics"]["analyst_confirmed"]
 
+    assert signature["exact_match_weight"] == 1.0 and signature["simhash_weight"] == 0.75
+    assert signature["payload_only_weight"] == 0.2 and signature["prefix_only_weight"] == 0.75
+    weights = {"exact_match_weight": 0.625, "simhash_weight": 0.3, "payload_only_weight": 0}
+    updated = client.patch(f"/api/v1/payload-signatures/{signature['id']}", json=weights)
+    assert updated.status_code == 200 and updated.json()["version"] == 2
+    for data, port, points in ((payload, 4444, 50), (b"BOT|CMD=PING|ID=654321", 4444, 24)):
+        scored = _upload(client, data, "198.51.100.77", "new-weights", port=port)
+        (record,) = client.get(f"/api/v1/analysis-jobs/{scored['id']}/candidates").json()["items"]
+        (hit,) = record["evidence"]
+        assert hit["contribution"] == points and hit["metrics"]["signature_version"] == 2
+    suppressed = _upload(client, payload, "198.51.100.77", "no-credit", port=443)
+    assert not client.get(f"/api/v1/analysis-jobs/{suppressed['id']}/candidates").json()["items"]
+    assert client.get(f"/api/v1/analysis-jobs/{future_job['id']}/candidates").json() == candidates
+
     disabled = client.patch(
         f"/api/v1/payload-signatures/{signature['id']}", json={"enabled": False}
     )
     assert disabled.status_code == 200
     assert disabled.json()["enabled"] is False
-    assert disabled.json()["version"] == 2
+    assert disabled.json()["version"] == 3
     assert client.get(url).json()["items"] == [observed]
     after_disable = _upload(client, payload, "192.0.2.88", "disabled")
     assert (
