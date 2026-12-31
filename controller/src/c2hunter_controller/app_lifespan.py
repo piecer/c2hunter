@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from .auth_http_audit import HttpAuditWorker
     from .auth_retention import AuditRetention, AuditRetentionLifecycle
     from .candidate_enrichment_runtime import CandidateEnrichmentRuntime
+    from .dashboard_lane import DashboardLane
     from .historical_baseline_api import BaselineTransport
     from .integrations import SerializedRequestGate
     from .local_ai_runtime import LocalAIRuntime
@@ -174,6 +175,7 @@ class _LifespanEntry:
     investigation_started: bool = False
     retention_owner: AuditRetention | None = None
     audit_lease: object | None = None
+    dashboard_lease: object | None = None
 
 
 class ControllerLifecycle:
@@ -185,6 +187,7 @@ class ControllerLifecycle:
         results: ResultConsumerRuntime,
         baseline: BaselineTransport,
         http_audit: HttpAuditWorker | None = None,
+        dashboard: DashboardLane | None = None,
         retention: AuditRetentionLifecycle | None = None,
         local_ai: LocalAIRuntime | None = None,
         investigation: InvestigationLifecycle | None = None,
@@ -192,6 +195,7 @@ class ControllerLifecycle:
     ) -> None:
         self.results = results
         self.http_audit = http_audit
+        self.dashboard = dashboard
         self.baseline = baseline
         self.retention = retention
         self.local_ai = local_ai
@@ -219,6 +223,7 @@ class ControllerLifecycle:
         # has no cleanup authority over a draining generation.
         entry = _LifespanEntry(audit_lease=self._activate_http_audit())
         try:
+            self._activate_dashboard(entry)
             if self.local_ai is not None:
                 await self.local_ai.start()
             if self.investigation is not None:
@@ -280,8 +285,21 @@ class ControllerLifecycle:
             return self.http_audit.activate()
         return None
 
+    def _activate_dashboard(self, entry: _LifespanEntry) -> None:
+        if self.dashboard is not None:
+            entry.dashboard_lease = self.dashboard.activate()
+
+    def _stop_dashboard(self, entry: _LifespanEntry | None) -> None:
+        if self.dashboard is None:
+            return
+        if entry is None:
+            self.dashboard.stop()
+        elif entry.dashboard_lease is not None:
+            self.dashboard.stop(entry.dashboard_lease)
+
     def _stop_storage_users(self, entry: _LifespanEntry | None) -> None:
         self.results.stop()
+        self._stop_dashboard(entry)
         if self.http_audit is not None:
             self.http_audit.stop(entry.audit_lease if entry is not None else None)
 

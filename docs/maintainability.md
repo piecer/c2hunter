@@ -94,6 +94,12 @@
 | 센서 등록 요청 발급·조회·철회·수락 | `controller/src/c2hunter_controller/enrollments_api.py` | `enrollments_router` | `controller/tests/test_sensor_gateway_api.py` | `test_enrollment_returns_secret_once_and_persists_only_hash` |
 | 센서 설정·자격 증명·heartbeat·flow 수집·PCAP 전송 | `controller/src/c2hunter_controller/sensors_api.py` | `sensors_router` | `controller/tests/test_sensor_gateway_api.py` | `test_sensor_pcap_upload_is_authenticated_idempotent_listed_and_downloadable` |
 | 읽기 전용 대시보드와 heartbeat 제한 시간 전달 | `controller/src/c2hunter_controller/dashboard_api.py` | `dashboard_router` | `controller/tests/test_dashboard_router.py` | `test_dashboard_registered_from_a_read_only_router` |
+| PostgreSQL 대시보드 전용 연결·대기 제한·종료 | `controller/src/c2hunter_controller/dashboard_lane.py` | `DashboardLane` | `controller/tests/test_dashboard_lane.py` | `test_postgres_dashboard_isolation_and_snapshot` |
+| PostgreSQL 작업별 후보 정렬 키·선택 원문 조회 | `controller/src/c2hunter_controller/job_candidate_window.py` | `postgres_window` | `controller/tests/test_job_candidate_page.py` | `test_job_candidate_page_hydrates_only_selected_postgres_rows` |
+| 대시보드 증분 집계 오프라인 비교 | `tools/benchmark/benchmark_dashboard_shadow.py` | `Shadow` | `controller/tests/test_dashboard_benchmarks.py` | `test_dashboard_shadow_comparisons` |
+| 증분 집계 동률·무효화·시간 경계 회귀 | `tools/benchmark/test_dashboard_shadow.py` | `DashboardShadowTest` | `controller/tests/test_dashboard_benchmarks.py` | `test_dashboard_shadow_comparisons` |
+| SQLite 일괄 쓰기·인증 풀·감사 대기 계측 | `tools/benchmark/benchmark_dashboard_contention.py` | `run` | `controller/tests/test_dashboard_benchmarks.py` | `test_dashboard_sqlite_contention_and_readback` |
+| 감사 대기 계측·저장 결과 재확인 회귀 | `tools/benchmark/test_dashboard_contention.py` | `ContentionTest` | `controller/tests/test_dashboard_benchmarks.py` | `test_dashboard_sqlite_contention_and_readback` |
 | 서명 관리 HTTP와 삭제 결과 매핑 | `controller/src/c2hunter_controller/payload_signatures_api.py` | `payload_signature_router` | `controller/tests/test_repository_contracts.py` | `test_signature_delete_http` |
 | 작업 생성·조회와 재분석의 라우터 등록 그룹 | `controller/src/c2hunter_controller/analysis_jobs_api.py` | `analysis_jobs_routers` | `controller/tests/test_analysis_jobs_router.py` | `test_registration_groups_keep_names_and_order` |
 | 요청 동일성·멱등 재시도와 정상 참조 스냅샷 | `controller/src/c2hunter_controller/analysis_job_requests.py` | `RequestIdentity` | `controller/tests/test_analysis_jobs_router.py` | `test_ordinary_ddos_replay_preserves_omission_and_checks_reference_before_binding` |

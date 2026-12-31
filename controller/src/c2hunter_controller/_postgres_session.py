@@ -29,6 +29,14 @@ def deepcopy(value: dict[str, Any]) -> dict[str, Any]:
     return copy_record(value)
 
 
+def can_project_json(cursor: Cursor[tuple[Any, ...]]) -> bool:
+    """Don't hide conversion errors by skipping rows or fields on the wire."""
+    # SET LOCAL can change the client encoding for one borrowed transaction.
+    # Check the active session on every read without issuing extra SQL.
+    status = cursor.connection.info.parameter_status
+    return status("client_encoding") == "UTF8" and status("server_encoding") == "UTF8"
+
+
 def _serialize_shared_connection[**P, R](method: Callable[P, R]) -> Callable[P, R]:
     """Keep commit/rollback inside one facade-wide shared-connection critical section."""
 
