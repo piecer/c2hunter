@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     environment: str = "development"
     clock_skew_threshold_seconds: float = Field(default=2.0, gt=0)
     heartbeat_timeout_seconds: int = Field(default=30, gt=0)
+    dashboard_read_isolation: bool = False
     database_url: str = "memory://"
     redis_url: str = "memory://"
     clickhouse_url: str = "memory://"

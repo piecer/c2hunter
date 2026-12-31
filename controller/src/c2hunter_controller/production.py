@@ -54,6 +54,7 @@ from c2hunter_controller import historical_ai as historical_dto
 from c2hunter_controller import historical_ai_sql as historical_sql
 from c2hunter_controller import historical_ai_storage as historical_runs
 from c2hunter_controller import historical_generation as baseline_values
+from c2hunter_controller import job_candidate_window as candidate_window
 from c2hunter_controller import minio_blob_store as _minio_blob_store
 from c2hunter_controller import postgres_schema
 from c2hunter_controller._postgres_schema import PostgresSchemaMixin as _PostgresSchemaMixin
@@ -553,6 +554,10 @@ class PostgresRepository(
             rows = cursor.fetchall()
             return [row[0] if isinstance(row[0], dict) else json.loads(row[0]) for row in rows]
 
+    # Keep a stable bound-method reference for the selective history reader.
+    # An override or a reader rebound to another repository owns the whole list.
+    _stock_list = _list
+
     def save_detector_weight_preset(self, preset: dict[str, Any]) -> dict[str, Any]:
         connection = self.connection
         with self._lock:
@@ -595,6 +600,11 @@ class PostgresRepository(
     def get_candidates(self, job_id: str) -> list[dict[str, Any]]:
         with self._shared_cursor() as cursor:
             return candidate_result_storage.postgres_get_candidates(self, job_id, cursor=cursor)
+
+    @contextmanager
+    def job_candidate_window(self, job_id: str) -> Iterator[candidate_window.WindowResult]:
+        with self._shared_cursor() as cursor:
+            yield candidate_window.postgres_window(cursor, job_id)
 
     def get_candidate(self, candidate_id: str) -> tuple[str, dict[str, Any]] | None:
         with self._shared_cursor() as cursor:

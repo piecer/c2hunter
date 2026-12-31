@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Annotated, Any, Protocol
 
 from fastapi import APIRouter, Query
@@ -11,6 +12,7 @@ from .api_errors import ApiError
 from .api_pagination import _page
 from .candidate_read import (
     _candidate_list_projection,
+    _candidate_ti_assessment,
     _candidate_verdict,
     _candidate_workflow_counts,
     _candidate_workflow_index,
@@ -21,6 +23,7 @@ from .candidate_read import (
     _sort_candidate_list,
     _with_candidate_workflow,
 )
+from .job_candidate_window import CandidateWindow, OpenWindow, Row
 
 
 class JobCandidates(
@@ -32,7 +35,86 @@ class JobCandidates(
 ): ...
 
 
-def job_candidates_router(repo: JobCandidates) -> APIRouter:
+@dataclass(frozen=True)
+class _Selection:
+    page: int
+    page_size: int
+    severity: str | None
+    verdict: str | None
+    workflow_status: str | None
+    ti_filter: str | None
+    minimum_score: int
+    include_suppressed: bool
+    sort: str
+
+    def eligible(self, item: Row) -> bool:
+        return bool(
+            item["score"] >= self.minimum_score
+            and (
+                self.include_suppressed
+                or self.verdict == "FALSE_POSITIVE"
+                or not item.get("excluded", False)
+            )
+        )
+
+    def select(self, items: list[Row]) -> Row:
+        counts = _candidate_workflow_counts(items)
+        if self.severity:
+            items = [item for item in items if item["severity"] == self.severity]
+        if self.verdict:
+            items = [item for item in items if _candidate_verdict(item) == self.verdict]
+        if self.workflow_status:
+            items = [
+                item for item in items if _candidate_workflow_status(item) == self.workflow_status
+            ]
+        items = _filter_candidate_ti(items, self.ti_filter)
+        _sort_candidate_list(items, self.sort)
+        response = _page(items, self.page, self.page_size)
+        response["workflow_counts"] = counts
+        return response
+
+
+def _workflow(repo: JobCandidates, candidates: list[Row]) -> dict[str, Row]:
+    return _candidate_workflow_index_from_records(
+        repo.list_candidate_workflow_records([str(item["id"]) for item in candidates])
+    )
+
+
+def _project(item: Row, job: Row, workflow: dict[str, Row]) -> Row:
+    return _candidate_list_projection(
+        _public_candidate(_with_candidate_workflow(item, workflow), job)
+    )
+
+
+def _window_page(repo: JobCandidates, job: Row, query: _Selection, window: CandidateWindow) -> Row:
+    workflow = _workflow(repo, window.rows)
+    # A workflow overlay can affect redaction and ranking. Run the complete
+    # projector on those rows, even outside the requested page.
+    rich = window.originals
+    rich.update(window.fetch([key for key in workflow if key not in rich]))
+    items = []
+    for row in window.rows:
+        if not query.eligible(row):
+            continue
+        if row["id"] in rich:
+            items.append(_project(rich[row["id"]], job, workflow))
+            continue
+        # Keep exceptions from traffic counters even on filtered-out rows.
+        for field in ("flow_count", "packet_count", "byte_count"):
+            int(row.get(field) or 0)
+        row["ti_assessment"] = _candidate_ti_assessment(row)
+        items.append(row)
+    result = query.select(items)
+    selected = result["items"]
+    full = window.fetch([item["id"] for item in selected if item["id"] not in rich])
+    result["items"] = [
+        item if item["id"] in rich else _project(full[item["id"]], job, workflow)
+        for item in selected
+    ]
+    return result
+
+
+def job_candidates_router(repo: JobCandidates, *, window: OpenWindow | None = None) -> APIRouter:
     app = APIRouter()
 
     @app.get("/api/v1/analysis-jobs/{job_id}/candidates")
@@ -61,32 +143,29 @@ def job_candidates_router(repo: JobCandidates) -> APIRouter:
         job = repo.get_job_summary(job_id)
         if job is None:
             raise ApiError(404, "JOB_NOT_FOUND", "분석 작업을 찾을 수 없습니다")
-        candidates = repo.get_candidates(job_id)
-        workflow = _candidate_workflow_index_from_records(
-            repo.list_candidate_workflow_records([str(item["id"]) for item in candidates])
+        query = _Selection(
+            page,
+            page_size,
+            severity,
+            verdict,
+            workflow_status,
+            ti_filter,
+            minimum_score,
+            include_suppressed,
+            sort,
         )
-        items = [
-            _candidate_list_projection(
-                _public_candidate(_with_candidate_workflow(item, workflow), job)
-            )
-            for item in candidates
-            if item["score"] >= minimum_score
-            and (
-                include_suppressed or verdict == "FALSE_POSITIVE" or not item.get("excluded", False)
-            )
-        ]
-        workflow_counts = _candidate_workflow_counts(items)
-        if severity:
-            items = [item for item in items if item["severity"] == severity]
-        if verdict:
-            items = [item for item in items if _candidate_verdict(item) == verdict]
-        if workflow_status:
-            items = [item for item in items if _candidate_workflow_status(item) == workflow_status]
-        items = _filter_candidate_ti(items, ti_filter)
-        _sort_candidate_list(items, sort)
-        response = _page(items, page, page_size)
-        response["workflow_counts"] = workflow_counts
-        return response
+        candidates = None
+        if window is not None and isinstance(job.get("id"), str):
+            with window(job_id) as view:
+                if isinstance(view, CandidateWindow):
+                    return _window_page(repo, job, query, view)
+                candidates = view
+        if candidates is None:
+            candidates = repo.get_candidates(job_id)
+        workflow = _workflow(repo, candidates)
+        return query.select(
+            [_project(item, job, workflow) for item in candidates if query.eligible(item)]
+        )
 
     @app.get("/api/v1/analysis-jobs/{job_id}/candidates/{candidate_id}")
     def get_candidate(job_id: str, candidate_id: str) -> dict[str, Any]:

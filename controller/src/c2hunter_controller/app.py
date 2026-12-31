@@ -137,6 +137,7 @@ from .enrollments_api import enrollments_router
 from .integration_policy import IntegrationPolicy, bind_integrations
 from .integration_settings_api import settings_read_router, settings_write_router
 from .job_actions_api import job_actions_router
+from .job_candidate_window import OpenWindow
 from .job_candidates_api import job_candidates_router
 from .job_flows_api import job_flows_router
 from .job_publication import JobPublication, bind_publication
@@ -152,6 +153,7 @@ if TYPE_CHECKING:
 from .analysis_jobs_api import analysis_jobs_routers
 from .config import Settings
 from .dashboard_api import dashboard_router
+from .dashboard_lane import DashboardLane
 from .dashboard_read import _dashboard_snapshot as _dashboard_snapshot
 from .dashboard_read import _utc_datetime as _utc_datetime
 from .detector_weight_presets_api import detector_weight_preset_router
@@ -309,6 +311,18 @@ def _storage(config: Settings, repository: Repository | None) -> Repository:
     else:
         raise RuntimeError(f"unsupported database URL: {config.database_url.split(':', 1)[0]}")
     return repo
+
+
+def _dashboard_routes(app: FastAPI, config: Settings, repo: Repository) -> DashboardLane | None:
+    lane = None
+    if config.dashboard_read_isolation and isinstance(repo, _ReadinessPostgresRepository):
+        lane = DashboardLane(repo, repo.for_background_worker())
+    app.include_router(
+        dashboard_router(
+            repo, heartbeat_timeout_seconds=lambda: config.heartbeat_timeout_seconds, lane=lane
+        )
+    )
+    return lane
 
 
 def _export_resources(
@@ -719,8 +733,14 @@ def _initial_integrations(
     return threat_intel, misp, virustotal_key, abuseipdb_key, misp_key
 
 
+def _job_window(repo: Repository) -> OpenWindow | None:
+    if isinstance(repo, _ReadinessPostgresRepository):
+        return repo.job_candidate_window
+    return None
+
+
 def _job_result_routes(app: FastAPI, repo: Repository, config: Settings) -> None:
-    app.include_router(job_candidates_router(repo))
+    app.include_router(job_candidates_router(repo, window=_job_window(repo)))
     app.include_router(discovery_router(repo, config))
 
 
@@ -856,9 +876,7 @@ def create_app(
             clock=_now,
         )
     )
-    app.include_router(
-        dashboard_router(repo, heartbeat_timeout_seconds=lambda: config.heartbeat_timeout_seconds)
-    )
+    dashboard = _dashboard_routes(app, config, repo)
     app.include_router(sensor_inventory_router(repo))
     machine = StateMachine()
     publication = bind_publication(repo, effective_auth_store)
@@ -1046,6 +1064,7 @@ def create_app(
     )
     app.state.lifecycle = ControllerLifecycle(
         results=result_runtime,
+        dashboard=dashboard,
         http_audit=app.state.http_audit,
         baseline=app.state.baseline_transport,
         retention=retention_lifecycle,

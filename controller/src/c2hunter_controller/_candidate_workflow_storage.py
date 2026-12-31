@@ -11,6 +11,8 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
+from ._postgres_session import can_project_json
+
 if TYPE_CHECKING:
     from .production import PostgresRepository
     from .repositories import MemoryRepository, SQLiteRepository
@@ -516,25 +518,58 @@ def postgres_candidate_workflow_counts(
         )
 
 
+def _postgres_history(
+    repository: PostgresRepository, kind: str, candidate_id: str | None
+) -> list[dict[str, Any]]:
+    listing = repository._list
+    if (
+        type(candidate_id) is str
+        and candidate_id.isascii()
+        and "\x00" not in candidate_id
+        and listing == repository._stock_list
+    ):
+        # NULL includes missing keys and non-object legacy payloads. Decode
+        # inside the transaction as in _list, but compare after it finishes:
+        # ->> alone would also match e.g. the number 1 against the string "1".
+        # Preserve driver errors even on unrelated records. Inspect numbers
+        # down to 64 levels (640 is Python's minimum integer digit limit),
+        # leaving deeper values to the original decoder rather than SQL.
+        with repository._shared_cursor() as cursor:
+            if can_project_json(cursor):
+                cursor.execute(
+                    "SELECT data FROM controller_objects WHERE kind=%s "
+                    "AND (COALESCE(data->>'candidate_id'=%s,TRUE) "
+                    "OR data @? '$.**{64}' "
+                    "OR data @? 'strict $.**{1 to 64} ? (@ >= 1e640 || @ <= -1e640)') ORDER BY id",
+                    (kind, candidate_id),
+                )
+            else:
+                cursor.execute(
+                    "SELECT data FROM controller_objects WHERE kind=%s ORDER BY id", (kind,)
+                )
+            rows = cursor.fetchall()
+            values = [row[0] if isinstance(row[0], dict) else json.loads(row[0]) for row in rows]
+    else:
+        values = listing(kind)
+    return [item for item in values if candidate_id is None or item["candidate_id"] == candidate_id]
+
+
 def postgres_list_candidate_decisions(
     repository: PostgresRepository, candidate_id: str | None = None
 ) -> list[dict[str, Any]]:
-    values = repository._list("candidate-decision")
-    return [item for item in values if candidate_id is None or item["candidate_id"] == candidate_id]
+    return _postgres_history(repository, "candidate-decision", candidate_id)
 
 
 def postgres_list_candidate_actions(
     repository: PostgresRepository, candidate_id: str | None = None
 ) -> list[dict[str, Any]]:
-    values = repository._list("candidate-action")
-    return [item for item in values if candidate_id is None or item["candidate_id"] == candidate_id]
+    return _postgres_history(repository, "candidate-action", candidate_id)
 
 
 def postgres_list_candidate_ti_lookups(
     repository: PostgresRepository, candidate_id: str | None = None
 ) -> list[dict[str, Any]]:
-    values = repository._list("candidate-ti-lookup")
-    return [item for item in values if candidate_id is None or item["candidate_id"] == candidate_id]
+    return _postgres_history(repository, "candidate-ti-lookup", candidate_id)
 
 
 def postgres_claim_candidate_misp_action(
@@ -559,8 +594,7 @@ def postgres_claim_candidate_misp_action(
 def postgres_list_candidate_misp_actions(
     repository: PostgresRepository, candidate_id: str | None = None
 ) -> list[dict[str, Any]]:
-    values = repository._list("candidate-misp-action")
-    return [item for item in values if candidate_id is None or item["candidate_id"] == candidate_id]
+    return _postgres_history(repository, "candidate-misp-action", candidate_id)
 
 
 def postgres_list_candidate_workflow_records(
