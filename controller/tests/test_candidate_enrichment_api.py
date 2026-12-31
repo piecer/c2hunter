@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import closing
 from typing import Any
 from unittest.mock import Mock
 
+import pytest
 from fastapi.testclient import TestClient
 
+from c2hunter_controller import candidate_workflow_service
 from c2hunter_controller.app import create_app
 from c2hunter_controller.config import Settings
 from c2hunter_controller.integrations import IntegrationError
-from c2hunter_controller.repositories import MemoryRepository
+from c2hunter_controller.repositories import MemoryRepository, SQLiteRepository
+from c2hunter_controller.schemas import CandidateBulkOperationCreate
 
 
 class FakeThreatIntelService:
@@ -441,6 +445,91 @@ def test_candidate_bulk_verdict_returns_item_level_partial_results() -> None:
     decision = repository.list_candidate_decisions("candidate-1")[-1]
     assert decision["origin"] == "BULK_MANUAL"
     assert repository.list_candidate_actions("candidate-1")[-1]["status"] == "PENDING"
+
+
+def test_unavailable_history_rejects_single_verdict_before_writing(monkeypatch):
+    client, repository, _, _ = _client()
+
+    def unavailable(candidate_id):
+        raise RuntimeError("workflow read unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repository, "list_candidate_actions", unavailable)
+        with TestClient(client.app, raise_server_exceptions=False) as api:
+            response = api.post(
+                "/api/v1/candidates/candidate-1/verdicts",
+                json={"verdict": "CONFIRMED_C2", "note": "reviewed", "confidence": "HIGH"},
+            )
+            assert response.status_code == 500
+    assert repository.list_candidate_decisions("candidate-1") == []
+    assert repository.list_candidate_actions("candidate-1") == []
+
+
+def test_bulk_verdict_requires_stored_candidate_id_before_writing(tmp_path):
+    with closing(SQLiteRepository(tmp_path / "history.db")) as repo:
+        repo.save_job({"id": "job", "status": "COMPLETED"})
+        repo.save_candidates("job", [{"id": "c", "candidate_ip": "192.0.2.1"}])
+        # The lookup key can survive a damaged JSON record.
+        with repo.connection:
+            repo.connection.execute(
+                "UPDATE candidate_records SET data=json_remove(data, ?) WHERE candidate_id=?",
+                ("$.id", "c"),
+            )
+        assert repo.get_candidate("c") == ("job", {"candidate_ip": "192.0.2.1"})
+        payload = CandidateBulkOperationCreate(
+            command="CONFIRMED_C2", candidate_ids=["c"], note="reviewed"
+        )
+        actor = Mock(return_value="analyst")
+        timestamp = Mock(return_value="2026-01-01T00:00:00Z")
+        with pytest.raises(KeyError, match="^'id'$"):
+            candidate_workflow_service.create_candidate_bulk_operation(
+                repo, payload, actor, timestamp=timestamp
+            )
+        actor.assert_not_called()
+        timestamp.assert_not_called()
+        assert repo.list_candidate_decisions() == []
+        assert repo.list_candidate_actions() == []
+
+
+def test_bulk_verdict_skips_unused_histories_and_preserves_order(monkeypatch):
+    client, repository, _, _ = _client()
+    calls = []
+
+    def track(method):
+        original = getattr(repository, method)
+
+        def observed(candidate_id):
+            calls.append((method, candidate_id))
+            return original(candidate_id)
+
+        monkeypatch.setattr(repository, method, observed)
+
+    methods = (
+        "list_candidate_decisions",
+        "list_candidate_actions",
+        "list_candidate_ti_lookups",
+        "list_candidate_misp_actions",
+    )
+    for method in methods:
+        track(method)
+    with client:
+        batch = client.post(
+            "/api/v1/candidate-bulk-operations",
+            json={
+                "candidate_ids": ["missing", "candidate-1"],
+                "command": "UNDER_REVIEW",
+                "note": "batch",
+            },
+        )
+        assert batch.status_code == 200
+        assert [row["status"] for row in batch.json()["results"]] == ["FAILED", "SUCCEEDED"]
+        assert calls == []
+        detail = client.get("/api/v1/candidates/candidate-1")
+        assert detail.status_code == 200
+        body = detail.json()
+        assert [d["note"] for d in body["verdict_history"]] == ["batch"]
+        assert body["current_verdict"]["verdict"] == "UNDER_REVIEW"
+        assert calls == [(method, "candidate-1") for method in methods]
 
 
 def test_candidate_verdict_history_is_persisted_without_mutating_detection_output() -> None:

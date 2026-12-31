@@ -9,7 +9,7 @@ from collections.abc import Callable
 from typing import Any, Literal, Protocol
 
 from .api_errors import ApiError
-from .candidate_read import _find_candidate, _public_candidate
+from .candidate_read import _candidate_target, _find_candidate, _public_candidate
 from .integrations import IntegrationError, MispPublisher, ThreatIntelLookup
 from .repository_ports import CandidateBulkOperations, CandidateOperations
 from .schemas import (
@@ -43,7 +43,9 @@ def create_candidate_bulk_operation(
 ) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     for candidate_id in payload.candidate_ids:
-        found = _find_candidate(repo, candidate_id)
+        # The batch appends a new verdict and returns item statuses only. It
+        # neither checks a previous action nor publishes a workflow snapshot.
+        found = _candidate_target(repo, candidate_id, workflow={})
         if found is None:
             results.append({"candidate_id": candidate_id, "status": "FAILED", "code": "NOT_FOUND"})
             continue

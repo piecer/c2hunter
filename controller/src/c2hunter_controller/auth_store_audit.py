@@ -160,6 +160,30 @@ def validate(
         raise AuthError("INVALID_AUDIT", 422) from None
 
 
+def _where(
+    user_id: str | None,
+    action: str | None,
+    outcome: str | None,
+    target: str | None,
+    since: float | None,
+    until: float | None,
+) -> tuple[str, tuple[Any, ...]]:
+    # Keep predicates indexable. Only fixed SQL fragments are joined; values
+    # (including a timestamp of zero) are always passed separately to the driver.
+    filters = (
+        ("actor_id=?", user_id),
+        ("action=?", action),
+        ("outcome=?", outcome),
+        ("target=?", target),
+        ("timestamp>=?", since),
+        ("timestamp<=?", until),
+    )
+    active = [(clause, value) for clause, value in filters if value is not None]
+    if not active:
+        return "", ()
+    return " WHERE " + " AND ".join(k for k, _ in active), tuple(v for _, v in active)
+
+
 def query(
     sql: SQL,
     *,
@@ -187,39 +211,13 @@ def query(
         type(t) not in (int, float) or not math.isfinite(t) for t in (since, until) if t is not None
     ):
         raise AuthError("INVALID_AUDIT_FILTER", 422)
-    args = (
-        user_id,
-        user_id,
-        action,
-        action,
-        outcome,
-        outcome,
-        target,
-        target,
-        since,
-        since,
-        until,
-        until,
-    )
+    where, args = _where(user_id, action, outcome, target, since, until)
     total = sql.execute(
-        """SELECT count(*) AS n FROM auth_audit
-        WHERE (CAST(? AS TEXT) IS NULL OR actor_id=?)
-        AND (CAST(? AS TEXT) IS NULL OR action=?)
-        AND (CAST(? AS TEXT) IS NULL OR outcome=?)
-        AND (CAST(? AS TEXT) IS NULL OR target=?)
-        AND (CAST(? AS DOUBLE PRECISION) IS NULL OR timestamp>=?)
-        AND (CAST(? AS DOUBLE PRECISION) IS NULL OR timestamp<=?)""",
+        "SELECT count(*) AS n FROM auth_audit" + where,  # noqa: S608 -- closed predicates
         args,
     ).fetchone()["n"]
     rows = sql.execute(
-        """SELECT * FROM auth_audit
-        WHERE (CAST(? AS TEXT) IS NULL OR actor_id=?)
-        AND (CAST(? AS TEXT) IS NULL OR action=?)
-        AND (CAST(? AS TEXT) IS NULL OR outcome=?)
-        AND (CAST(? AS TEXT) IS NULL OR target=?)
-        AND (CAST(? AS DOUBLE PRECISION) IS NULL OR timestamp>=?)
-        AND (CAST(? AS DOUBLE PRECISION) IS NULL OR timestamp<=?)
-        ORDER BY timestamp DESC,id DESC LIMIT ? OFFSET ?""",
+        "SELECT * FROM auth_audit" + where + " ORDER BY timestamp DESC,id DESC LIMIT ? OFFSET ?",  # noqa: S608 -- closed predicates
         (*args, limit, offset),
     ).fetchall()
     items = []

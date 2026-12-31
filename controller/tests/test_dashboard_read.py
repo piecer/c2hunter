@@ -502,6 +502,44 @@ def test_dashboard_ties_keep_repository_order_at_display_limits(read_model: Modu
     ]
 
 
+def test_dashboard_history_does_not_rebuild_rows_or_bucket_old_timestamps(read_model, monkeypatch):
+    rows = [
+        {
+            "id": str(i),
+            "first_seen": (NOW - timedelta(days=7)).isoformat(),
+            "last_seen": f"{i:05d}",
+            "candidate_ip": "192.0.2.2",
+            "severity": "HIGH",
+        }
+        for i in range(500)
+    ]
+    # A rolling-day hit outside the first complete UTC bucket still counts as new.
+    rows[-1]["first_seen"] = (NOW - timedelta(hours=24)).isoformat()
+    rows[-2]["first_seen"] = NOW.isoformat()
+    rows[-3]["first_seen"] = (NOW + timedelta(seconds=1)).isoformat()
+    merged, bucketed = [], []
+    merge = read_model._with_candidate_workflow
+    observe = read_model._observe
+
+    def track_merge(row, workflow):
+        merged.append(row["id"])
+        return merge(row, workflow)
+
+    def track_bucket(trend, first, now):
+        bucketed.append(first)
+        return observe(trend, first, now)
+
+    jobs = [{"id": "j", "status": "COMPLETED"}]
+    expected = read_model._dashboard_snapshot(reference_repository([], jobs, {"j": rows}), NOW)
+    monkeypatch.setattr(read_model, "_with_candidate_workflow", track_merge)
+    monkeypatch.setattr(read_model, "_observe", track_bucket)
+    actual = read_model._dashboard_snapshot(repository([], jobs, {"j": rows}), NOW)
+    assert actual == expected
+    assert actual["candidates"]["new_24h"] == 3
+    assert len(merged) <= 5
+    assert len(bucketed) <= 3
+
+
 def test_candidate_trend_counts_only_observed_utc_hours(read_model: ModuleType) -> None:
     candidates = [
         {"first_seen": "2026-08-12T12:59:59Z"},

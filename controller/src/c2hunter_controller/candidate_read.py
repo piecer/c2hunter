@@ -233,6 +233,12 @@ def _find_candidate(
     repo: CandidateDetailReader, candidate_id: str
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     workflow = _candidate_workflow_index(repo, candidate_id)
+    return _candidate_target(repo, candidate_id, workflow=workflow)
+
+
+def _candidate_target(
+    repo: CandidateDetailReader, candidate_id: str, *, workflow: dict[str, dict[str, Any]]
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
     found = repo.get_candidate(candidate_id)
     if found is None:
         return None
@@ -240,6 +246,7 @@ def _find_candidate(
     job = repo.get_job_summary(job_id)
     if job is None:
         return None
+    # Even an empty overlay requires the stored candidate's own ID.
     return job, _with_candidate_workflow(candidate, workflow)
 
 
