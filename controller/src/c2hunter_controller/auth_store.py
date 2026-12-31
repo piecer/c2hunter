@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from ipaddress import ip_address
 from pathlib import Path
+from threading import Event, Lock
 from typing import Any
 
 from . import auth_store_jobs
@@ -44,6 +45,9 @@ class AuthStore:
         self._key_cache = MetadataCache[bytes](5)
         self._policy_cache = MetadataCache[dict[str, Any]](5)
         self._readiness = MetadataCache[bool](5)
+        self._touch_lock = Lock()
+        self._touches: dict[str, Event] = {}
+        self._touch_epoch = 0
 
     def _invalidate_metadata(self) -> None:
         self._key_cache.invalidate()
@@ -258,18 +262,54 @@ class AuthStore:
 
     def authenticate(self, token: str) -> AuthSession:
         # Only activity is coalesced. Never cache identity, revocation or deadlines.
+        epoch = self._touch_epoch
         with self.db.transaction(read=True) as sql:
             row = self._session_row(sql, token)
             started = time.monotonic()
             now = self.clock()
             session = self._validate_session(row, now)
-        return self._touch_if_due(token, session, now, started)
+        return self._touch_if_due(token, session, now, started, epoch)
 
     def _touch_if_due(
-        self, token: str, session: AuthSession, now: float, started: float
+        self, token: str, session: AuthSession, now: float, started: float, epoch: int
     ) -> AuthSession:
         if now - session.last_seen_at < 5:
             return session
+        with self._touch_writer(session.session_id, epoch) as writer:
+            if writer:
+                return self._write_touch(token, now, started)
+            return self._recheck_touch(token, now, started)
+
+    @contextmanager
+    def _touch_writer(self, session_id: str, epoch: int) -> Iterator[bool]:
+        # Elect only after returning the read connection. Never wait with a pool
+        # slot held. The epoch is a hint: a writer may have finished during SELECT.
+        with self._touch_lock:
+            pending = self._touches.get(session_id)
+            if pending is None:
+                self._touches[session_id] = Event()
+        if pending is not None:
+            if not pending.wait(timeout=5):
+                raise AuthError("SECURITY_UNAVAILABLE")
+            yield False
+            return
+        try:
+            yield epoch == self._touch_epoch
+        finally:
+            with self._touch_lock:
+                self._touch_epoch += 1
+                self._touches.pop(session_id).set()
+
+    def _recheck_touch(self, token: str, now: float, started: float) -> AuthSession:
+        # Never share a leader's principal or assume its write committed.
+        with self.db.transaction(read=True) as sql:
+            row = self._session_row(sql, token)
+            current = self._validate_session(row, now + (time.monotonic() - started))
+        if now - current.last_seen_at < 5:
+            return current
+        return self._write_touch(token, now, started)
+
+    def _write_touch(self, token: str, now: float, started: float) -> AuthSession:
         # Do not upgrade a SQLite read snapshot. Re-authorize under the writer fence.
         with self.db.transaction() as sql:
             row = self._session_row(sql, token)

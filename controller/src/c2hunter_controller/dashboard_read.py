@@ -51,6 +51,24 @@ def _hours(trend: dict[datetime, int]) -> list[Row]:
     return [{"hour": hour.isoformat(), "count": count} for hour, count in trend.items()]
 
 
+def _count_threat(
+    row: Row,
+    counts: dict[str, int],
+    trend: dict[datetime, int],
+    now: datetime,
+    cutoff: datetime,
+) -> None:
+    counts["total"] += 1
+    severity = str(row.get("severity", "LOW")).upper()
+    if severity in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}:
+        counts[severity.lower()] += 1
+    first = _utc_datetime(row.get("first_seen"))
+    # The rolling day includes the entire trend window, but not vice versa.
+    if (first or _MIN_UTC) >= cutoff:
+        counts["new_24h"] += 1
+        _observe(trend, first, now)
+
+
 def _priority_rows(
     rows: Iterable[CandidateRow],
     parents: dict[str, Row],
@@ -63,21 +81,17 @@ def _priority_rows(
     for job_id, key, row in rows:
         if job_id not in parents or row.get("excluded", False):
             continue
-        # Preserve public projection validation even for non-displayed rows.
-        candidate = _with_candidate_workflow(row, workflow)
+        # Read-only pass: do not copy rows with no workflow overlay. Keep the
+        # required identity lookup and validation even for non-displayed rows.
+        overlay = workflow.get(str(row["id"]))
+        candidate = {**row, **overlay} if overlay else row
         for field in ("flow_count", "packet_count", "byte_count"):
             int(candidate.get(field) or 0)
         status = _candidate_workflow_status(candidate).lower()
         if candidate.get("candidate_kind") == "COMMUNICATION_STATUS":
             counts["communication_status"] += 1
             continue
-        counts["total"] += 1
-        severity = str(candidate.get("severity", "LOW")).upper()
-        if severity in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}:
-            counts[severity.lower()] += 1
-        first = _utc_datetime(candidate.get("first_seen"))
-        counts["new_24h"] += (first or _MIN_UTC) >= cutoff
-        _observe(trend, first, now)
+        _count_threat(candidate, counts, trend, now, cutoff)
         counts[status] += 1
         if status in {"action_completed", "false_positive"}:
             counts["done"] += 1

@@ -281,6 +281,115 @@ def test_readonly_handles_and_retirement_during_a_lease(authority):
     assert store.authenticate(admin.token)
 
 
+def test_audit_combined_filters_keep_zero_boundaries_and_tie_order(authority):
+    store, admin = authority
+    with store.db.transaction() as sql:
+        for index, stamp in enumerate((-1, 0, 0, 1, 2)):
+            sql.execute(
+                """INSERT INTO auth_audit
+                (id,timestamp,actor_id,auth_kind,action,target,outcome,details)
+                VALUES(?,?,?,'session','http.operation','auth','succeeded','{}')""",
+                (f"{index:032x}", stamp, admin.user.id),
+            )
+    filters = dict(
+        user_id=admin.user.id, action="http.operation", target="auth", outcome="succeeded"
+    )
+    first = store.list_audit(admin.token, **filters, since=0, until=0, limit=1)
+    assert first["total"] == 2 and first["items"][0]["id"] == f"{2:032x}"
+    second = store.list_audit(admin.token, **filters, since=0, until=0, limit=1, offset=1)
+    assert second["total"] == 2 and second["items"][0]["id"] == f"{1:032x}"
+    assert store.list_audit(admin.token, **filters, until=0)["total"] == 3
+    assert store.list_audit(admin.token, **filters, since=0)["total"] == 4
+    assert store.list_audit(admin.token, **filters, since=1, until=0)["total"] == 0
+    for field, mismatch in (
+        ("user_id", "0" * 32),
+        ("action", "auth.login"),
+        ("target", "account"),
+        ("outcome", "failed"),
+    ):
+        page = store.list_audit(admin.token, **{**filters, field: mismatch}, since=0, until=0)
+        assert page == {"items": [], "total": 0}
+
+
+def test_simultaneous_due_touches_share_one_writer_and_recheck_each_session(authority, monkeypatch):
+    store, admin = authority
+    now = admin.last_seen_at + 5
+    store.clock = lambda: now
+    readers = threading.Barrier(8)
+    original = store.db.transaction
+    calls = Counter()
+    seen = threading.local()
+    lock = threading.Lock()
+
+    @contextmanager
+    def observed(**kwargs):
+        with original(**kwargs) as sql:
+            yield sql
+        read = kwargs.get("read", False)
+        with lock:
+            calls["read" if read else "write"] += 1
+        # All callers saw the same due row. Never hold a pool slot at the barrier.
+        if read and not getattr(seen, "first", False):
+            seen.first = True
+            readers.wait(timeout=5)
+
+    monkeypatch.setattr(store.db, "transaction", observed)
+    with ThreadPoolExecutor(8) as pool:
+        sessions = list(pool.map(store.authenticate, [admin.token] * 8))
+    assert all(s.last_seen_at == now and s.session_id == admin.session_id for s in sessions)
+    assert calls == {"write": 1, "read": 15}
+
+
+@pytest.mark.parametrize("outcome", ["revoked", "rollback", "timeout"])
+def test_touch_waiters_do_not_reuse_authority_or_pin_connections(authority, monkeypatch, outcome):
+    store, admin = authority
+    store.clock = lambda: admin.last_seen_at + 6
+    entered, waiting, release = threading.Event(), threading.Event(), threading.Event()
+    original = store._write_touch
+
+    def hold(*args):
+        if entered.is_set():
+            return original(*args)
+        entered.set()
+        assert release.wait(5)
+        if outcome == "rollback":
+            raise AuthError("SECURITY_UNAVAILABLE")
+        return original(*args)
+
+    monkeypatch.setattr(store, "_write_touch", hold)
+    with ThreadPoolExecutor(2) as pool:
+        leader = pool.submit(store.authenticate, admin.token)
+        try:
+            assert entered.wait(2)
+            event = store._touches[admin.session_id]
+            wait = event.wait
+
+            def observe(timeout):
+                waiting.set()
+                return False if outcome == "timeout" else wait(timeout)
+
+            monkeypatch.setattr(event, "wait", observe)
+            follower = pool.submit(store.authenticate, admin.token)
+            assert waiting.wait(2)
+            with ExitStack() as stack:
+                for _ in range(8):
+                    stack.enter_context(store.db.transaction(read=True))
+            if outcome == "revoked":
+                store.logout(admin.token)
+        finally:
+            release.set()
+        if outcome == "revoked":
+            for task in (leader, follower):
+                with pytest.raises(AuthError, match="AUTH_REQUIRED"):
+                    task.result(timeout=2)
+        else:
+            failed, succeeded = (leader, follower) if outcome == "rollback" else (follower, leader)
+            with pytest.raises(AuthError, match="SECURITY_UNAVAILABLE"):
+                failed.result(timeout=2)
+            assert succeeded.result(timeout=2).last_seen_at == store.clock()
+    assert not store._touches
+
+
 @pytest.mark.parametrize("revoke", [False, True])
 def test_parallel_touch_rechecks_authority_and_preserves_newer_time(authority, monkeypatch, revoke):
     store, admin = authority

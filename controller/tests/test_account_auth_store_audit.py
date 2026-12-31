@@ -75,6 +75,33 @@ def test_closed_audit_schema_filters_pagination_export_and_own_activity(store, a
     assert PASSWORD not in json.dumps(own)
 
 
+def test_audit_narrow_window_uses_index_for_count_and_page(store, admin, monkeypatch):
+    from c2hunter_controller.auth_schema import SQL
+
+    with store.db.transaction() as sql:
+        sql.execute(
+            """WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n<5000)
+            INSERT INTO auth_audit(id,timestamp,auth_kind,action,target,outcome,details)
+            SELECT 'event-'||n,n,'system','http.operation','auth','succeeded','{}' FROM series"""
+        )
+    plans = []
+    original = SQL.execute
+
+    def observe(db, statement, parameters=()):
+        if "FROM auth_audit" in statement:
+            plan = original(db, "EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
+            plans.append([row[3] for row in plan])
+        return original(db, statement, parameters)
+
+    monkeypatch.setattr(SQL, "execute", observe)
+    page = store.list_audit(admin.token, since=100, until=105, limit=2, offset=1)
+    assert page["total"] == 6
+    assert [row["id"] for row in page["items"]] == ["event-104", "event-103"]
+    assert len(plans) == 2
+    for plan in plans:
+        assert any("SEARCH" in step and "auth_audit_order" in step for step in plan), plan
+
+
 def test_audit_export_outage_does_not_publish(store, admin):
     import sqlite3
 
